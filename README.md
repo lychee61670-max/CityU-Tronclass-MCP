@@ -10,14 +10,19 @@
   <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/actions/workflows/ci.yml">
     <img src="https://github.com/lychee61670-max/CityU-Tronclass-MCP/actions/workflows/ci.yml/badge.svg" alt="CI" />
   </a>
+  <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/releases">
+    <img src="https://img.shields.io/github/v/release/lychee61670-max/CityU-Tronclass-MCP?style=flat&color=2563eb" alt="Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/MCP-2.3-7C3AED?style=flat" alt="MCP 2.3" />
+  <img src="https://img.shields.io/badge/Tools-38-16A34A?style=flat" alt="38 Tools" />
+  <img src="https://img.shields.io/badge/Docker-ready-2496ED?style=flat" alt="Docker" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-6B7280?style=flat" alt="MIT License" />
+  </a>
 </p>
 
 <p>
-  <code>v0.5.0</code> · <code>Python 3.11+</code> · <code>MCP 2.3</code> · <code>38 Tools</code> · <code>Docker</code> · <code>uv.lock</code> · <code>MIT License</code>
-</p>
-
-<p>
-  <a href="#能做什么典型使用场景">使用場景</a> ·
   <a href="#核心亮点">核心亮點</a> ·
   <a href="#安装与使用指南">安裝配置</a> ·
   <a href="#常用-cli-命令速查">CLI 速查</a> ·
@@ -26,25 +31,6 @@
 </p>
 
 </div>
-
----
-
-## 能做什么（典型使用场景）
-
-接好 MCP 後，你可以直接在 Claude Desktop、Cursor、Codex 或 Cherry Studio 里像聊天一样对 AI 说：
-
-1. **查這週在哪間教室上課、有沒有調課或放假**
-   > 「幫我查一下這週 URP 真實課表，標出哪幾門有補課或停課。」
-2. **一鍵把整個學期的課表同步進手機 / 電腦日曆**
-   > 「把我這個學期的課表導出成 `.ics` 文件，相鄰小節幫我自動合併，提前 15 分鐘提醒。」
-3. **快到 Deadline 了，統一匯總這週要交的作業**
-   > 「列出我本學期所有未交作業和截止時間，順便生成一份 DDL 提醒 `.ics`。」
-4. **上課沒聽懂，讓 AI 直接幫你讀老師上傳的課件與講義**
-   > 「看看我修的這幾門課有哪些最新上傳的 PDF / PPTX / DOCX，挑重點總結一下。」
-5. **去圖書館借書或查教務處申請表格**
-   > 「幫我搜一下城大圖書館有沒有講計量經濟學的實體書、索書號在哪層，順便把教務處的緩考申請表連結發給我。」
-6. **規劃選課、查成績或找老師答疑**
-   > 「查一下我目前的學分和累計 GPA，順便幫我找下某位老師這週的 Office Hours（課外輔導時間）。」
 
 ---
 
