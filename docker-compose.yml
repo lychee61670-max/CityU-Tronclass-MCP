@@ -9,7 +9,7 @@ services:
     environment:
       CITYU_TRONCLASS_MCP_HOME: /data
       CITYU_TRONCLASS_MCP_DISABLE_KEYRING: "1"
-      CITYU_TRONCLASS_MCP_HTTP_TOKEN: ${CITYU_TRONCLASS_MCP_HTTP_TOKEN:?Please set CITYU_TRONCLASS_MCP_HTTP_TOKEN (min 16 chars)}
+      CITYU_TRONCLASS_MCP_HTTP_TOKEN: ${CITYU_TRONCLASS_MCP_HTTP_TOKEN:?Please set a random CITYU_TRONCLASS_MCP_HTTP_TOKEN (for example secrets.token_urlsafe(32))}
     volumes:
       - cityu_mcp_data:/data
     security_opt:

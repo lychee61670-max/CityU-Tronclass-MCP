@@ -30,4 +30,5 @@ WORKDIR /data
 EXPOSE 8765
 
 ENTRYPOINT ["cityu-tronclass-mcp"]
-CMD ["serve", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8765", "--allow-remote"]
+# docker-compose publishes this port only on 127.0.0.1; override CMD for remote TLS/reverse-proxy deployments.
+CMD ["serve", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8765", "--allow-remote", "--insecure-http"]

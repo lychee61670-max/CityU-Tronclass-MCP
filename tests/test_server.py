@@ -37,7 +37,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "get_course_modules",
         "list_course_materials",
         "list_course_files",
-        "read_course_file",
+        "get_course_file_download_link",
         "list_todos",
         "list_course_assignments",
         "get_assignment_detail",

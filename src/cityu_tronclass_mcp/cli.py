@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import getpass
+import ipaddress
 import json
 import sys
 from pathlib import Path
@@ -18,7 +19,7 @@ from .clients import SUPPORTED_CLIENTS, connect_client
 from .diagnostics import check_latest_release, run_doctor
 from .errors import AppError
 from .http_client import TronClassHttpClient
-from .http_server import HTTP_TOKEN_ENV, build_authenticated_http_app
+from .http_server import HTTP_TOKEN_ENV, build_authenticated_http_app, is_loopback_host
 from .ics_export import build_sessions_ics, build_todos_ics, write_ics_file
 from .library_public import (
     get_library_hours,
@@ -68,7 +69,10 @@ def _build_parser() -> argparse.ArgumentParser:
     serve_p.add_argument(
         "--allow-remote",
         action="store_true",
-        help=f"Allow non-loopback HTTP bind (requires {HTTP_TOKEN_ENV} >= 16 chars)",
+        help=(
+            "Allow non-loopback HTTP bind (requires a high-entropy "
+            f"{HTTP_TOKEN_ENV}, plus TLS, --trust-proxy, or explicit --insecure-http)"
+        ),
     )
     serve_p.add_argument(
         "--no-auth",
@@ -80,7 +84,17 @@ def _build_parser() -> argparse.ArgumentParser:
     serve_p.add_argument(
         "--trust-proxy",
         action="store_true",
-        help="Suppress plaintext remote HTTP warning when deployed behind a TLS reverse proxy",
+        help="Allow non-loopback HTTP when an external HTTPS reverse proxy terminates TLS",
+    )
+    serve_p.add_argument(
+        "--insecure-http",
+        action="store_true",
+        help="Explicitly allow plaintext non-loopback HTTP (dangerous)",
+    )
+    serve_p.add_argument(
+        "--public-url",
+        default="",
+        help="Public base URL used by the agent to download course files (for example https://mcp.example.com)",
     )
 
     setup_p = sub.add_parser("setup", help="Open local private setup page in browser")
@@ -144,7 +158,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     rf_p = sub.add_parser("read-file", help="Download and extract text from a TronClass upload")
     rf_p.add_argument("upload_id", type=int, help="TronClass upload ID")
-    rf_p.add_argument("--course-id", type=int, default=0, help="Optional course ID to check allow_download")
+    rf_p.add_argument("--course-id", type=int, required=True, help="Owning course ID (required for allow_download enforcement)")
     rf_p.add_argument("--name", default="", help="Optional filename hint with extension")
     rf_p.add_argument("--offset", type=int, default=0, help="Character offset")
     rf_p.add_argument("--max-chars", type=int, default=6000, help="Max characters to return")
@@ -233,8 +247,44 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if command == "serve":
-            server = build_server(vault=vault)
             transport = getattr(args, "transport", "stdio")
+            public_url = str(getattr(args, "public_url", "") or "").strip()
+            public_url_configured = bool(public_url)
+            if transport == "streamable-http" and not public_url:
+                import os
+
+                public_url = os.environ.get("CITYU_TRONCLASS_MCP_PUBLIC_URL", "").strip()
+                public_url_configured = bool(public_url)
+            download_base_url = ""
+            allow_local_download_server = True
+            if transport == "streamable-http":
+                allow_local_download_server = False
+                if not public_url_configured and not is_loopback_host(args.host):
+                    print(
+                        "[cityu-tronclass-mcp] 提示：未設定 --public-url 或 "
+                        "CITYU_TRONCLASS_MCP_PUBLIC_URL；Agent 下載連結將預設使用 "
+                        f"127.0.0.1:{args.port}，只適合同機或本機端口映射使用。",
+                        file=sys.stderr,
+                    )
+                if not public_url:
+                    ssl_configured = bool(args.ssl_certfile.strip() and args.ssl_keyfile.strip())
+                    url_scheme = "https" if ssl_configured else "http"
+                    url_host = args.host.strip() or "127.0.0.1"
+                    try:
+                        bind_ip = ipaddress.ip_address(url_host.strip("[]"))
+                    except ValueError:
+                        bind_ip = None
+                    if bind_ip is not None and bind_ip.is_unspecified:
+                        url_host = "127.0.0.1"
+                    elif ":" in url_host and not url_host.startswith("["):
+                        url_host = f"[{url_host}]"
+                    public_url = f"{url_scheme}://{url_host}:{args.port}"
+                download_base_url = public_url.rstrip("/")
+            server = build_server(
+                vault=vault,
+                download_base_url=download_base_url,
+                allow_local_download_server=allow_local_download_server,
+            )
             if transport == "streamable-http":
                 ssl_cert = args.ssl_certfile.strip()
                 ssl_key = args.ssl_keyfile.strip()
@@ -252,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
                     no_auth=args.no_auth,
                     has_tls=bool(ssl_cert and ssl_key),
                     trust_proxy=args.trust_proxy,
+                    allow_insecure_http=args.insecure_http,
                 )
                 uvicorn_kwargs: dict[str, Any] = {
                     "host": args.host,
@@ -414,7 +465,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "read-file":
-            tc = TronClassClient(TronClassHttpClient(vault)) if args.course_id > 0 else None
+            http_cli = TronClassHttpClient(vault)
+            tc = TronClassClient(http_cli)
             _print_json(
                 download_and_read_upload(
                     vault,
@@ -425,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_chars=args.max_chars,
                     refresh=args.refresh,
                     tronclass=tc,
+                    http_client=http_cli,
                 )
             )
             return 0

@@ -143,14 +143,26 @@ def filter_allowed_cdp_cookies(raw_cookies: list[dict[str, Any]]) -> list[Stored
 
 
 def _cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, msg_id: int = 1) -> dict[str, Any]:
-    ws = websocket.create_connection(
-        ws_url,
-        timeout=10,
-        suppress_origin=True,
-        http_proxy_host=None,
-        http_proxy_port=None,
-    )
+    parsed = urlparse(ws_url)
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if parsed.scheme != "ws" or host not in {"127.0.0.1", "localhost"} or port is None:
+        raise AppError("invalid_cdp_target", "拒絕連接非本機的 Chrome 調試位址。")
+
+    timeout = 10
+    # websocket-client falls back to HTTP_PROXY even when http_proxy_host=None.
+    # Pass a pre-connected loopback socket so CDP traffic can never be routed
+    # through an environment proxy.
+    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    ws = None
     try:
+        ws = websocket.create_connection(
+            ws_url,
+            timeout=timeout,
+            suppress_origin=True,
+            socket=sock,
+        )
+        sock = None
         ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
         while True:
             raw = ws.recv()
@@ -158,7 +170,10 @@ def _cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *,
             if payload.get("id") == msg_id:
                 return payload
     finally:
-        ws.close()
+        if ws is not None:
+            ws.close()
+        elif sock is not None:
+            sock.close()
 
 
 def _cdp_get_cookies(ws_url: str) -> list[dict[str, Any]]:

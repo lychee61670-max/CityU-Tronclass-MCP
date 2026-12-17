@@ -205,7 +205,12 @@ class SessionVault:
             os.makedirs(self.paths.data_dir, mode=0o700, exist_ok=True)
         else:
             self.paths.data_dir.mkdir(parents=True, exist_ok=True)
-        self._restrict_path_permissions(self.paths.data_dir)
+        if not self._restrict_path_permissions(self.paths.data_dir):
+            raise AppError(
+                "vault_permissions_failed",
+                "無法將本地會話目錄限制為僅目前使用者可存取。",
+                hint="請將 CITYU_TRONCLASS_MCP_HOME 指向本機 NTFS/ext4 等支援權限的目錄，避免 FAT、共享目錄或網路磁碟。",
+            )
 
     def _atomic_write_bytes(self, target: Path, data: bytes) -> None:
         self._ensure_secure_data_dir()
@@ -214,9 +219,11 @@ class SessionVault:
         try:
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
-            self._restrict_path_permissions(tmp_path)
+            if not self._restrict_path_permissions(tmp_path):
+                raise AppError("vault_permissions_failed", "無法限制本地會話暫存檔的存取權限。")
             os.replace(tmp_path, target)
-            self._restrict_path_permissions(target)
+            if not self._restrict_path_permissions(target):
+                raise AppError("vault_permissions_failed", "無法限制本地會話檔案的存取權限。")
         except Exception:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
@@ -351,34 +358,43 @@ class SessionVault:
         return None
 
     @staticmethod
-    def _restrict_path_permissions(path: Path) -> None:
+    def _restrict_path_permissions(path: Path) -> bool:
         if sys.platform == "win32":
             resolved = path.resolve()
             # Apply inheritable owner-only ACL once per directory; child files inherit automatically.
             dir_target = resolved if path.is_dir() else resolved.parent
             with _ACL_LOCK:
                 if dir_target in _ACL_APPLIED_DIRS or (not path.is_dir() and resolved in _ACL_APPLIED_DIRS):
-                    return
+                    return True
             username = os.environ.get("USERNAME", "").strip()
             if not username:
                 with contextlib.suppress(OSError):
                     username = os.getlogin()
             domain = os.environ.get("USERDOMAIN", "").strip()
             principal = f"{domain}\\{username}" if (domain and username and "\\" not in username) else username
-            if principal:
-                target_str = str(dir_target)
-                perm = f"{principal}:(OI)(CI)(F)"
-                with contextlib.suppress(OSError):
-                    subprocess.run(
-                        ["icacls", target_str, "/inheritance:r", "/grant:r", perm],
-                        check=False,
-                        capture_output=True,
-                    )
-                with _ACL_LOCK:
-                    _ACL_APPLIED_DIRS.add(dir_target)
-            return
-        with contextlib.suppress(OSError):
+            if not principal:
+                return False
+            target_str = str(dir_target)
+            perm = f"{principal}:(OI)(CI)(F)"
+            try:
+                completed = subprocess.run(
+                    ["icacls", target_str, "/inheritance:r", "/grant:r", perm],
+                    check=False,
+                    capture_output=True,
+                    timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return False
+            if completed.returncode != 0:
+                return False
+            with _ACL_LOCK:
+                _ACL_APPLIED_DIRS.add(dir_target)
+            return True
+        try:
             os.chmod(path, 0o700 if path.is_dir() else 0o600)
+        except OSError:
+            return False
+        return True
 
     def save(self, record: SessionRecord) -> None:
         with self._locked():
