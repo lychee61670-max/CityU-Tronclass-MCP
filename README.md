@@ -50,7 +50,7 @@
   Claude Desktop / Cursor / Codex / Cherry Studio / Custom MCP Client
                     │  stdio (default)  /  Streamable HTTP (Bearer)
                     ▼
-          CityU-Tronclass-MCP (v0.6.0 · 38 Tools · Async Non-Blocking · Read-Only + .ics)
+          CityU-Tronclass-MCP (v0.6.1 · 38 Tools · Async Non-Blocking · Read-Only + .ics)
             ├── Public Campus ─────► cityu.edu.mo (Calendars) · lib.cityu.edu.mo · Primo VE · registry.cityu.edu.mo
             ├── TronClass Portal ──► tronclass.cityu.edu.mo + tcmedia (PPTX/PDF/DOCX/Discussions/Rollcalls)
             ├── URP Academic ──────► urp.cityu.edu.mo (Timetable / GPA / Office Hours / Study Map / Tuition)
@@ -70,7 +70,7 @@
 前往 [GitHub Releases](https://github.com/lychee61670-max/CityU-Tronclass-MCP/releases) 下載最新的 `.whl` 文件與 `SHA256SUMS.txt` 校驗後直接安裝：
 
 ```bash
-pip install cityu_tronclass_mcp-0.6.0-py3-none-any.whl
+pip install cityu_tronclass_mcp-0.6.1-py3-none-any.whl
 ```
 
 ### 方式三：源碼 / `uv` 安裝（推薦開發或鎖定依賴版本）

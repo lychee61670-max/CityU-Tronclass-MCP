@@ -1,7 +1,7 @@
 services:
   cityu-tronclass-mcp:
     build: .
-    image: cityu-tronclass-mcp:0.6.0
+    image: cityu-tronclass-mcp:0.6.1
     container_name: cityu-tronclass-mcp
     restart: unless-stopped
     ports:

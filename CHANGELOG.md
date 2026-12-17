@@ -2,7 +2,7 @@
 
 All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
-## [Unreleased]
+## [0.6.1] - 2026-12-17
 
 ### Security, Agent Downloads & CI Fixes
 - **Setup page CSP fix**: Replaced inline `onclick`/`onsubmit` attributes (blocked by the nonce-only CSP) with nonce-script `addEventListener` bindings and explicit POST form actions; prevents passwords/cookies from falling back to GET URLs and browser history.
