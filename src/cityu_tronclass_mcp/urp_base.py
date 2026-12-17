@@ -15,7 +15,9 @@ from .http_client import (
     RateLimiter,
     TronClassHttpClient,
     build_valid_cookies,
+    collect_jar_keys,
     ensure_allowed_url,
+    get_shared_rate_limiter,
     persist_cookie_jar_updates,
 )
 from .tronclass import TronClassClient
@@ -34,11 +36,14 @@ class UrpBaseClient:
         timeout: float = 20.0,
         rpm: int = 60,
         transport: httpx.BaseTransport | None = None,
+        tronclass: TronClassClient | None = None,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self.vault = vault or SessionVault()
         self.timeout = timeout
-        self.rate_limiter = RateLimiter(rpm=rpm)
+        self.rate_limiter = rate_limiter or get_shared_rate_limiter(URP_HOST, rpm=rpm)
         self._transport = transport
+        self._tronclass = tronclass
 
     @staticmethod
     def _ensure_allowed_host(url: str) -> None:
@@ -63,6 +68,7 @@ class UrpBaseClient:
     def _session_client(self) -> Iterator[httpx.Client]:
         record = self._load_record()
         jar = build_valid_cookies(record)
+        sent_keys = collect_jar_keys(jar)
         kwargs: dict[str, object] = {
             "cookies": jar,
             "headers": {"User-Agent": DEFAULT_USER_AGENT},
@@ -76,7 +82,7 @@ class UrpBaseClient:
             try:
                 yield client
             finally:
-                persist_cookie_jar_updates(self.vault, record, client.cookies.jar)
+                persist_cookie_jar_updates(self.vault, record, client.cookies.jar, sent_keys=sent_keys)
 
     @staticmethod
     def _is_sso_redirect(url: str) -> bool:
@@ -128,8 +134,13 @@ class UrpBaseClient:
             return resp
         raise AppError("too_many_redirects", "開啟 URP 頁面時重導向次數過多。")
 
+    def _get_tronclass(self) -> TronClassClient:
+        if self._tronclass is None:
+            self._tronclass = TronClassClient(TronClassHttpClient(self.vault, transport=self._transport))
+        return self._tronclass
+
     def _open_campus_app(self, client: httpx.Client, keywords: tuple[str, ...]) -> httpx.Response:
-        tc = TronClassClient(TronClassHttpClient(self.vault, rpm=60, transport=self._transport))
+        tc = self._get_tronclass()
         app_url = tc.find_campus_app_url(keywords)
         if not app_url:
             raise AppError("urp_app_not_found", f"在 TronClass 應用中心找不到對應入口：{keywords[0]}")

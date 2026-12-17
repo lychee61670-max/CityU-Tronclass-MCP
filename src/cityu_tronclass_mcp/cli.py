@@ -10,8 +10,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import uvicorn
-
 from . import __version__
 from .auth import KeycloakCasAuth
 from .browser_login import login_via_browser
@@ -28,7 +26,7 @@ from .library_public import (
     read_library_announcement,
     search_library_catalog,
 )
-from .materials import download_and_read_upload, list_course_files
+from .materials import clear_all_caches, download_and_read_upload, list_course_files
 from .probe import run_probe
 from .registry_public import (
     get_registry_notice_detail,
@@ -72,6 +70,13 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=f"Allow non-loopback HTTP bind (requires {HTTP_TOKEN_ENV} >= 16 chars)",
     )
+    serve_p.add_argument(
+        "--no-auth",
+        action="store_true",
+        help="Disable Bearer token authentication on loopback Streamable HTTP (not recommended)",
+    )
+    serve_p.add_argument("--ssl-certfile", default="", help="TLS certificate path for Streamable HTTP")
+    serve_p.add_argument("--ssl-keyfile", default="", help="TLS private key path for Streamable HTTP")
 
     setup_p = sub.add_parser("setup", help="Open local private setup page in browser")
     setup_p.add_argument("--port", type=int, default=0)
@@ -91,7 +96,8 @@ def _build_parser() -> argparse.ArgumentParser:
     lb_p.add_argument("--browser-path", default="", help="Custom Edge/Chrome executable path")
     lb_p.add_argument("--no-urp", action="store_true", help="Skip URP SSO cookie warm-up")
 
-    sub.add_parser("logout", help="Clear encrypted local session and encryption keys")
+    logout_p = sub.add_parser("logout", help="Clear encrypted local session, encryption keys, and material cache")
+    logout_p.add_argument("--keep-cache", action="store_true", help="Keep downloaded materials cache")
 
     status_p = sub.add_parser("status", help="Show local authentication status")
     status_p.add_argument("--verify", action="store_true", help="Verify saved session against TronClass")
@@ -196,6 +202,10 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("doctor", help="Inspect local environment, browser discovery, TLS, and client configs")
     sub.add_parser("check-update", help="Check GitHub Releases for a newer version")
 
+    cache_p = sub.add_parser("cache", help="Manage local materials and public calendar caches")
+    cache_sub = cache_p.add_subparsers(dest="cache_cmd", required=True)
+    cache_sub.add_parser("clear", help="Remove all locally cached course files and calendar PDFs")
+
     return parser
 
 
@@ -213,12 +223,30 @@ def main(argv: list[str] | None = None) -> int:
             server = build_server(vault=vault)
             transport = getattr(args, "transport", "stdio")
             if transport == "streamable-http":
+                ssl_cert = args.ssl_certfile.strip()
+                ssl_key = args.ssl_keyfile.strip()
+                if bool(ssl_cert) != bool(ssl_key):
+                    raise AppError(
+                        "invalid_ssl_config",
+                        "必須同時提供 `--ssl-certfile` 與 `--ssl-keyfile`。",
+                    )
+                import uvicorn
+
                 app = build_authenticated_http_app(
                     server,
                     host=args.host,
                     allow_remote=args.allow_remote,
+                    no_auth=args.no_auth,
                 )
-                uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+                uvicorn_kwargs: dict[str, Any] = {
+                    "host": args.host,
+                    "port": args.port,
+                    "log_level": "warning",
+                }
+                if ssl_cert and ssl_key:
+                    uvicorn_kwargs["ssl_certfile"] = ssl_cert
+                    uvicorn_kwargs["ssl_keyfile"] = ssl_key
+                uvicorn.run(app, **uvicorn_kwargs)
             else:
                 server.run(transport="stdio")
             return 0
@@ -265,8 +293,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "logout":
-            cleared = vault.clear()
-            _print_json({"ok": True, "cleared": cleared, "status": vault.status(include_local_path=True)})
+            cleared = vault.clear(clear_cache=not args.keep_cache)
+            _print_json(
+                {
+                    "ok": True,
+                    "cleared": cleared,
+                    "cache_cleared": not args.keep_cache,
+                    "status": vault.status(include_local_path=True),
+                }
+            )
             return 0
 
         if command == "status":
@@ -458,6 +493,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if command == "check-update":
             _print_json(check_latest_release())
+            return 0
+
+        if command == "cache" and args.cache_cmd == "clear":
+            _print_json({"ok": True, **clear_all_caches(vault.paths)})
             return 0
 
     except AppError as exc:

@@ -12,6 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from icalendar import Alarm, Calendar, Event
+from platformdirs import user_downloads_dir
 from pydantic import BaseModel, Field, field_validator
 
 from .config import BASE_URL, DEFAULT_TIMEZONE
@@ -99,6 +100,7 @@ def _add_valarm(event: Event, reminder_minutes: int, description: str) -> None:
 
 
 def _render_ics_text(cal: Calendar) -> str:
+    cal.add_missing_timezones()
     raw = cal.to_ical().decode("utf-8")
     normalized = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
     if not normalized.endswith("\r\n"):
@@ -149,12 +151,13 @@ def build_timetable_ics(
             dt_start = datetime.combine(class_date, start_t, tzinfo=tz)
             dt_end = datetime.combine(class_date, end_t, tzinfo=tz)
 
-            uid_seed = f"{meeting.course_code}|{meeting.course_name}|{class_date.isoformat()}|{start_t.isoformat()}|{end_t.isoformat()}"
+            uid_seed = f"{meeting.course_code or meeting.course_name}|{class_date.isoformat()}|{start_t.isoformat()}"
             uid_hash = hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:16]
 
             event = Event()
             event.add("uid", f"cityu-class-{uid_hash}@cityu-tronclass-mcp")
             event.add("dtstamp", now_utc)
+            event.add("last-modified", now_utc)
             event.add("dtstart", dt_start)
             event.add("dtend", dt_end)
             summary = f"[{meeting.course_code}] {meeting.course_name}" if meeting.course_code else meeting.course_name
@@ -221,12 +224,13 @@ def build_todos_ics(
         summary = f"[DDL] {course_name} - {title}" if course_name else f"[DDL] {title}"
         start_dt = due_dt - timedelta(minutes=30)
 
-        uid_seed = f"todo|{item_id}|{course_id}|{title}|{due_dt.isoformat()}"
+        uid_seed = f"todo|id|{item_id}" if item_id else f"todo|{course_id}|{title}"
         uid_hash = hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:16]
 
         event = Event()
         event.add("uid", f"cityu-ddl-{uid_hash}@cityu-tronclass-mcp")
         event.add("dtstamp", now_utc)
+        event.add("last-modified", now_utc)
         event.add("dtstart", start_dt)
         event.add("dtend", due_dt)
         event.add("summary", summary)
@@ -284,13 +288,14 @@ def build_sessions_ics(
 
         dt_start = datetime.combine(class_date, start_t, tzinfo=tz)
         dt_end = datetime.combine(class_date, end_t, tzinfo=tz)
-        uid_seed = f"urp|{item.date}|{item.start_time}|{item.end_time}|{item.course_name}|{item.location}"
+        uid_seed = f"urp|{item.date}|{item.start_time}|{item.course_name}"
         uid_hash = hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:16]
 
         summary_title = f"[{item.session_tag}] {item.course_name}" if item.session_tag else item.course_name
         event = Event()
         event.add("uid", f"cityu-urp-{uid_hash}@cityu-tronclass-mcp")
         event.add("dtstamp", now_utc)
+        event.add("last-modified", now_utc)
         event.add("dtstart", dt_start)
         event.add("dtend", dt_end)
         event.add("summary", summary_title)
@@ -326,17 +331,36 @@ def build_sessions_ics(
     return ics_text, summary_info
 
 
-def get_allowed_export_roots() -> list[Path]:
-    """Return resolved directory subtrees where MCP .ics exports are permitted."""
-    roots: list[Path] = [Path.cwd().resolve(), (Path.home() / "Downloads").resolve()]
+def _is_fs_root(path: Path) -> bool:
+    resolved = path.resolve()
+    return bool(resolved.anchor) and resolved == Path(resolved.anchor)
+
+
+def get_allowed_export_roots(*, include_cwd: bool = False) -> list[Path]:
+    """Return resolved non-root directory subtrees where .ics exports are permitted."""
+    candidates: list[Path] = []
+    if include_cwd:
+        candidates.append(Path.cwd().resolve())
+
+    downloads_raw = ""
+    with contextlib.suppress(Exception):
+        downloads_raw = user_downloads_dir()
+    if downloads_raw:
+        candidates.append(Path(downloads_raw).expanduser().resolve())
+    else:
+        candidates.append((Path.home() / "Downloads").resolve())
+
     xdg_dl = os.environ.get("XDG_DOWNLOAD_DIR", "").strip()
     if xdg_dl:
-        roots.append(Path(xdg_dl).expanduser().resolve())
+        candidates.append(Path(xdg_dl).expanduser().resolve())
     extra = os.environ.get("CITYU_TRONCLASS_MCP_EXPORT_DIR", "").strip()
     if extra:
-        roots.append(Path(extra).expanduser().resolve())
+        candidates.append(Path(extra).expanduser().resolve())
+
     unique: list[Path] = []
-    for root in roots:
+    for root in candidates:
+        if _is_fs_root(root):
+            continue
         if root not in unique:
             unique.append(root)
     return unique
@@ -347,8 +371,9 @@ def resolve_safe_ics_output_path(
     *,
     allow_overwrite: bool = False,
     allowed_roots: list[Path] | None = None,
+    include_cwd: bool = False,
 ) -> tuple[Path, Path]:
-    """Validate an MCP .ics output path against allowed roots, suffix, and overwrite policy."""
+    """Validate an .ics output path against allowed roots, suffix, and overwrite policy."""
     raw = output_path.strip()
     if not raw:
         raise AppError("invalid_output_path", "輸出路徑不可為空。")
@@ -361,7 +386,11 @@ def resolve_safe_ics_output_path(
             hint="請提供以 `.ics` 結尾的檔名或路徑。",
         )
 
-    roots = [r.resolve() for r in (allowed_roots or get_allowed_export_roots())]
+    raw_roots = allowed_roots if allowed_roots is not None else get_allowed_export_roots(include_cwd=include_cwd)
+    roots = [r.resolve() for r in raw_roots if not _is_fs_root(r)]
+    if not roots:
+        raise AppError("disallowed_output_path", "找不到安全的 .ics 匯出目錄（已拒絕檔案系統根目錄）。")
+
     base = roots[0] if not candidate.is_absolute() else None
     resolved = (base / candidate).resolve() if base is not None else candidate.resolve()
 
@@ -375,7 +404,7 @@ def resolve_safe_ics_output_path(
         raise AppError(
             "disallowed_output_path",
             f"拒絕寫入允許目錄以外的路徑：{resolved}",
-            hint="MCP 匯出僅允許寫入目前工作目錄、~/Downloads 或 CITYU_TRONCLASS_MCP_EXPORT_DIR 之下。",
+            hint="MCP 匯出僅允許寫入下載目錄（~/Downloads）或 CITYU_TRONCLASS_MCP_EXPORT_DIR 之下。",
         )
 
     if resolved.exists():

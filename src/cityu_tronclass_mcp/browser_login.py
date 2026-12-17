@@ -124,7 +124,7 @@ def filter_allowed_cdp_cookies(raw_cookies: list[dict[str, Any]]) -> list[Stored
         if not name or not value or normalized not in ALLOWED_AUTH_HOSTS:
             continue
         path = str(item.get("path") or "/") or "/"
-        key = (name, domain, path)
+        key = (name, normalized, path)
         if key in seen:
             continue
         seen.add(key)
@@ -134,7 +134,7 @@ def filter_allowed_cdp_cookies(raw_cookies: list[dict[str, Any]]) -> list[Stored
             StoredCookie(
                 name=name,
                 value=value,
-                domain=domain or TRONCLASS_HOST,
+                domain=normalized or TRONCLASS_HOST,
                 path=path,
                 expires=expires,
             )
@@ -146,6 +146,7 @@ def _cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *,
     ws = websocket.create_connection(
         ws_url,
         timeout=10,
+        suppress_origin=True,
         http_proxy_host=None,
         http_proxy_port=None,
     )
@@ -175,9 +176,20 @@ def _cdp_navigate(ws_url: str, url: str) -> None:
     _cdp_call(ws_url, "Page.navigate", {"url": url}, msg_id=3)
 
 
-def _cdp_close_browser(ws_url: str) -> None:
+def _get_cdp_browser_ws(port: int) -> str:
+    with contextlib.suppress(Exception), httpx.Client(trust_env=False, timeout=2.0) as client:
+        ver_resp = client.get(f"http://127.0.0.1:{port}/json/version")
+        if ver_resp.status_code == 200:
+            return str((ver_resp.json() or {}).get("webSocketDebuggerUrl") or "")
+    return ""
+
+
+def _cdp_close_browser(browser_ws_url: str, fallback_ws_url: str = "") -> None:
+    target = browser_ws_url or fallback_ws_url
+    if not target:
+        return
     with contextlib.suppress(Exception):
-        _cdp_call(ws_url, "Browser.close", {}, msg_id=4)
+        _cdp_call(target, "Browser.close", {}, msg_id=4)
 
 
 def _list_cdp_pages(port: int) -> list[dict[str, Any]]:
@@ -262,32 +274,37 @@ def _verify_and_find_timetable_url(cookies: list[StoredCookie]) -> tuple[str, st
 
         account_hint = ""
         timetable_url: str | None = None
-        idx = client.get(f"{BASE_URL}/user/index", headers={"Accept": "text/html"})
-        if idx.status_code == 200:
-            m = LOAD_APPS_UID_RE.search(idx.text)
-            if m:
-                uid = m.group(1).strip()
-                account_hint = mask_account(uid)
-                perms = client.get(f"https://{TRONCLASS_HOST}:8082/api/users/{uid}/permissions")
-                if perms.status_code == 200:
-                    data = perms.json()
-                    groups = data if isinstance(data, list) else next((v for v in data.values() if isinstance(v, list)), [])
-                    for grp in groups if isinstance(groups, list) else []:
-                        if not isinstance(grp, dict):
-                            continue
-                        for app in grp.get("applications") or grp.get("apps") or []:
-                            if not isinstance(app, dict):
+        with contextlib.suppress(Exception):
+            idx = client.get(f"{BASE_URL}/user/index", headers={"Accept": "text/html"})
+            if idx.status_code == 200:
+                m = LOAD_APPS_UID_RE.search(idx.text)
+                if m:
+                    uid = m.group(1).strip()
+                    account_hint = mask_account(uid)
+                    perms = client.get(f"https://{TRONCLASS_HOST}:8082/api/users/{uid}/permissions")
+                    if perms.status_code == 200:
+                        data = perms.json()
+                        groups = (
+                            data
+                            if isinstance(data, list)
+                            else next((v for v in data.values() if isinstance(v, list)), [])
+                        )
+                        for grp in groups if isinstance(groups, list) else []:
+                            if not isinstance(grp, dict):
                                 continue
-                            labels = " ".join(
-                                str(app.get(k) or "") for k in ("traditional_name", "name", "english_name")
-                            ).lower()
-                            if "課表" in labels or "timetable" in labels:
-                                raw_url = str(app.get("url") or "").strip()
-                                if raw_url:
-                                    timetable_url = raw_url
-                                    break
-                        if timetable_url:
-                            break
+                            for app in grp.get("applications") or grp.get("apps") or []:
+                                if not isinstance(app, dict):
+                                    continue
+                                labels = " ".join(
+                                    str(app.get(k) or "") for k in ("traditional_name", "name", "english_name")
+                                ).lower()
+                                if "課表" in labels or "timetable" in labels:
+                                    raw_url = str(app.get("url") or "").strip()
+                                    if raw_url:
+                                        timetable_url = raw_url
+                                        break
+                            if timetable_url:
+                                break
 
         return account_hint, timetable_url
 
@@ -377,6 +394,6 @@ def login_via_browser(
         )
     finally:
         if target_ws:
-            _cdp_close_browser(target_ws)
+            _cdp_close_browser(_get_cdp_browser_ws(port), target_ws)
         _terminate_browser_tree(proc)
         _cleanup_temp_dir(tmp_dir)

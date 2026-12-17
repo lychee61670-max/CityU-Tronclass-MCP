@@ -5,10 +5,12 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,17 +25,70 @@ from .errors import AppError
 
 KEYRING_ACCOUNT = "vault-key"
 _LOCKS_GUARD = threading.Lock()
-_VAULT_LOCKS: dict[Path, threading.RLock] = {}
 
 
-def _get_vault_lock(data_dir: Path) -> threading.RLock:
+class _VaultLockEntry:
+    def __init__(self) -> None:
+        self.rlock = threading.RLock()
+        self.depth = 0
+
+
+_VAULT_LOCKS: dict[Path, _VaultLockEntry] = {}
+
+
+def _get_vault_lock(data_dir: Path) -> _VaultLockEntry:
     resolved = data_dir.resolve()
     with _LOCKS_GUARD:
-        lock = _VAULT_LOCKS.get(resolved)
-        if lock is None:
-            lock = threading.RLock()
-            _VAULT_LOCKS[resolved] = lock
-        return lock
+        entry = _VAULT_LOCKS.get(resolved)
+        if entry is None:
+            entry = _VaultLockEntry()
+            _VAULT_LOCKS[resolved] = entry
+        return entry
+
+
+@contextlib.contextmanager
+def _cross_process_lock(lock_path: Path, timeout: float = 5.0):
+    """Best-effort advisory cross-process lock using msvcrt (Windows) or flock (POSIX)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            if os.lseek(fd, 0, os.SEEK_END) == 0:
+                os.write(fd, b"\0")
+            deadline = time.monotonic() + timeout
+            while True:
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise AppError("vault_locked", "無法取得本地會話鎖定，請稍後再試。") from exc
+                    time.sleep(0.02)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def mask_account(value: str) -> str:
@@ -96,9 +151,33 @@ class SessionVault:
         except Exception:
             return ""
 
-    def _atomic_write_bytes(self, target: Path, data: bytes) -> None:
-        self.paths.data_dir.mkdir(parents=True, exist_ok=True)
+    @property
+    def _lock_file(self) -> Path:
+        return self.paths.data_dir / ".vault.lock"
+
+    @contextlib.contextmanager
+    def _locked(self):
+        with self._lock.rlock:
+            is_outer = self._lock.depth == 0
+            stack = contextlib.ExitStack()
+            if is_outer:
+                stack.enter_context(_cross_process_lock(self._lock_file))
+            self._lock.depth += 1
+            try:
+                yield
+            finally:
+                self._lock.depth -= 1
+                stack.close()
+
+    def _ensure_secure_data_dir(self) -> None:
+        if sys.platform != "win32":
+            os.makedirs(self.paths.data_dir, mode=0o700, exist_ok=True)
+        else:
+            self.paths.data_dir.mkdir(parents=True, exist_ok=True)
         self._restrict_path_permissions(self.paths.data_dir)
+
+    def _atomic_write_bytes(self, target: Path, data: bytes) -> None:
+        self._ensure_secure_data_dir()
         fd, tmp_name = tempfile.mkstemp(prefix=".vault_", suffix=".tmp", dir=str(self.paths.data_dir))
         tmp_path = Path(tmp_name)
         try:
@@ -106,6 +185,7 @@ class SessionVault:
                 fh.write(data)
             self._restrict_path_permissions(tmp_path)
             os.replace(tmp_path, target)
+            self._restrict_path_permissions(target)
         except Exception:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
@@ -233,14 +313,14 @@ class SessionVault:
             os.chmod(path, 0o700 if path.is_dir() else 0o600)
 
     def save(self, record: SessionRecord) -> None:
-        with self._lock:
+        with self._locked():
             key = self._load_or_create_key()
             fernet = Fernet(key)
             encrypted = fernet.encrypt(record.model_dump_json().encode("utf-8"))
             self._atomic_write_bytes(self.paths.session_file, encrypted)
 
     def load(self) -> SessionRecord | None:
-        with self._lock:
+        with self._locked():
             session_file = self.paths.session_file
             if not session_file.exists():
                 return None
@@ -262,8 +342,8 @@ class SessionVault:
                 ) from exc
 
     def update_cookies(self, updater: Callable[[SessionRecord], SessionRecord | None]) -> bool:
-        """Atomically update persisted cookies under the vault lock."""
-        with self._lock:
+        """Atomically update persisted cookies under process + thread locks."""
+        with self._locked():
             current = self.load()
             if current is None:
                 return False
@@ -273,13 +353,16 @@ class SessionVault:
             self.save(updated)
             return True
 
-    def clear(self) -> bool:
-        with self._lock:
+    def clear(self, *, clear_cache: bool = True) -> bool:
+        with self._locked():
             removed = False
             for path in (self.paths.session_file, self.paths.fallback_key_file, self._meta_file):
                 if path.exists():
                     path.unlink()
                     removed = True
+            if clear_cache and self.paths.materials_cache_dir.exists():
+                shutil.rmtree(self.paths.materials_cache_dir, ignore_errors=True)
+                removed = True
             if not self._keyring_disabled():
                 with contextlib.suppress(Exception):
                     if keyring.get_password(APP_NAME, KEYRING_ACCOUNT) is not None:
@@ -297,6 +380,10 @@ class SessionVault:
             "cookie_count": 0,
             "key_backend": backend,
         }
+        if backend == "fallback_file":
+            base["security_note"] = (
+                "目前使用同目錄 `.vault.key` 儲存金鑰（常見於無系統憑證庫環境），安全性等同本機檔案權限隔離。"
+            )
         if include_local_path:
             base["session_file"] = str(self.paths.session_file)
 

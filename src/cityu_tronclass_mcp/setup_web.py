@@ -48,7 +48,7 @@ def _validate_local_headers(
         if parsed.port is not None and parsed.port != expected_port:
             return False
     elif require_origin_match:
-        return True
+        return False
     return True
 
 

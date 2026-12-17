@@ -77,7 +77,7 @@ def run_doctor(vault: SessionVault | None = None) -> dict[str, Any]:
         "auth": auth_status,
         "browser": browser_info,
         "tls": tls_info,
-        "allowed_export_roots": [str(p) for p in get_allowed_export_roots()],
+        "allowed_export_roots": [str(p) for p in get_allowed_export_roots(include_cwd=False)],
         "client_configs": client_configs,
     }
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -23,7 +25,13 @@ SENSITIVE_RESPONSE_TOKENS = (
     "mobile",
     "id_card",
     "identity_no",
+    "user_no",
+    "student_no",
+    "student_id",
+    "id_number",
+    "card_no",
 )
+DEFAULT_APP_CACHE_TTL_SECONDS = 1800
 
 
 def _now_iso() -> str:
@@ -40,9 +48,9 @@ def _ensure_dict(data: Any, context: str) -> dict[str, Any]:
 
 
 def _scrub_sensitive_fields(obj: Any, *, depth: int = 8) -> Any:
-    """Redact unexpected PII/credential keys in upstream TronClass JSON payloads."""
+    """Redact unexpected PII/credential keys and truncate deeply nested upstream payloads."""
     if depth <= 0:
-        return obj
+        return "<truncated>" if isinstance(obj, (dict, list)) else obj
     if isinstance(obj, list):
         return [_scrub_sensitive_fields(item, depth=depth - 1) for item in obj]
     if isinstance(obj, dict):
@@ -61,8 +69,23 @@ def _scrub_sensitive_fields(obj: Any, *, depth: int = 8) -> Any:
 class TronClassClient:
     """High-level read-only wrapper over CityU TronClass REST endpoints."""
 
-    def __init__(self, http_client: TronClassHttpClient) -> None:
+    def __init__(
+        self,
+        http_client: TronClassHttpClient,
+        *,
+        app_cache_ttl_seconds: int = DEFAULT_APP_CACHE_TTL_SECONDS,
+    ) -> None:
         self.http = http_client
+        self._app_cache_ttl = max(0, app_cache_ttl_seconds)
+        self._cache_lock = threading.Lock()
+        self._cached_uid: tuple[str, float] | None = None
+        self._cached_permissions: tuple[Any, str, float] | None = None
+
+    def invalidate_cache(self) -> None:
+        """Clear cached student UID and Application Center permissions."""
+        with self._cache_lock:
+            self._cached_uid = None
+            self._cached_permissions = None
 
     def get_user_profile(self) -> dict[str, Any]:
         for path in ("/api/user", "/api/users/me"):
@@ -208,7 +231,7 @@ class TronClassClient:
             "fetched_at": _now_iso(),
             "count": len(items),
             "homework_activities": _scrub_sensitive_fields(items),
-            "meta": {k: v for k, v in payload.items() if k != "homework_activities"},
+            "meta": _scrub_sensitive_fields({k: v for k, v in payload.items() if k != "homework_activities"}),
         }
 
     def get_assignment_detail(self, course_id: int, activity_id: int) -> dict[str, Any]:
@@ -273,19 +296,52 @@ class TronClassClient:
             "messages": _scrub_sensitive_fields(messages),
         }
 
-    def get_student_uid(self) -> str:
-        """Extract the student's TronClass alphanumeric UID from `/user/index`."""
-        resp = self.http.get_raw("/user/index", accept="text/html")
+    def get_student_uid(self, *, refresh: bool = False) -> str:
+        """Extract the student's TronClass alphanumeric UID from `/user/index` (with TTL cache)."""
+        now = time.monotonic()
+        if not refresh and self._app_cache_ttl > 0:
+            with self._cache_lock:
+                if self._cached_uid is not None and (now - self._cached_uid[1]) < self._app_cache_ttl:
+                    return self._cached_uid[0]
+
+        try:
+            resp = self.http.get_raw("/user/index", accept="text/html")
+        except AppError as exc:
+            if exc.code == "not_authenticated":
+                self.invalidate_cache()
+            raise
         if resp.status_code != 200:
             raise AppError("uid_not_found", f"無法讀取 /user/index（HTTP {resp.status_code}）。")
         match = LOAD_APPS_UID_RE.search(resp.text)
         if not match:
             raise AppError("uid_not_found", "無法從 /user/index 解析應用中心 UID。")
-        return match.group(1).strip()
+        uid = match.group(1).strip()
+        if self._app_cache_ttl > 0:
+            with self._cache_lock:
+                self._cached_uid = (uid, time.monotonic())
+        return uid
 
-    def _fetch_raw_permissions(self) -> tuple[Any, str]:
-        uid = self.get_student_uid()
-        return self.http.get_json(f"{APPS_PANEL_BASE_URL}/api/users/{uid}/permissions")
+    def _fetch_raw_permissions(self, *, refresh: bool = False) -> tuple[Any, str]:
+        now = time.monotonic()
+        if not refresh and self._app_cache_ttl > 0:
+            with self._cache_lock:
+                if (
+                    self._cached_permissions is not None
+                    and (now - self._cached_permissions[2]) < self._app_cache_ttl
+                ):
+                    return self._cached_permissions[0], self._cached_permissions[1]
+
+        uid = self.get_student_uid(refresh=refresh)
+        try:
+            data, source_url = self.http.get_json(f"{APPS_PANEL_BASE_URL}/api/users/{uid}/permissions")
+        except AppError as exc:
+            if exc.code == "not_authenticated":
+                self.invalidate_cache()
+            raise
+        if self._app_cache_ttl > 0:
+            with self._cache_lock:
+                self._cached_permissions = (data, source_url, time.monotonic())
+        return data, source_url
 
     @staticmethod
     def _sanitize_app_entry(app: dict[str, Any]) -> dict[str, Any]:

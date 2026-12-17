@@ -174,6 +174,18 @@ def _select_calendar(
     return candidates[0]
 
 
+def _purge_expired_calendar_cache(cache_dir: Path, cache_ttl_seconds: int) -> None:
+    if not cache_dir.exists() or cache_ttl_seconds < 0:
+        return
+    now = time.time()
+    for path in cache_dir.glob("*.pdf"):
+        try:
+            if (now - path.stat().st_mtime) >= cache_ttl_seconds:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def read_calendar_pdf(
     *,
     academic_year: str = "",
@@ -192,6 +204,7 @@ def read_calendar_pdf(
 
     target_cache_dir = cache_dir or resolve_paths().calendar_cache_dir
     target_cache_dir.mkdir(parents=True, exist_ok=True)
+    _purge_expired_calendar_cache(target_cache_dir, cache_ttl_seconds)
     digest = hashlib.sha256(selected.pdf_url.encode("utf-8")).hexdigest()[:16]
     pdf_path = target_cache_dir / f"{digest}.pdf"
 

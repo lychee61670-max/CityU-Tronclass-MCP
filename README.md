@@ -13,7 +13,7 @@
 </p>
 
 <p>
-  <code>v0.4.0</code> · <code>Python 3.11+</code> · <code>MCP 2.3</code> · <code>38 Tools</code> · <code>Docker</code> · <code>uv.lock</code> · <code>MIT License</code>
+  <code>v0.5.0</code> · <code>Python 3.11+</code> · <code>MCP 2.3</code> · <code>38 Tools</code> · <code>Docker</code> · <code>uv.lock</code> · <code>MIT License</code>
 </p>
 
 <p>
@@ -54,7 +54,7 @@
 - **原生適配微軟 SSO + Authenticator 二次驗證**：提供 `login-browser` 一鍵彈出 Edge / Chrome 登入窗口（支持 Windows / macOS `.app` / Linux），自動同步 `tronclass.cityu.edu.mo` 與 `urp.cityu.edu.mo` 多域名 Cookie。
 - **智能 URP 課表解析與 `.ics` 日曆導出**：直接讀取 URP 週課表，自動合併相鄰節次、標註「補課」與「停課」、跳過停課時段並保留澳門公眾假期標題，生成標準 RFC 5545（`Asia/Macau` 時區）`.ics`。
 - **無 Cookie 直連流式讀課件**：`read_course_file` 流式下載並快取課程文件（7 天 TTL 快取），支援 **PDF**、**PPTX（含表格與演講者備忘錄）**、**DOCX** 與純文本分頁提取。
-- **開箱分發與跨平台企業級加固**：提供 `uv.lock` 鎖版、GitHub Releases `.whl` + `SHA256SUMS.txt`、Docker / `docker-compose.yml`、線程安全原子鎖會話庫、遠端 Streamable HTTP 強制 Bearer 鑑權，以及全自動環境診斷 `doctor`。
+- **跨平台與 v0.5.0 安全強化**：進程級 + 文件級跨進程鎖保證多客戶端不互相覆蓋 Cookie、所有工具以非阻塞 `async` 協程執行並共享主機限速、MCP `.ics` 匯出鎖定在 `~/Downloads`（不再信任不可控的 `cwd`）並自動附帶 `VTIMEZONE` 與穩定 `UID`、`logout` 自動清除本地課件明文快取。
 
 ---
 
@@ -64,7 +64,7 @@
   Claude Desktop / Cursor / Codex / Cherry Studio / Custom MCP Client
                     │  stdio (default)  /  Streamable HTTP (Bearer)
                     ▼
-          CityU-Tronclass-MCP (v0.4.0 · 38 Tools · Read-Only + .ics)
+          CityU-Tronclass-MCP (v0.5.0 · 38 Tools · Async Non-Blocking · Read-Only + .ics)
             ├── Public Campus ─────► cityu.edu.mo (Calendars) · lib.cityu.edu.mo · Primo VE · registry.cityu.edu.mo
             ├── TronClass Portal ──► tronclass.cityu.edu.mo + tcmedia (PPTX/PDF/DOCX/Discussions/Rollcalls)
             ├── URP Academic ──────► urp.cityu.edu.mo (Timetable / GPA / Office Hours / Study Map / Tuition)
@@ -84,7 +84,7 @@
 前往 [GitHub Releases](https://github.com/lychee61670-max/CityU-Tronclass-MCP/releases) 下載最新的 `.whl` 文件與 `SHA256SUMS.txt` 校驗後直接安裝：
 
 ```bash
-pip install cityu_tronclass_mcp-0.4.0-py3-none-any.whl
+pip install cityu_tronclass_mcp-0.5.0-py3-none-any.whl
 ```
 
 ### 方式三：源碼 / `uv` 安裝（推薦開發或鎖定依賴版本）
@@ -169,15 +169,15 @@ cityu-tronclass-mcp connect generic
 
 #### 第三步（可選）：啟動 Streamable HTTP 模式
 
-如果你需要從遠端機器或瀏覽器端工具連接本服務，可以啟動 Streamable HTTP 傳輸。為了安全起見，綁定非本機回環地址時**必須**顯式傳入 `--allow-remote` 且設置長度不少於 16 個字元的環境變量 `CITYU_TRONCLASS_MCP_HTTP_TOKEN`：
+如果你需要從遠端機器或瀏覽器端工具連接本服務，可以啟動 Streamable HTTP 傳輸。**從 `v0.5.0` 起，即使僅監聽本機 `127.0.0.1`，預設也會自動生成一次性 Bearer Token 並輸出到 stderr**（如明確不需要驗證可加 `--no-auth`）；綁定非本機位址時**必須**顯式傳入 `--allow-remote` 且設置不少於 16 個字元的 `CITYU_TRONCLASS_MCP_HTTP_TOKEN`，並強烈建議置於 HTTPS 反向代理之後或傳入 `--ssl-certfile` / `--ssl-keyfile`：
 
 ```powershell
-# Windows PowerShell 示例
+# Windows PowerShell 遠端模式示例
 $env:CITYU_TRONCLASS_MCP_HTTP_TOKEN = "your-random-token-at-least-16-chars"
-cityu-tronclass-mcp serve --transport streamable-http --host 0.0.0.0 --port 8765 --allow-remote
+cityu-tronclass-mcp serve --transport streamable-http --host 0.0.0.0 --port 8765 --allow-remote --ssl-certfile cert.pem --ssl-keyfile key.pem
 ```
 
-僅本機調試則無需 `--allow-remote`：
+僅本機調試（無需 `--allow-remote`，會自動印出本機 Bearer Token）：
 
 ```bash
 cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 8765
@@ -195,7 +195,8 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 | | `cityu-tronclass-mcp setup` | 啟動本地 Web 嚮導輔助配置或匯入 Cookie |
 | | `cityu-tronclass-mcp login --cookie-stdin` | 從標準輸入讀取 Cookie 字串並加密保存 |
 | | `cityu-tronclass-mcp status --verify` | 查看會話狀態並遠端校驗有效性 |
-| | `cityu-tronclass-mcp logout` | 徹底清除本地加密會話、`keyring` 條目與密鑰文件 |
+| | `cityu-tronclass-mcp logout` | 徹底清除本地加密會話、`keyring` 條目、密鑰文件與課件快取（可加 `--keep-cache` 保留快取） |
+| | `cityu-tronclass-mcp cache clear` | 清空本機下載的課件與官方校曆 PDF 快取 |
 | **課表與日曆** | `cityu-tronclass-mcp calendar list` | 列出官方網站最新校曆 PDF 列表 |
 | | `cityu-tronclass-mcp calendar read --track regular` | 解析指定學年與學制的校曆正文（支持 `evening_4_term`） |
 | | `cityu-tronclass-mcp timetable --week 0` | 查看 URP 本學期真實週課表（`--merge-gap` 可合併相鄰課節） |
@@ -283,7 +284,7 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 | `export_todos_to_ics` | 寫入本地文件 | 將 TronClass 所有有截止時間的待辦作業導出為日程提醒 `.ics` |
 | `export_timetable_to_ics` | 寫入本地文件 | 將結構化重複課程時段展開為整學期事件（支持手動排除假期日期）並生成 `.ics` |
 
-> 安全限制：三個 `.ics` 導出工具默認僅允許寫入當前工作目錄（或允許目錄範圍內），`overwrite=False` 防止誤覆蓋已有文件。
+> 安全與上下文限制：三個 MCP `.ics` 導出工具默認僅允許寫入下載目錄（`~/Downloads`）或 `CITYU_TRONCLASS_MCP_EXPORT_DIR`（不再信任客戶端啟動工作目錄 `cwd`），`overwrite=False` 防止誤覆蓋，且成功寫入 `output_path` 後默認省略 `ics_content` 以節省模型上下文（如需原文可傳 `include_content=True`）。
 
 ---
 
@@ -292,8 +293,9 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 **1. 為什麼我在 TronClass 網頁直接輸入學號密碼會顯示「帳號被禁用」？**
 澳門城市大學校園帳號由微軟統一身份認證（Microsoft Entra ID + Authenticator 二次驗證）接管，直接在傳統 Keycloak 帳號密碼框登入會觸發校方禁用提示。請點擊頁面的 **「統一身份認證登入」**，或者直接使用本項目的 `cityu-tronclass-mcp login-browser` 彈出瀏覽器完成登入。
 
-**2. 我的帳號密碼和 Cookie 安全嗎？會不會被上傳或泄露？**
-所有憑據完全保存在你的本機：Cookie 經 `Fernet`（AES-128-CBC + HMAC）對稱加密後存於本地數據目錄，密鑰優先託管在操作系統憑據管理器（Windows Credential Manager / macOS Keychain / Linux SecretService）；且整個服務**嚴格唯讀**教務與學習數據（不會幫你代交作業、退選課或修改任何賬號設置），所有發給 AI 的結果也會預先過濾學號與真實姓名。更多細節請參閱 [SECURITY.md](SECURITY.md)。
+**2. 我的帳號密碼和 Cookie 安全嗎？教務數據會離開本機嗎？**
+- **帳號密碼與會話憑據絕不離開本機**：密碼不會被記錄，Cookie 經 `Fernet`（AES-128-CBC + HMAC）對稱加密後存於本地數據目錄，密鑰優先託管在操作系統憑據管理器（Windows Credential Manager / macOS Keychain / Linux SecretService；無憑證庫環境下會改用受限權限的同目錄 `.vault.key`）；整個服務嚴格唯讀教務與學習數據（不會代交作業、退選課或修改帳號設定），回傳數據預設過濾學號與姓名等敏感識別欄位。
+- **數據流向說明**：當你透過 Claude、Cursor、Codex 等客戶端調用工具時，**工具返回的課表、作業、成績或學費帳單摘要會作為對話內容發送給你選用的 AI 客戶端與模型服務商**，因此建議只連接你信任的模型服務。更多細節請參閱 [SECURITY.md](SECURITY.md)。
 
 **3. 導出的 `.ics` 文件怎麼導入 Apple 日曆 / Google 日曆 / Outlook？**
 - **macOS / iPhone**：雙擊 `.ics` 文件或透過隔空投送打開，選擇「添加到新日曆（如 CityU 課表）」即可一鍵批量導入，之後想清空重導只需刪除該獨立日曆。

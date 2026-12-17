@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -76,7 +78,28 @@ def _client_config_path(client: str) -> Path | None:
     return None
 
 
-def _apply_codex_toml(target: Path, section_toml: str) -> None:
+def _atomic_write_text_with_backup(target: Path, content: str) -> Path | None:
+    """Create a `.bak` backup if `target` exists and atomically replace `target`."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup_path: Path | None = None
+    if target.exists():
+        backup_path = target.with_name(f"{target.name}.bak")
+        shutil.copy2(target, backup_path)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, target)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return backup_path
+
+
+def _apply_codex_toml(target: Path, section_toml: str) -> Path | None:
     existing_text = target.read_text(encoding="utf-8") if target.exists() else ""
     if existing_text.strip():
         try:
@@ -98,8 +121,7 @@ def _apply_codex_toml(target: Path, section_toml: str) -> None:
     except tomllib.TOMLDecodeError as exc:
         raise AppError("invalid_client_config", f"產生的 Codex TOML 驗證失敗：{exc}") from exc
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(updated, encoding="utf-8")
+    return _atomic_write_text_with_backup(target, updated)
 
 
 def connect_client(
@@ -135,8 +157,9 @@ def connect_client(
         )
 
     if client == "codex":
-        _apply_codex_toml(target, snippet["codex_toml"])
+        backup_path = _apply_codex_toml(target, snippet["codex_toml"])
         result["applied"] = True
+        result["backup_path"] = str(backup_path) if backup_path else None
         return result
 
     existing: dict[str, Any] = {}
@@ -163,7 +186,9 @@ def connect_client(
     servers["cityu-tronclass"] = snippet["config"]["mcpServers"]["cityu-tronclass"]
     existing["mcpServers"] = servers
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    backup_path = _atomic_write_text_with_backup(
+        target, json.dumps(existing, indent=2, ensure_ascii=False) + "\n"
+    )
     result["applied"] = True
+    result["backup_path"] = str(backup_path) if backup_path else None
     return result

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
+import shutil
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,7 +18,7 @@ import httpx
 from pptx import Presentation
 from pypdf import PdfReader
 
-from .config import ALLOWED_MEDIA_HOSTS, BASE_URL, resolve_paths
+from .config import ALLOWED_MEDIA_HOSTS, BASE_URL, IDENTITY_HOST, AppPaths, resolve_paths
 from .errors import AppError
 from .http_client import TronClassHttpClient, ensure_allowed_url, stream_download_verified
 from .tronclass import TronClassClient
@@ -163,13 +166,82 @@ def _meta_file_path(target_dir: Path, upload_id: int) -> Path:
     return target_dir / f"upload_{upload_id}.meta.json"
 
 
+def _extracted_text_path(target_dir: Path, upload_id: int) -> Path:
+    return target_dir / f"upload_{upload_id}.extracted.txt"
+
+
+def purge_expired_material_cache(target_dir: Path, cache_ttl_seconds: int) -> int:
+    """Remove orphaned `.download` files and expired material cache entries."""
+    if not target_dir.exists():
+        return 0
+    removed = 0
+    now = time.time()
+
+    for orphan in target_dir.glob("*.download"):
+        with contextlib.suppress(OSError):
+            orphan.unlink()
+            removed += 1
+
+    if cache_ttl_seconds <= 0:
+        return removed
+
+    for meta_path in target_dir.glob("upload_*.meta.json"):
+        expired = False
+        cached_name = ""
+        extracted_name = ""
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            cached_name = str(meta.get("cached_file") or "")
+            extracted_name = str(meta.get("extracted_file") or "")
+            cached_at = float(meta.get("cached_at") or 0)
+            if (now - cached_at) >= cache_ttl_seconds:
+                expired = True
+        except Exception:
+            expired = True
+
+        if not expired:
+            continue
+
+        for name in (cached_name, extracted_name):
+            if name:
+                rel = target_dir / Path(name).name
+                if rel.exists():
+                    with contextlib.suppress(OSError):
+                        rel.unlink()
+                        removed += 1
+        with contextlib.suppress(OSError):
+            meta_path.unlink()
+            removed += 1
+
+    return removed
+
+
+def clear_all_caches(paths: AppPaths | None = None) -> dict[str, int]:
+    """Clear all locally cached course materials and public calendar PDFs."""
+    resolved = paths or resolve_paths()
+    removed_materials = 0
+    removed_calendars = 0
+
+    if resolved.materials_cache_dir.exists():
+        removed_materials = sum(1 for p in resolved.materials_cache_dir.rglob("*") if p.is_file())
+        shutil.rmtree(resolved.materials_cache_dir, ignore_errors=True)
+    if resolved.calendar_cache_dir.exists():
+        removed_calendars = sum(1 for p in resolved.calendar_cache_dir.rglob("*") if p.is_file())
+        shutil.rmtree(resolved.calendar_cache_dir, ignore_errors=True)
+
+    return {
+        "materials_removed": removed_materials,
+        "calendars_removed": removed_calendars,
+    }
+
+
 def _load_fresh_cached_upload(
     target_dir: Path,
     upload_id: int,
     *,
     requested_filename: str = "",
     cache_ttl_seconds: int = DEFAULT_MATERIAL_CACHE_TTL_SECONDS,
-) -> tuple[Path, str] | None:
+) -> tuple[Path, str, Path | None, dict[str, Any] | None] | None:
     meta_path = _meta_file_path(target_dir, upload_id)
     if not meta_path.exists():
         return None
@@ -184,10 +256,18 @@ def _load_fresh_cached_upload(
         return None
     if requested_filename and stored_filename and requested_filename != stored_filename:
         return None
-    candidate = target_dir / cached_name
+    candidate = target_dir / Path(cached_name).name
     if not candidate.is_file() or candidate.stat().st_size == 0:
         return None
-    return candidate, stored_filename or candidate.name
+
+    extracted_name = str(meta.get("extracted_file") or "")
+    extract_meta = meta.get("extract_meta") if isinstance(meta.get("extract_meta"), dict) else None
+    extracted_path: Path | None = None
+    if extracted_name:
+        ext_candidate = target_dir / Path(extracted_name).name
+        if ext_candidate.is_file():
+            extracted_path = ext_candidate
+    return candidate, stored_filename or candidate.name, extracted_path, extract_meta
 
 
 def download_and_read_upload(
@@ -209,6 +289,8 @@ def download_and_read_upload(
 
     target_dir = cache_dir or resolve_paths().materials_cache_dir
     target_dir.mkdir(parents=True, exist_ok=True)
+    if cache_ttl_seconds > 0:
+        purge_expired_material_cache(target_dir, cache_ttl_seconds)
 
     blob_path = f"/api/uploads/{upload_id}/blob"
     source_url = f"{BASE_URL}{blob_path}"
@@ -226,64 +308,108 @@ def download_and_read_upload(
     )
     from_cache = cached is not None
 
+    extracted_path_hit: Path | None = None
+    extract_meta_hit: dict[str, Any] | None = None
+
     if cached is not None:
-        cached_path, resolved_name = cached
+        cached_path, resolved_name, extracted_path_hit, extract_meta_hit = cached
     else:
         client = http_client or TronClassHttpClient(vault)
-        resp = client.get_raw(blob_path, accept="*/*", allow_identity_redirect=False, follow_redirects=False)
-
         resolved_name = requested_name
         staged_path = target_dir / f"upload_{upload_id}.download"
+        signed_redirect_url: str | None = None
 
-        if 300 <= resp.status_code < 400:
-            location = resp.headers.get("location", "")
-            if not location:
-                raise AppError("download_failed", "課件下載未返回有效的重導向位址。")
-            signed_url = urljoin(source_url, location)
-            ensure_allowed_url(
-                signed_url,
-                allowed_hosts=ALLOWED_MEDIA_HOSTS,
-                error_code="disallowed_media_host",
-            )
-            _, headers_lower, final_url = stream_download_verified(
-                signed_url,
-                staged_path,
-                allowed_hosts=ALLOWED_MEDIA_HOSTS,
-                max_bytes=MAX_MATERIAL_BYTES,
-                cookies=None,  # Cookieless download for signed media URL
-                timeout=30.0,
-                transport=media_transport,
-                host_error_code="disallowed_media_host",
-                size_error_code="file_too_large",
-                fetch_error_code="download_failed",
-            )
-        elif resp.status_code >= 400:
-            raise AppError("download_failed", f"下載課件失敗（HTTP {resp.status_code}）。")
-        else:
-            if len(resp.content) > MAX_MATERIAL_BYTES:
-                raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
-            staged_path.write_bytes(resp.content)
-            headers_lower = {str(k).lower(): str(v) for k, v in resp.headers.items()}
-            final_url = str(resp.url)
+        try:
+            with client.stream_first_hop(blob_path, accept="*/*", timeout=30.0) as (
+                status_code,
+                headers_lower,
+                final_url,
+                iter_bytes_fn,
+            ):
+                if 300 <= status_code < 400:
+                    location = headers_lower.get("location", "")
+                    if not location:
+                        raise AppError("download_failed", "課件下載未返回有效的重導向位址。")
+                    candidate_url = urljoin(source_url, location)
+                    loc_host = (urlparse(candidate_url).hostname or "").lower()
+                    if (
+                        loc_host == IDENTITY_HOST
+                        or loc_host.endswith(".microsoftonline.com")
+                        or "/login" in candidate_url.lower()
+                    ):
+                        raise AppError(
+                            "not_authenticated",
+                            "課件下載會話已失效並被重導向至登入頁。",
+                            hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                        )
+                    ensure_allowed_url(
+                        candidate_url,
+                        allowed_hosts=ALLOWED_MEDIA_HOSTS,
+                        error_code="disallowed_media_host",
+                    )
+                    signed_redirect_url = candidate_url
+                elif status_code >= 400:
+                    raise AppError("download_failed", f"下載課件失敗（HTTP {status_code}）。")
+                else:
+                    content_len = headers_lower.get("content-length", "")
+                    if content_len.isdigit() and int(content_len) > MAX_MATERIAL_BYTES:
+                        raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
+                    total = 0
+                    with staged_path.open("wb") as fh:
+                        for chunk in iter_bytes_fn(chunk_size=65536):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > MAX_MATERIAL_BYTES:
+                                raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
+                            fh.write(chunk)
 
-        if not resolved_name:
-            cd = headers_lower.get("content-disposition", "")
-            cd_match = CD_FILENAME_RE.search(cd)
-            if cd_match:
-                resolved_name = _safe_filename(unquote(cd_match.group(1).strip('"')), "")
-        if not resolved_name:
-            url_name = Path(urlparse(final_url).path).name
-            resolved_name = _safe_filename(unquote(url_name), f"upload_{upload_id}")
+            if signed_redirect_url is not None:
+                _, headers_lower, final_url = stream_download_verified(
+                    signed_redirect_url,
+                    staged_path,
+                    allowed_hosts=ALLOWED_MEDIA_HOSTS,
+                    max_bytes=MAX_MATERIAL_BYTES,
+                    cookies=None,  # Cookieless download for signed media URL
+                    timeout=30.0,
+                    transport=media_transport,
+                    host_error_code="disallowed_media_host",
+                    size_error_code="file_too_large",
+                    fetch_error_code="download_failed",
+                )
 
-        ext = Path(resolved_name).suffix.lower() or ".bin"
-        cached_path = target_dir / f"upload_{upload_id}{ext}"
-        staged_path.replace(cached_path)
+            if not resolved_name:
+                cd = headers_lower.get("content-disposition", "")
+                cd_match = CD_FILENAME_RE.search(cd)
+                if cd_match:
+                    resolved_name = _safe_filename(unquote(cd_match.group(1).strip('"')), "")
+            if not resolved_name:
+                url_name = Path(urlparse(final_url).path).name
+                resolved_name = _safe_filename(unquote(url_name), f"upload_{upload_id}")
+
+            ext = Path(resolved_name).suffix.lower() or ".bin"
+            cached_path = target_dir / f"upload_{upload_id}{ext}"
+            os.replace(staged_path, cached_path)
+        finally:
+            if staged_path.exists():
+                with contextlib.suppress(OSError):
+                    staged_path.unlink()
+
+    if extracted_path_hit is not None and extract_meta_hit is not None:
+        text = extracted_path_hit.read_text(encoding="utf-8")
+        meta = dict(extract_meta_hit)
+    else:
+        text, meta = extract_document_text(cached_path, filename=resolved_name)
+        extracted_path = _extracted_text_path(target_dir, upload_id)
+        extracted_path.write_text(text, encoding="utf-8")
         _meta_file_path(target_dir, upload_id).write_text(
             json.dumps(
                 {
                     "upload_id": upload_id,
                     "filename": resolved_name,
                     "cached_file": cached_path.name,
+                    "extracted_file": extracted_path.name,
+                    "extract_meta": meta,
                     "size_bytes": cached_path.stat().st_size,
                     "cached_at": time.time(),
                 },
@@ -292,8 +418,6 @@ def download_and_read_upload(
             + "\n",
             encoding="utf-8",
         )
-
-    text, meta = extract_document_text(cached_path, filename=resolved_name)
     safe_offset = max(0, offset)
     safe_max = max(1, min(max_chars, 30000))
     total_chars = len(text)

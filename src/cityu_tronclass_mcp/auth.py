@@ -32,7 +32,7 @@ def _extract_cookies_from_client(client: httpx.Client) -> list[StoredCookie]:
             continue
         if not cookie.name or not cookie.value:
             continue
-        key = (cookie.name, cookie.domain, cookie.path or "/")
+        key = (cookie.name, domain, cookie.path or "/")
         if key in seen:
             continue
         seen.add(key)
@@ -40,7 +40,7 @@ def _extract_cookies_from_client(client: httpx.Client) -> list[StoredCookie]:
             StoredCookie(
                 name=cookie.name,
                 value=cookie.value,
-                domain=cookie.domain or TRONCLASS_HOST,
+                domain=domain or TRONCLASS_HOST,
                 path=cookie.path or "/",
                 expires=int(cookie.expires) if cookie.expires is not None else None,
             )

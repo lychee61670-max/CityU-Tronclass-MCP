@@ -2,6 +2,17 @@
 
 All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
+## [0.5.0] - 2026-12-17
+
+### Security & Reliability Hardening (Issue #1)
+- **Tighter MCP `.ics` Export Sandbox**: MCP export tools now exclude untrusted `cwd` and reject filesystem roots (`/`, `C:\`), restricting writes to `~/Downloads` or `CITYU_TRONCLASS_MCP_EXPORT_DIR` while keeping `cwd` relative support for explicit CLI commands (`export-timetable-ics`, `export-todos-ics`).
+- **RFC 5545 `VTIMEZONE` & Stable UIDs**: `.ics` generation now emits `VTIMEZONE` (`TZID:Asia/Macau`) via `cal.add_missing_timezones()` (`icalendar>=6.1`), uses stable event UIDs across classroom/deadline updates, includes `LAST-MODIFIED`, and omits bulky `ics_content` from MCP responses when written to `output_path` (override with `include_content=True`).
+- **Non-Blocking Async Tools & Shared Host Rate Limiting**: Wrapped all 38 MCP tools as `async` handlers running via `anyio.to_thread.run_sync`, introduced process-wide per-host `RateLimiter` sharing, and injected the shared `TronClassClient` into URP clients.
+- **Cross-Process Vault Lock & Normalized Cookie Pruning**: Added re-entrant cross-process file locking (`msvcrt` / `fcntl`), normalized cookie deduplication keys, pruned server-deleted cookies on save, and disclosed `fallback_file` security boundary in `status`.
+- **Loopback HTTP Auth & Connection Guards**: Auto-generates an ephemeral Bearer token on loopback Streamable HTTP unless `--no-auth` is passed, rejects `websocket` / non-HTTP scopes (`1008`), enforces loopback DNS rebinding `TransportSecuritySettings`, supports `--ssl-certfile` / `--ssl-keyfile`, and explicitly declares `uvicorn>=0.34` in `pyproject.toml` with lazy CLI import.
+- **Cache Hygiene & Setup Origin Check**: `logout` now clears downloaded materials cache by default (`--keep-cache` to preserve), added `cityu-tronclass-mcp cache clear`, auto-purges expired material/calendar caches and orphan `.download` files, and fixed `require_origin_match=True` handling in `setup_web.py`.
+- **Materials Streaming, Browser SSO Resilience & PII Scrubbing**: Streamed direct 200 courseware downloads without full memory buffering, disambiguated 403/login redirects, cached extracted upload text (`.extracted.txt`) + Application Center UID/permissions, isolated `.bak` atomic client config backups on `connect --apply`, scrubbed nested payloads > depth 8 (`<truncated>`) plus assignment `meta` and `user_no`, added `CITYU_TRONCLASS_MCP_DEBUG=1` scrubbed tracebacks, and auto-generated `get_capabilities` tool lists from `@tool` registration.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added

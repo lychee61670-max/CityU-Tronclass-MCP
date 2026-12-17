@@ -283,8 +283,17 @@ class UrpServicesClient(UrpBaseClient):
         timeout: float = 20.0,
         rpm: int = 60,
         transport: Any = None,
+        tronclass: Any = None,
+        rate_limiter: Any = None,
     ) -> None:
-        super().__init__(vault, timeout=timeout, rpm=rpm, transport=transport)
+        super().__init__(
+            vault,
+            timeout=timeout,
+            rpm=rpm,
+            transport=transport,
+            tronclass=tronclass,
+            rate_limiter=rate_limiter,
+        )
 
     def get_academic_records(self) -> dict[str, Any]:
         with self._session_client() as client:

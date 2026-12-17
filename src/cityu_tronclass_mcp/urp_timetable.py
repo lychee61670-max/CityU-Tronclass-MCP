@@ -342,8 +342,17 @@ class UrpTimetableClient(UrpBaseClient):
         timeout: float = 20.0,
         rpm: int = 60,
         transport: Any = None,
+        tronclass: Any = None,
+        rate_limiter: Any = None,
     ) -> None:
-        super().__init__(vault, timeout=timeout, rpm=rpm, transport=transport)
+        super().__init__(
+            vault,
+            timeout=timeout,
+            rpm=rpm,
+            transport=transport,
+            tronclass=tronclass,
+            rate_limiter=rate_limiter,
+        )
 
     def _open_schedule_page(self, client: Any) -> tuple[BeautifulSoup, str]:
         resp = self._open_campus_app(client, ("課表", "课表", "teaching timetable", "timetable"))

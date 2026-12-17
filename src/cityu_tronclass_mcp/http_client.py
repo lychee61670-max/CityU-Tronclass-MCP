@@ -7,7 +7,7 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -29,18 +29,47 @@ from .vault import SessionRecord, SessionVault, StoredCookie
 class RateLimiter:
     """Thread-safe minimum-interval rate limiter that sleeps outside the lock."""
 
-    def __init__(self, rpm: int = 30) -> None:
+    def __init__(
+        self,
+        rpm: int = 30,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._min_interval = 60.0 / max(1, rpm)
         self._lock = threading.Lock()
         self._next_allowed = 0.0
+        self._clock = clock
+        self._sleeper = sleeper
 
     def wait(self) -> None:
         with self._lock:
-            now = time.monotonic()
+            now = self._clock()
             delay = max(0.0, self._next_allowed - now)
             self._next_allowed = max(now, self._next_allowed) + self._min_interval
         if delay > 0:
-            time.sleep(delay)
+            self._sleeper(delay)
+
+
+_LIMITERS_LOCK = threading.Lock()
+_SHARED_LIMITERS: dict[str, RateLimiter] = {}
+
+
+def get_shared_rate_limiter(host: str, rpm: int = 30) -> RateLimiter:
+    """Return a process-wide shared RateLimiter keyed by normalized hostname."""
+    key = host.strip().lower()
+    with _LIMITERS_LOCK:
+        limiter = _SHARED_LIMITERS.get(key)
+        if limiter is None:
+            limiter = RateLimiter(rpm=rpm)
+            _SHARED_LIMITERS[key] = limiter
+        return limiter
+
+
+def reset_shared_rate_limiters() -> None:
+    """Clear shared process-wide limiters (primarily for tests)."""
+    with _LIMITERS_LOCK:
+        _SHARED_LIMITERS.clear()
 
 
 def _not_authenticated_error(reason: str = "") -> AppError:
@@ -175,10 +204,21 @@ def stream_download_verified(
     raise AppError("too_many_redirects", "下載重導向次數過多。")
 
 
-def persist_cookie_jar_updates(vault: SessionVault, record: SessionRecord, jar: Any) -> None:
-    """Merge refreshed allowlisted cookies from an httpx CookieJar back into SessionVault."""
+def normalize_cookie_key(name: str, domain: str, path: str = "/") -> tuple[str, str, str]:
+    """Normalize a cookie deduplication key (`(name, host, path)`)."""
+    return (name, domain.lstrip(".").lower(), path or "/")
+
+
+def persist_cookie_jar_updates(
+    vault: SessionVault,
+    record: SessionRecord,
+    jar: Any,
+    *,
+    sent_keys: set[tuple[str, str, str]] | None = None,
+) -> None:
+    """Merge refreshed allowlisted cookies (and remove server-deleted ones) in SessionVault."""
     now = time.time()
-    updates: list[StoredCookie] = []
+    jar_map: dict[tuple[str, str, str], StoredCookie] = {}
     for cookie in jar:
         domain = (cookie.domain or "").lstrip(".").lower()
         if domain not in ALLOWED_AUTH_HOSTS:
@@ -188,28 +228,43 @@ def persist_cookie_jar_updates(vault: SessionVault, record: SessionRecord, jar: 
         exp = int(cookie.expires) if cookie.expires is not None else None
         if exp is not None and exp <= now:
             continue
-        updates.append(
-            StoredCookie(
-                name=cookie.name,
-                value=cookie.value,
-                domain=cookie.domain or TRONCLASS_HOST,
-                path=cookie.path or "/",
-                expires=exp,
-            )
+        path = cookie.path or "/"
+        key = normalize_cookie_key(cookie.name, domain, path)
+        jar_map[key] = StoredCookie(
+            name=cookie.name,
+            value=cookie.value,
+            domain=domain or TRONCLASS_HOST,
+            path=path,
+            expires=exp,
         )
 
-    if not updates:
+    removed_keys = (sent_keys - set(jar_map.keys())) if sent_keys else set()
+    if not jar_map and not removed_keys:
         return
 
     def _merge(latest: SessionRecord) -> SessionRecord | None:
-        merged: dict[tuple[str, str, str], StoredCookie] = {
-            (c.name, c.domain, c.path): c for c in latest.cookies
-        }
+        merged: dict[tuple[str, str, str], StoredCookie] = {}
         changed = False
-        for upd in updates:
-            key = (upd.name, upd.domain, upd.path)
-            existing = merged.get(key)
-            if existing is None or existing.value != upd.value or existing.expires != upd.expires:
+        for existing in latest.cookies:
+            norm_key = normalize_cookie_key(existing.name, existing.domain, existing.path)
+            if norm_key in removed_keys:
+                changed = True
+                continue
+            normalized_domain = norm_key[1] or existing.domain
+            if existing.domain != normalized_domain and norm_key in merged:
+                changed = True
+                continue
+            merged[norm_key] = StoredCookie(
+                name=existing.name,
+                value=existing.value,
+                domain=normalized_domain,
+                path=norm_key[2],
+                expires=existing.expires,
+            )
+
+        for key, upd in jar_map.items():
+            prev = merged.get(key)
+            if prev is None or prev.value != upd.value or prev.expires != upd.expires:
                 merged[key] = upd
                 changed = True
         if not changed:
@@ -234,8 +289,17 @@ def build_valid_cookies(record: SessionRecord) -> httpx.Cookies:
         domain = cookie.domain.lstrip(".").lower()
         if domain not in ALLOWED_AUTH_HOSTS:
             continue
-        jar.set(cookie.name, cookie.value, domain=cookie.domain, path=cookie.path or "/")
+        jar.set(cookie.name, cookie.value, domain=domain, path=cookie.path or "/")
     return jar
+
+
+def collect_jar_keys(jar: httpx.Cookies) -> set[tuple[str, str, str]]:
+    """Return normalized keys currently present in an `httpx.Cookies` jar."""
+    return {
+        normalize_cookie_key(c.name, c.domain or TRONCLASS_HOST, c.path or "/")
+        for c in jar.jar
+        if c.name and c.value
+    }
 
 
 class TronClassHttpClient:
@@ -249,10 +313,11 @@ class TronClassHttpClient:
         rpm: int = 30,
         timeout: float = 20.0,
         transport: httpx.BaseTransport | None = None,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self.vault = vault or SessionVault()
         self.base_url = base_url.rstrip("/")
-        self.rate_limiter = RateLimiter(rpm=rpm)
+        self.rate_limiter = rate_limiter or get_shared_rate_limiter(TRONCLASS_HOST, rpm=rpm)
         self.timeout = timeout
         self._transport = transport
 
@@ -276,6 +341,16 @@ class TronClassHttpClient:
             raise _not_authenticated_error()
         return record
 
+    def _check_403_reason(self, client: httpx.Client, request_url: str) -> AppError:
+        """Disambiguate session expiry from resource-level 403 permission denials."""
+        if urlparse(request_url).path == "/api/my-semesters":
+            return _not_authenticated_error("HTTP 403")
+        with contextlib.suppress(httpx.HTTPError):
+            probe = client.get(f"{self.base_url}/api/my-semesters", headers={"Accept": "application/json"})
+            if probe.status_code == 200:
+                return AppError("forbidden", "無權存取該資源（HTTP 403），目前登入會話仍有效。")
+        return _not_authenticated_error("HTTP 403")
+
     def get_raw(
         self,
         path_or_url: str,
@@ -288,6 +363,7 @@ class TronClassHttpClient:
     ) -> httpx.Response:
         record = self._load_session()
         cookies = build_valid_cookies(record)
+        sent_keys = collect_jar_keys(cookies)
         current_url = self._resolve_url(path_or_url)
         self._ensure_allowed_host(current_url)
 
@@ -316,7 +392,9 @@ class TronClassHttpClient:
 
                 if 300 <= response.status_code < 400:
                     if not follow_redirects:
-                        persist_cookie_jar_updates(self.vault, record, client.cookies.jar)
+                        persist_cookie_jar_updates(
+                            self.vault, record, client.cookies.jar, sent_keys=sent_keys
+                        )
                         return response
                     location = response.headers.get("location", "")
                     if not location:
@@ -328,13 +406,61 @@ class TronClassHttpClient:
                     current_url = next_url
                     continue
 
-                if response.status_code in {401, 403}:
-                    raise _not_authenticated_error(f"HTTP {response.status_code}")
+                if response.status_code == 401:
+                    raise _not_authenticated_error("HTTP 401")
+                if response.status_code == 403:
+                    raise self._check_403_reason(client, str(response.url))
 
-                persist_cookie_jar_updates(self.vault, record, client.cookies.jar)
+                persist_cookie_jar_updates(self.vault, record, client.cookies.jar, sent_keys=sent_keys)
                 return response
 
         raise AppError("too_many_redirects", "TronClass 重導向次數過多。")
+
+    def stream_first_hop(
+        self,
+        path_or_url: str,
+        *,
+        accept: str = "*/*",
+        timeout: float = 30.0,
+    ):
+        """Context manager returning `(status_code, headers_lower, final_url, iter_bytes_fn)` or raising."""
+        record = self._load_session()
+        cookies = build_valid_cookies(record)
+        sent_keys = collect_jar_keys(cookies)
+        target_url = self._resolve_url(path_or_url)
+        self._ensure_allowed_host(target_url)
+
+        client_kwargs: dict[str, Any] = {
+            "cookies": cookies,
+            "headers": {"User-Agent": DEFAULT_USER_AGENT, "Accept": accept},
+            "timeout": timeout,
+            "follow_redirects": False,
+            "verify": build_ssl_context(),
+        }
+        if self._transport is not None:
+            client_kwargs["transport"] = self._transport
+
+        @contextlib.contextmanager
+        def _cm():
+            with httpx.Client(**client_kwargs) as client:
+                self.rate_limiter.wait()
+                try:
+                    with client.stream("GET", target_url) as resp:
+                        if resp.status_code == 401:
+                            raise _not_authenticated_error("HTTP 401")
+                        if resp.status_code == 403:
+                            raise self._check_403_reason(client, str(resp.url))
+                        headers_lower = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+                        yield resp.status_code, headers_lower, str(resp.url), resp.iter_bytes
+                except httpx.HTTPError as exc:
+                    raise AppError(
+                        "network_error",
+                        f"請求 TronClass 失敗：{type(exc).__name__}",
+                        hint="請檢查本機網路或學校 TronClass 服務是否可達。",
+                    ) from exc
+                persist_cookie_jar_updates(self.vault, record, client.cookies.jar, sent_keys=sent_keys)
+
+        return _cm()
 
     def get_json(
         self,

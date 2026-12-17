@@ -6,9 +6,11 @@ import ipaddress
 import json
 import os
 import secrets
+import sys
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 
 from .errors import AppError
 
@@ -32,10 +34,17 @@ class BearerTokenASGIApp:
     def __init__(self, app: Any, token: str) -> None:
         self.app = app
         self._token = token
+        self.auth_token = token
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http":
+        scope_type = scope.get("type")
+        if scope_type == "lifespan":
             await self.app(scope, receive, send)
+            return
+        if scope_type == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        if scope_type != "http":
             return
 
         headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
@@ -72,18 +81,20 @@ def build_authenticated_http_app(
     host: str = "127.0.0.1",
     allow_remote: bool = False,
     auth_token: str = "",
+    no_auth: bool = False,
 ) -> Any:
-    """Build Streamable HTTP ASGI app with mandatory auth for non-loopback bindings."""
+    """Build Streamable HTTP ASGI app with default loopback auth and strict non-loopback guards."""
     token = (auth_token or os.environ.get(HTTP_TOKEN_ENV, "")).strip()
     loopback = is_loopback_host(host)
 
     if not loopback:
-        if not allow_remote:
+        if no_auth or not allow_remote:
             raise AppError(
                 "remote_http_forbidden",
                 f"拒絕將未授權的 HTTP MCP 綁定至非本機位址：{host}",
                 hint=(
-                    f"若確需遠端存取，請先設定至少 16 字元的 {HTTP_TOKEN_ENV} 並加上 --allow-remote 參數。"
+                    f"若確需遠端存取，請先設定至少 16 字元的 {HTTP_TOKEN_ENV}，加上 --allow-remote，"
+                    "並置於 HTTPS 反向代理或傳入 --ssl-certfile / --ssl-keyfile 之後。"
                 ),
             )
         if len(token) < 16:
@@ -92,8 +103,23 @@ def build_authenticated_http_app(
                 "非本機 HTTP 監聽必須提供至少 16 字元的 Bearer Token。",
                 hint=f"請設定環境變數 {HTTP_TOKEN_ENV}（至少 16 字元）後重試。",
             )
+    elif not no_auth and not token:
+        token = secrets.token_urlsafe(24)
+        print(
+            f"[cityu-tronclass-mcp] 本機 Streamable HTTP 已自動啟用 Bearer 驗證。本次暫時 Token：{token}",
+            file=sys.stderr,
+        )
 
-    app = server.streamable_http_app(host=host)
-    if token:
-        return BearerTokenASGIApp(app, token)
-    return app
+    security_settings = (
+        TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
+            allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
+        )
+        if loopback
+        else None
+    )
+    app = server.streamable_http_app(host=host, transport_security=security_settings)
+    if no_auth:
+        return app
+    return BearerTokenASGIApp(app, token)
