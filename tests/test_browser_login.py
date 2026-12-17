@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
 
-from cityu_tronclass_mcp.browser_login import filter_allowed_cdp_cookies, find_system_browser
+from cityu_tronclass_mcp.browser_login import (
+    _prepare_browser_profile,
+    filter_allowed_cdp_cookies,
+    find_system_browser,
+)
+from cityu_tronclass_mcp.config import resolve_paths
 from cityu_tronclass_mcp.errors import AppError
 
 
@@ -36,3 +42,24 @@ def test_find_system_browser_override(tmp_path: Path) -> None:
     with pytest.raises(AppError) as exc_info:
         find_system_browser(str(tmp_path / "missing.exe"))
     assert exc_info.value.code == "browser_not_found"
+
+
+def test_browser_profile_persists_by_default_and_ephemeral_is_temporary(isolated_env: Path) -> None:
+    persistent, cleanup = _prepare_browser_profile(paths=resolve_paths())
+    assert cleanup is False
+    assert persistent == resolve_paths().data_dir / "browser-profile"
+    marker = persistent / "marker.txt"
+    marker.write_text("kept", encoding="utf-8")
+
+    again, cleanup_again = _prepare_browser_profile(paths=resolve_paths())
+    assert again == persistent
+    assert cleanup_again is False
+    assert marker.exists()
+
+    ephemeral, cleanup_ephemeral = _prepare_browser_profile(ephemeral=True, paths=resolve_paths())
+    try:
+        assert cleanup_ephemeral is True
+        assert ephemeral != persistent
+        assert ephemeral.exists()
+    finally:
+        shutil.rmtree(ephemeral, ignore_errors=True)

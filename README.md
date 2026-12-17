@@ -37,7 +37,7 @@
 ## 核心亮点
 
 - **五大校園系統統一打通**：同時覆蓋 **TronClass**（課程、大綱、討論區、課堂、點名狀態、作業、公告、課件）、**URP 教務系統**（真實週課表、成績與 GPA、選課清單、教師 Office Hours、培養方案、學費賬單）、**圖書館系統**（Primo VE 館藏/索書號檢索、各校區開放時間、閉館公告）、**教務處網站**（選科指引公告與官方申請表格下載）與 **官方校曆 PDF**（免登入查詢）。
-- **原生適配微軟 SSO + Authenticator 二次驗證**：提供 `login-browser` 一鍵彈出 Edge / Chrome 登入窗口（支持 Windows / macOS `.app` / Linux），自動同步 `tronclass.cityu.edu.mo` 與 `urp.cityu.edu.mo` 多域名 Cookie。
+- **原生適配微軟 SSO + Authenticator 二次驗證**：提供 `login-browser` 一鍵彈出 Edge / Chrome 登入窗口（支持 Windows / macOS `.app` / Linux），默認使用專用的持久化瀏覽器配置記住微軟 SSO，以便日後自動刷新 TronClass 與 URP 會話；可用 `--ephemeral` 改回臨時配置。
 - **智能 URP 課表解析與 `.ics` 日曆導出**：直接讀取 URP 週課表，自動合併相鄰節次、標註「補課」與「停課」、跳過停課時段並保留澳門公眾假期標題，生成標準 RFC 5545（`Asia/Macau` 時區）`.ics`。
 - **Agent 自主下載課件入口**：`list_course_files` 回傳章節／活動位置、`course_url` 與 `allow_download`；`get_course_file_download_link` 每次建立 120 秒有效、只能使用一次的下載連結，由工作 Agent 自行用 HTTP 下載。學校 Cookie 不會交給 Agent，MCP 不再自動解析 Word／PPT／PDF。
 - **跨平台與安全/性能強化**：配置頁 CSP 與 POST 表單相容、CDP 連線強制直連回環地址並忽略 `HTTP_PROXY`、遠端 HTTP 預設要求 TLS／HTTPS 反向代理、公開範例 Token 會被拒絕、課件下載必須帶 `course_id` 並在簽發及使用連結時重新校驗 `allow_download`、TronClass／URP 預設共享限速提升至 120 RPM 且可用環境變數調整、課件列表與章節快取 30 秒／10 分鐘、URP 先使用已保存的 CityU CAS Cookie 完成 SSO 跳轉，以及可移植口令加密包 `export-session` / `import-session`。
@@ -50,7 +50,7 @@
   Claude Desktop / Cursor / Codex / Cherry Studio / Custom MCP Client
                     │  stdio (default)  /  Streamable HTTP (Bearer)
                     ▼
-          CityU-Tronclass-MCP (v0.6.1 · 38 Tools · Async Non-Blocking · Read-Only + .ics)
+          CityU-Tronclass-MCP (v0.6.2 · 38 Tools · Async Non-Blocking · Read-Only + .ics)
             ├── Public Campus ─────► cityu.edu.mo (Calendars) · lib.cityu.edu.mo · Primo VE · registry.cityu.edu.mo
             ├── TronClass Portal ──► tronclass.cityu.edu.mo + tcmedia (PPTX/PDF/DOCX/Discussions/Rollcalls)
             ├── URP Academic ──────► urp.cityu.edu.mo (Timetable / GPA / Office Hours / Study Map / Tuition)
@@ -70,7 +70,7 @@
 前往 [GitHub Releases](https://github.com/lychee61670-max/CityU-Tronclass-MCP/releases) 下載最新的 `.whl` 文件與 `SHA256SUMS.txt` 校驗後直接安裝：
 
 ```bash
-pip install cityu_tronclass_mcp-0.6.1-py3-none-any.whl
+pip install cityu_tronclass_mcp-0.6.2-py3-none-any.whl
 ```
 
 ### 方式三：源碼 / `uv` 安裝（推薦開發或鎖定依賴版本）
@@ -122,7 +122,7 @@ cityu-tronclass-mcp export-session | docker exec -i -e CITYU_TRONCLASS_MCP_SESSI
 
 #### 第一步：完成校園帳號登錄
 
-推薦使用 `login-browser`，會彈出本地 Edge / Chrome 窗口讓你正常點「統一身份認證登入」並完成微軟 Authenticator 二次驗證，登錄成功後自動捕獲並加密保存兩個域名（TronClass + URP）的會話：
+推薦使用 `login-browser`，會用一個專用且只允許目前使用者存取的 Edge / Chrome 配置記住微軟 SSO。首次請完成「統一身份認證登入」與 Authenticator；日後會話過期時再執行一次通常可直接复用已保存的 SSO 自動刷新，而不用重新輸入整套驗證。登錄成功後會自動加密保存 TronClass + URP 會話：
 
 ```bash
 cityu-tronclass-mcp login-browser
@@ -188,7 +188,7 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 
 | 分類 | 命令 | 說明 |
 | :--- | :--- | :--- |
-| **會話認證** | `cityu-tronclass-mcp login-browser` | 彈出瀏覽器完成微軟 SSO + Authenticator 登錄並抓取雙端 Cookie |
+| **會話認證** | `cityu-tronclass-mcp login-browser` | 彈出瀏覽器完成微軟 SSO，保存專用持久化登入配置並抓取雙端 Cookie（加 `--ephemeral` 則用完即刪） |
 | | `cityu-tronclass-mcp setup` | 啟動本地 Web 嚮導輔助配置或匯入 Cookie |
 | | `cityu-tronclass-mcp login --cookie-stdin` | 從標準輸入讀取 Cookie 字串並加密保存（僅含 TronClass，不含 URP） |
 | | `cityu-tronclass-mcp export-session [--out -]` | 用口令加密匯出完整雙端會話（含 URP），供無瀏覽器 / Docker 環境使用 |
@@ -304,7 +304,7 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 - **Outlook**：切換到日曆視圖 →「添加日曆」→「從文件上傳」即可。
 
 **4. 會話過期了怎麼辦？**
-如果 AI 提示會話已失效，只需在終端再次運行一次 `cityu-tronclass-mcp login-browser` 刷新 Cookie 即可，不需要重新配置 MCP 客戶端。
+如果 AI 提示會話已失效，只需在終端再次運行一次 `cityu-tronclass-mcp login-browser`；默認會复用專用瀏覽器配置中的微軟 SSO 自動刷新 Cookie。若使用 `--ephemeral` 或更換了系統帳號，則仍需重新完成驗證。執行 `logout` 會一併清除這份持久化登入配置。
 
 ---
 

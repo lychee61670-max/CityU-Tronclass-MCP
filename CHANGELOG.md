@@ -2,6 +2,11 @@
 
 All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
+## [0.6.2] - 2026-12-17
+
+### Long-Lived Browser SSO
+- `login-browser` now keeps a dedicated owner-only browser profile under the local app data `browser-profile` directory so Microsoft/CityU SSO can be reused to refresh expired MCP sessions without repeating the full Authenticator flow each time. Use `login-browser --ephemeral` for a temporary profile that is deleted after login; `logout` removes the persistent profile along with the encrypted session.
+
 ## [0.6.1] - 2026-12-17
 
 ### Security, Agent Downloads & CI Fixes

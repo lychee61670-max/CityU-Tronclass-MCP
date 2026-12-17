@@ -38,9 +38,13 @@ def test_vault_roundtrip_and_clear(isolated_env: Path) -> None:
     assert vault.status()["logged_in"] is True
     assert vault.status()["cookie_count"] == 1
 
+    browser_profile = vault.paths.data_dir / "browser-profile"
+    browser_profile.mkdir(parents=True, exist_ok=True)
+    (browser_profile / "Cookies").write_text("persistent-sso", encoding="utf-8")
     assert vault.clear() is True
     assert vault.load() is None
     assert vault.status()["logged_in"] is False
+    assert not browser_profile.exists()
 
 
 def test_vault_corrupted_raises(isolated_env: Path) -> None:

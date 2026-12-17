@@ -455,6 +455,20 @@ class SessionVault:
                 if path.exists():
                     path.unlink()
                     removed = True
+            browser_profile_dir = self.paths.data_dir / "browser-profile"
+            if browser_profile_dir.exists():
+                for _ in range(5):
+                    shutil.rmtree(browser_profile_dir, ignore_errors=True)
+                    if not browser_profile_dir.exists():
+                        break
+                    time.sleep(0.2)
+                if browser_profile_dir.exists():
+                    raise AppError(
+                        "browser_profile_in_use",
+                        "瀏覽器登入配置仍被佔用，無法完成登出。",
+                        hint="請先關閉 CityU-Tronclass-MCP 的登入瀏覽器，再執行一次 `logout`。",
+                    )
+                removed = True
             if clear_cache and self.paths.materials_cache_dir.exists():
                 shutil.rmtree(self.paths.materials_cache_dir, ignore_errors=True)
                 removed = True

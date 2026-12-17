@@ -27,11 +27,13 @@ from .config import (
     LOGIN_URL,
     TRONCLASS_HOST,
     URP_HOST,
+    AppPaths,
     build_ssl_context,
+    resolve_paths,
 )
 from .errors import AppError
 from .tronclass import LOAD_APPS_UID_RE
-from .vault import SessionRecord, StoredCookie, mask_account
+from .vault import SessionRecord, SessionVault, StoredCookie, _cross_process_lock, mask_account
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +281,30 @@ def _cleanup_temp_dir(tmp_dir: str) -> None:
         logger.warning("Temporary browser profile directory still exists after cleanup retries: %s", path)
 
 
+def _prepare_browser_profile(
+    *,
+    ephemeral: bool = False,
+    paths: AppPaths | None = None,
+) -> tuple[Path, bool]:
+    """Return (profile_dir, should_delete_after_login).
+
+    The default dedicated profile keeps Microsoft/CityU SSO cookies so later
+    logins can renew sessions without repeating Authenticator every time.
+    """
+    if ephemeral:
+        return Path(tempfile.mkdtemp(prefix="cityu-mcp-browser-")), True
+    resolved_paths = paths or resolve_paths()
+    profile_dir = resolved_paths.data_dir / "browser-profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    if not SessionVault._restrict_path_permissions(profile_dir):
+        raise AppError(
+            "browser_profile_permissions_failed",
+            "無法限制長效瀏覽器登入配置目錄的存取權限。",
+            hint="請確認本地數據目錄位於支援檔案權限的磁碟，或改用 `login-browser --ephemeral`。",
+        )
+    return profile_dir, False
+
+
 def _verify_and_find_timetable_url(cookies: list[StoredCookie]) -> tuple[str, str | None]:
     jar = httpx.Cookies()
     for c in cookies:
@@ -340,109 +366,122 @@ def login_via_browser(
     timeout_seconds: int = 120,
     browser_path: str = "",
     include_urp_sso: bool = True,
+    ephemeral: bool = False,
+    paths: AppPaths | None = None,
 ) -> SessionRecord:
-    """Launch local Edge/Chrome for interactive Microsoft SSO + Authenticator login."""
+    """Launch local Edge/Chrome using a persistent (default) or ephemeral SSO profile."""
     browser = find_system_browser(browser_path)
     port = _pick_free_port()
-    tmp_dir = tempfile.mkdtemp(prefix="cityu-mcp-browser-")
+    profile_dir, cleanup_profile = _prepare_browser_profile(ephemeral=ephemeral, paths=paths)
     proc: subprocess.Popen[bytes] | None = None
     target_ws = ""
+    lock_context = (
+        contextlib.nullcontext()
+        if cleanup_profile
+        else _cross_process_lock(profile_dir.parent / ".browser-profile.lock")
+    )
 
-    try:
-        cmd = [
-            str(browser),
-            f"--remote-debugging-port={port}",
-            f"--user-data-dir={tmp_dir}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--new-window",
-            LOGIN_URL,
-        ]
-        popen_kwargs: dict[str, Any] = {
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-        }
-        if sys.platform != "win32":
-            popen_kwargs["start_new_session"] = True
-        proc = subprocess.Popen(cmd, **popen_kwargs)
+    with lock_context:
+        try:
+            cmd = [
+                str(browser),
+                f"--remote-debugging-port={port}",
+                f"--user-data-dir={profile_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-session-crashed-bubble",
+                "--new-window",
+                LOGIN_URL,
+            ]
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if sys.platform != "win32":
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
 
-        deadline = time.monotonic() + max(30, timeout_seconds)
-        saw_expected_tab = False
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise AppError("browser_closed", "瀏覽器在完成登入前已關閉。")
-            try:
-                pages = _list_cdp_pages(port)
-            except httpx.HTTPError:
-                pages = []
-
-            for page in pages:
-                url = str(page.get("url") or "")
-                ws_url = str(page.get("webSocketDebuggerUrl") or "")
-                if not _is_allowed_cdp_tab_url(url):
-                    host = urlparse(url).hostname or url
-                    raise AppError(
-                        "unexpected_browser_target",
-                        f"偵測到登入瀏覽器開啟非預期頁面（{host}），為保護會話已中止。",
-                    )
-                if _is_expected_auth_or_app_page(url):
-                    saw_expected_tab = True
-                if saw_expected_tab and url.startswith(f"{BASE_URL}/user/") and ws_url:
-                    target_ws = ws_url
-                    break
-            if target_ws:
-                break
-            time.sleep(1.0)
-
-        if not target_ws:
-            raise AppError("login_timeout", "等候微軟統一認證登入逾時，請重試。")
-
-        raw_cookies = _cdp_get_cookies(target_ws)
-        cookies = filter_allowed_cdp_cookies(raw_cookies)
-        if not cookies:
-            raise AppError("auth_no_cookies", "未擷取到有效的 TronClass 會話 Cookie。")
-
-        account_hint, timetable_url = _verify_and_find_timetable_url(cookies)
-        urp_warning = ""
-
-        if include_urp_sso:
-            if not timetable_url:
-                urp_warning = "未在 TronClass 應用中心找到課表入口，略過 URP 會話預熱；URP 工具可能需重試登入。"
-            else:
+            deadline = time.monotonic() + max(30, timeout_seconds)
+            saw_expected_tab = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise AppError("browser_closed", "瀏覽器在完成登入前已關閉。")
                 try:
-                    _cdp_navigate(target_ws, timetable_url)
-                    urp_deadline = time.monotonic() + 15.0
-                    reached_urp = False
-                    while time.monotonic() < urp_deadline:
-                        pages = _list_cdp_pages(port)
-                        if any((urlparse(str(p.get("url") or "")).hostname or "").lower() == URP_HOST for p in pages):
-                            reached_urp = True
-                            time.sleep(1.0)
-                            break
-                        time.sleep(0.6)
-                    refreshed = filter_allowed_cdp_cookies(_cdp_get_cookies(target_ws))
-                    if refreshed:
-                        cookies = refreshed
-                    has_urp_cookie = any(c.domain.lstrip(".").lower() == URP_HOST for c in cookies)
-                    if not has_urp_cookie:
-                        urp_warning = (
-                            "URP SSO 預熱未完成（15 秒內未取得 urp.cityu.edu.mo Cookie），"
-                            "若需查詢課表或成績請再執行一次 `login-browser`。"
-                            if not reached_urp
-                            else "已跳轉至 URP 頁面但未捕獲到 urp.cityu.edu.mo 會話 Cookie。"
-                        )
-                except Exception as exc:
-                    urp_warning = f"URP SSO 預熱過程發生異常（{type(exc).__name__}），課表／成績工具可能需要重新登入。"
+                    pages = _list_cdp_pages(port)
+                except httpx.HTTPError:
+                    pages = []
 
-        return SessionRecord(
-            cookies=cookies,
-            auth_method="browser_sso",
-            account_hint=account_hint,
-            base_url=BASE_URL,
-            urp_warning=urp_warning,
-        )
-    finally:
-        if target_ws:
-            _cdp_close_browser(_get_cdp_browser_ws(port), target_ws)
-        _terminate_browser_tree(proc)
-        _cleanup_temp_dir(tmp_dir)
+                for page in pages:
+                    url = str(page.get("url") or "")
+                    ws_url = str(page.get("webSocketDebuggerUrl") or "")
+                    if not _is_allowed_cdp_tab_url(url):
+                        host = urlparse(url).hostname or url
+                        raise AppError(
+                            "unexpected_browser_target",
+                            f"偵測到登入瀏覽器開啟非預期頁面（{host}），為保護會話已中止。",
+                        )
+                    if _is_expected_auth_or_app_page(url):
+                        saw_expected_tab = True
+                    if saw_expected_tab and url.startswith(f"{BASE_URL}/user/") and ws_url:
+                        target_ws = ws_url
+                        break
+                if target_ws:
+                    break
+                time.sleep(1.0)
+
+            if not target_ws:
+                raise AppError("login_timeout", "等候微軟統一認證登入逾時，請重試。")
+
+            raw_cookies = _cdp_get_cookies(target_ws)
+            cookies = filter_allowed_cdp_cookies(raw_cookies)
+            if not cookies:
+                raise AppError("auth_no_cookies", "未擷取到有效的 TronClass 會話 Cookie。")
+
+            account_hint, timetable_url = _verify_and_find_timetable_url(cookies)
+            urp_warning = ""
+
+            if include_urp_sso:
+                if not timetable_url:
+                    urp_warning = "未在 TronClass 應用中心找到課表入口，略過 URP 會話預熱；URP 工具可能需重試登入。"
+                else:
+                    try:
+                        _cdp_navigate(target_ws, timetable_url)
+                        urp_deadline = time.monotonic() + 15.0
+                        reached_urp = False
+                        while time.monotonic() < urp_deadline:
+                            pages = _list_cdp_pages(port)
+                            if any(
+                                (urlparse(str(p.get("url") or "")).hostname or "").lower() == URP_HOST
+                                for p in pages
+                            ):
+                                reached_urp = True
+                                time.sleep(1.0)
+                                break
+                            time.sleep(0.6)
+                        refreshed = filter_allowed_cdp_cookies(_cdp_get_cookies(target_ws))
+                        if refreshed:
+                            cookies = refreshed
+                        has_urp_cookie = any(c.domain.lstrip(".").lower() == URP_HOST for c in cookies)
+                        if not has_urp_cookie:
+                            urp_warning = (
+                                "URP SSO 預熱未完成（15 秒內未取得 urp.cityu.edu.mo Cookie），"
+                                "若需查詢課表或成績請再執行一次 `login-browser`。"
+                                if not reached_urp
+                                else "已跳轉至 URP 頁面但未捕獲到 urp.cityu.edu.mo 會話 Cookie。"
+                            )
+                    except Exception as exc:
+                        urp_warning = f"URP SSO 預熱過程發生異常（{type(exc).__name__}），課表／成績工具可能需要重新登入。"
+
+            return SessionRecord(
+                cookies=cookies,
+                auth_method="browser_sso",
+                account_hint=account_hint,
+                base_url=BASE_URL,
+                urp_warning=urp_warning,
+            )
+        finally:
+            if target_ws:
+                _cdp_close_browser(_get_cdp_browser_ws(port), target_ws)
+            _terminate_browser_tree(proc)
+            if cleanup_profile:
+                _cleanup_temp_dir(str(profile_dir))

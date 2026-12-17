@@ -130,7 +130,7 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
 
     <div class="card">
       <h2>方式一（推薦）：一鍵瀏覽器登入（微軟 SSO + Authenticator）</h2>
-      <p>點擊下方按鈕會在本機彈出一個臨時 Edge / Chrome 視窗並開啟學校登入頁；請在該視窗點擊「統一身份認證登入」完成微軟帳號與手機 Authenticator 驗證。登入成功後視窗會自動關閉，並加密儲存會話。</p>
+      <p>點擊下方按鈕會開啟專用 Edge / Chrome 登入視窗並開啟學校登入頁；登入配置會保存在本機私有目錄以記住微軟 SSO，減少重複驗證。請在該視窗完成微軟帳號與 Authenticator 驗證；登入成功後視窗會自動關閉，並加密儲存會話。執行 logout 會一併清除專用登入配置。</p>
       <div class="row">
         <button id="browser-btn" type="button">啟動瀏覽器完成微軟 SSO 登入</button>
       </div>

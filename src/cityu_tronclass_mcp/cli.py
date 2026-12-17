@@ -110,10 +110,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Acknowledge legacy Keycloak password login (CityU students should prefer `login-browser`)",
     )
 
-    lb_p = sub.add_parser("login-browser", help="Launch local Edge/Chrome for Microsoft SSO + Authenticator login")
+    lb_p = sub.add_parser("login-browser", help="Launch local Edge/Chrome for long-lived Microsoft SSO + Authenticator login")
     lb_p.add_argument("--timeout", type=int, default=120, help="Timeout in seconds (default 120)")
     lb_p.add_argument("--browser-path", default="", help="Custom Edge/Chrome executable path")
     lb_p.add_argument("--no-urp", action="store_true", help="Skip URP SSO cookie warm-up")
+    lb_p.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Use a temporary browser profile instead of remembering Microsoft SSO",
+    )
 
     logout_p = sub.add_parser("logout", help="Clear encrypted local session, encryption keys, and material cache")
     logout_p.add_argument("--keep-cache", action="store_true", help="Keep downloaded materials cache")
@@ -353,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_seconds=args.timeout,
                 browser_path=args.browser_path,
                 include_urp_sso=not args.no_urp,
+                ephemeral=args.ephemeral,
             )
             vault.save(record)
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})
