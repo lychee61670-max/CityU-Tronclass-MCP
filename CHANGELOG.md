@@ -2,6 +2,16 @@
 
 All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
+## [0.6.0] - 2026-12-17
+
+### Fixed, Hardened & Improved (Issue #2 & CI)
+- **Material Concurrency & Compliance**: Fixed concurrent download temp-file races with per-`upload_id` locks, unique `mkstemp` `.download` staging, atomic `.meta.json`/`.extracted.txt` replacement, and age-gated (>10 min) orphan purge; added optional `course_id` `allow_download=false` compliance check (`download_not_allowed`).
+- **Fast Current-Week Timetable & Pagination**: `get_my_timetable` now defaults to `scope="week"` (auto-detecting the active teaching week in 1 request instead of 15–20 postbacks), while `scope="semester"` supports `sessions_offset` / `sessions_limit` pagination (`export_my_timetable_to_ics` continues full-semester export).
+- **Docker / Headless Session Portability & URP Diagnostics**: Added PBKDF2-encrypted `export-session` / `import-session` CLI commands, `CITYU_TRONCLASS_MCP_VAULT_KEY` env key derivation (`env_key`), `urp_session` + `urp_warning` visibility in `status` / `get_capabilities` (no longer swallowing URP warm-up errors silently).
+- **Security Headers, HTML Sanitization, Exact PII Redaction & Non-Loopback Warnings**: Added CSP nonce + clickjacking headers (`X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`) to `setup_web.py`; stripped TronClass HTML to plain text + added `"trust": "external"`; replaced substring PII matching with exact/regex keys + student/author name redaction while preserving instructor names and `token_count`; warned on plaintext non-loopback HTTP unless `--trust-proxy` or `--ssl-certfile` is provided; aborted `login-browser` if unexpected external CDP tabs open.
+- **Performance, Resiliency & Config Safety**: Cached `build_ssl_context()`, `SessionVault` key & `(mtime_ns, size)` decrypted session, and applied Windows `(OI)(CI)` ACLs once per data dir; added exact URL host/path login redirect detection; added GET retry/backoff on 429/5xx/timeouts + wired `library_public`, `registry_public`, and `calendar_public` through `get_shared_rate_limiter`; handled `24:00` end times, skipped corrupt URP rows gracefully, and bounded `CourseMeeting.weeks` (1..30) and `meetings` (<=100); preserved existing user fields (`env`, etc.) and created timestamped `.bak` backups on `connect --apply`.
+- **CI Workflow**: Upgraded GitHub Actions to `checkout@v7`, `setup-python@v7`, `upload-artifact@v7`, `download-artifact@v8`, and consolidated macOS checks into one `macos-verify` job to avoid hosted macOS runner acquisition timeouts.
+
 ## [0.5.0] - 2026-12-17
 
 ### Security & Reliability Hardening (Issue #1)

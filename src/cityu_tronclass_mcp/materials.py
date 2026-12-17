@@ -7,6 +7,8 @@ import json
 import os
 import re
 import shutil
+import tempfile
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,16 +20,57 @@ import httpx
 from pptx import Presentation
 from pypdf import PdfReader
 
-from .config import ALLOWED_MEDIA_HOSTS, BASE_URL, IDENTITY_HOST, AppPaths, resolve_paths
+from .config import ALLOWED_MEDIA_HOSTS, BASE_URL, AppPaths, resolve_paths
 from .errors import AppError
-from .http_client import TronClassHttpClient, ensure_allowed_url, stream_download_verified
+from .http_client import (
+    TronClassHttpClient,
+    ensure_allowed_url,
+    is_login_redirect_url,
+    stream_download_verified,
+)
 from .tronclass import TronClassClient
-from .vault import SessionVault
+from .vault import SessionVault, _cross_process_lock
 
 MAX_MATERIAL_BYTES = 25 * 1024 * 1024
 DEFAULT_MATERIAL_CACHE_TTL_SECONDS = 7 * 86400
+ORPHAN_DOWNLOAD_MAX_AGE_SECONDS = 600
 TEXT_EXTENSIONS = frozenset({".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm", ".py", ".sql", ".js", ".ts"})
 CD_FILENAME_RE = re.compile(r"""filename\*?=(?:UTF-8''|"?)([^";]+)""", re.IGNORECASE)
+
+_UPLOAD_LOCKS_GUARD = threading.Lock()
+_UPLOAD_LOCKS: dict[tuple[Path, int], threading.Lock] = {}
+_POLICY_LOCK = threading.Lock()
+_UPLOAD_DOWNLOAD_POLICY: dict[int, bool | None] = {}
+
+
+def _get_upload_lock(target_dir: Path, upload_id: int) -> threading.Lock:
+    key = (target_dir.resolve(), upload_id)
+    with _UPLOAD_LOCKS_GUARD:
+        lock = _UPLOAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _UPLOAD_LOCKS[key] = lock
+        return lock
+
+
+def reset_upload_policy_cache() -> None:
+    """Clear cached `upload_id -> allow_download` policy map (for tests)."""
+    with _POLICY_LOCK:
+        _UPLOAD_DOWNLOAD_POLICY.clear()
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, target)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _safe_filename(name: str, fallback: str) -> str:
@@ -140,13 +183,18 @@ def list_course_files(tc: TronClassClient, course_id: int) -> dict[str, Any]:
         for up in act.get("uploads") or []:
             if not isinstance(up, dict) or not up.get("id"):
                 continue
+            uid = up.get("id")
+            allow_dl = up.get("allow_download")
+            if isinstance(uid, int):
+                with _POLICY_LOCK:
+                    _UPLOAD_DOWNLOAD_POLICY[uid] = allow_dl if isinstance(allow_dl, bool) else None
             files.append(
                 {
-                    "upload_id": up.get("id"),
+                    "upload_id": uid,
                     "name": up.get("name") or "",
                     "size": up.get("size"),
                     "type": up.get("type") or "",
-                    "allow_download": up.get("allow_download"),
+                    "allow_download": allow_dl,
                     "activity_id": act_id,
                     "activity_title": act_title,
                     "activity_type": act_type,
@@ -170,17 +218,25 @@ def _extracted_text_path(target_dir: Path, upload_id: int) -> Path:
     return target_dir / f"upload_{upload_id}.extracted.txt"
 
 
-def purge_expired_material_cache(target_dir: Path, cache_ttl_seconds: int) -> int:
-    """Remove orphaned `.download` files and expired material cache entries."""
+def purge_expired_material_cache(
+    target_dir: Path,
+    cache_ttl_seconds: int,
+    *,
+    orphan_max_age_seconds: int = ORPHAN_DOWNLOAD_MAX_AGE_SECONDS,
+) -> int:
+    """Remove stale `.download` temp files (>10 min old) and expired material cache entries."""
     if not target_dir.exists():
         return 0
     removed = 0
     now = time.time()
 
     for orphan in target_dir.glob("*.download"):
-        with contextlib.suppress(OSError):
-            orphan.unlink()
-            removed += 1
+        try:
+            if (now - orphan.stat().st_mtime) >= max(0, orphan_max_age_seconds):
+                orphan.unlink()
+                removed += 1
+        except OSError:
+            pass
 
     if cache_ttl_seconds <= 0:
         return removed
@@ -270,10 +326,31 @@ def _load_fresh_cached_upload(
     return candidate, stored_filename or candidate.name, extracted_path, extract_meta
 
 
+def _check_upload_download_policy(
+    upload_id: int,
+    *,
+    course_id: int = 0,
+    tronclass: TronClassClient | None = None,
+) -> None:
+    with _POLICY_LOCK:
+        policy = _UPLOAD_DOWNLOAD_POLICY.get(upload_id)
+    if policy is None and course_id > 0 and tronclass is not None:
+        list_course_files(tronclass, course_id)
+        with _POLICY_LOCK:
+            policy = _UPLOAD_DOWNLOAD_POLICY.get(upload_id)
+    if policy is False:
+        raise AppError(
+            "download_not_allowed",
+            f"該課件（upload_id={upload_id}）已被授課教師設為禁止下載（allow_download=false），已拒絕下載與快取。",
+            hint="若需閱讀內容，請直接在 TronClass 網頁線上預覽。",
+        )
+
+
 def download_and_read_upload(
     vault: SessionVault,
     upload_id: int,
     *,
+    course_id: int = 0,
     filename: str = "",
     offset: int = 0,
     max_chars: int = 12000,
@@ -281,11 +358,14 @@ def download_and_read_upload(
     cache_ttl_seconds: int = DEFAULT_MATERIAL_CACHE_TTL_SECONDS,
     cache_dir: Path | None = None,
     http_client: TronClassHttpClient | None = None,
+    tronclass: TronClassClient | None = None,
     media_transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Download (with TTL cache and streaming host verification) and extract text from an upload."""
+    """Download (with per-upload lock, TTL cache, and streaming host verification) and extract text."""
     if upload_id <= 0:
         raise AppError("invalid_upload_id", "upload_id 必須為正整數。")
+
+    _check_upload_download_policy(upload_id, course_id=course_id, tronclass=tronclass)
 
     target_dir = cache_dir or resolve_paths().materials_cache_dir
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -296,128 +376,128 @@ def download_and_read_upload(
     source_url = f"{BASE_URL}{blob_path}"
     requested_name = _safe_filename(filename, "") if filename.strip() else ""
 
-    cached = (
-        None
-        if refresh
-        else _load_fresh_cached_upload(
-            target_dir,
-            upload_id,
-            requested_filename=requested_name,
-            cache_ttl_seconds=cache_ttl_seconds,
-        )
-    )
-    from_cache = cached is not None
-
-    extracted_path_hit: Path | None = None
-    extract_meta_hit: dict[str, Any] | None = None
-
-    if cached is not None:
-        cached_path, resolved_name, extracted_path_hit, extract_meta_hit = cached
-    else:
-        client = http_client or TronClassHttpClient(vault)
-        resolved_name = requested_name
-        staged_path = target_dir / f"upload_{upload_id}.download"
-        signed_redirect_url: str | None = None
-
-        try:
-            with client.stream_first_hop(blob_path, accept="*/*", timeout=30.0) as (
-                status_code,
-                headers_lower,
-                final_url,
-                iter_bytes_fn,
-            ):
-                if 300 <= status_code < 400:
-                    location = headers_lower.get("location", "")
-                    if not location:
-                        raise AppError("download_failed", "課件下載未返回有效的重導向位址。")
-                    candidate_url = urljoin(source_url, location)
-                    loc_host = (urlparse(candidate_url).hostname or "").lower()
-                    if (
-                        loc_host == IDENTITY_HOST
-                        or loc_host.endswith(".microsoftonline.com")
-                        or "/login" in candidate_url.lower()
-                    ):
-                        raise AppError(
-                            "not_authenticated",
-                            "課件下載會話已失效並被重導向至登入頁。",
-                            hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
-                        )
-                    ensure_allowed_url(
-                        candidate_url,
-                        allowed_hosts=ALLOWED_MEDIA_HOSTS,
-                        error_code="disallowed_media_host",
-                    )
-                    signed_redirect_url = candidate_url
-                elif status_code >= 400:
-                    raise AppError("download_failed", f"下載課件失敗（HTTP {status_code}）。")
-                else:
-                    content_len = headers_lower.get("content-length", "")
-                    if content_len.isdigit() and int(content_len) > MAX_MATERIAL_BYTES:
-                        raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
-                    total = 0
-                    with staged_path.open("wb") as fh:
-                        for chunk in iter_bytes_fn(chunk_size=65536):
-                            if not chunk:
-                                continue
-                            total += len(chunk)
-                            if total > MAX_MATERIAL_BYTES:
-                                raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
-                            fh.write(chunk)
-
-            if signed_redirect_url is not None:
-                _, headers_lower, final_url = stream_download_verified(
-                    signed_redirect_url,
-                    staged_path,
-                    allowed_hosts=ALLOWED_MEDIA_HOSTS,
-                    max_bytes=MAX_MATERIAL_BYTES,
-                    cookies=None,  # Cookieless download for signed media URL
-                    timeout=30.0,
-                    transport=media_transport,
-                    host_error_code="disallowed_media_host",
-                    size_error_code="file_too_large",
-                    fetch_error_code="download_failed",
-                )
-
-            if not resolved_name:
-                cd = headers_lower.get("content-disposition", "")
-                cd_match = CD_FILENAME_RE.search(cd)
-                if cd_match:
-                    resolved_name = _safe_filename(unquote(cd_match.group(1).strip('"')), "")
-            if not resolved_name:
-                url_name = Path(urlparse(final_url).path).name
-                resolved_name = _safe_filename(unquote(url_name), f"upload_{upload_id}")
-
-            ext = Path(resolved_name).suffix.lower() or ".bin"
-            cached_path = target_dir / f"upload_{upload_id}{ext}"
-            os.replace(staged_path, cached_path)
-        finally:
-            if staged_path.exists():
-                with contextlib.suppress(OSError):
-                    staged_path.unlink()
-
-    if extracted_path_hit is not None and extract_meta_hit is not None:
-        text = extracted_path_hit.read_text(encoding="utf-8")
-        meta = dict(extract_meta_hit)
-    else:
-        text, meta = extract_document_text(cached_path, filename=resolved_name)
-        extracted_path = _extracted_text_path(target_dir, upload_id)
-        extracted_path.write_text(text, encoding="utf-8")
-        _meta_file_path(target_dir, upload_id).write_text(
-            json.dumps(
-                {
-                    "upload_id": upload_id,
-                    "filename": resolved_name,
-                    "cached_file": cached_path.name,
-                    "extracted_file": extracted_path.name,
-                    "extract_meta": meta,
-                    "size_bytes": cached_path.stat().st_size,
-                    "cached_at": time.time(),
-                },
-                ensure_ascii=False,
+    lock_file = target_dir / f".upload_{upload_id}.lock"
+    with _get_upload_lock(target_dir, upload_id), _cross_process_lock(lock_file):
+        cached = (
+            None
+            if refresh
+            else _load_fresh_cached_upload(
+                target_dir,
+                upload_id,
+                requested_filename=requested_name,
+                cache_ttl_seconds=cache_ttl_seconds,
             )
-            + "\n",
-            encoding="utf-8",
         )
+        from_cache = cached is not None
+
+        extracted_path_hit: Path | None = None
+        extract_meta_hit: dict[str, Any] | None = None
+
+        if cached is not None:
+            cached_path, resolved_name, extracted_path_hit, extract_meta_hit = cached
+        else:
+            client = http_client or TronClassHttpClient(vault)
+            resolved_name = requested_name
+            fd, tmp_dl = tempfile.mkstemp(prefix=f".upload_{upload_id}_", suffix=".download", dir=str(target_dir))
+            os.close(fd)
+            staged_path = Path(tmp_dl)
+            signed_redirect_url: str | None = None
+
+            try:
+                with client.stream_first_hop(blob_path, accept="*/*", timeout=30.0) as (
+                    status_code,
+                    headers_lower,
+                    final_url,
+                    iter_bytes_fn,
+                ):
+                    if 300 <= status_code < 400:
+                        location = headers_lower.get("location", "")
+                        if not location:
+                            raise AppError("download_failed", "課件下載未返回有效的重導向位址。")
+                        candidate_url = urljoin(source_url, location)
+                        if is_login_redirect_url(candidate_url):
+                            raise AppError(
+                                "not_authenticated",
+                                "課件下載會話已失效並被重導向至登入頁。",
+                                hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                            )
+                        ensure_allowed_url(
+                            candidate_url,
+                            allowed_hosts=ALLOWED_MEDIA_HOSTS,
+                            error_code="disallowed_media_host",
+                        )
+                        signed_redirect_url = candidate_url
+                    elif status_code >= 400:
+                        raise AppError("download_failed", f"下載課件失敗（HTTP {status_code}）。")
+                    else:
+                        content_len = headers_lower.get("content-length", "")
+                        if content_len.isdigit() and int(content_len) > MAX_MATERIAL_BYTES:
+                            raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
+                        total = 0
+                        with staged_path.open("wb") as fh:
+                            for chunk in iter_bytes_fn(chunk_size=65536):
+                                if not chunk:
+                                    continue
+                                total += len(chunk)
+                                if total > MAX_MATERIAL_BYTES:
+                                    raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
+                                fh.write(chunk)
+
+                if signed_redirect_url is not None:
+                    _, headers_lower, final_url = stream_download_verified(
+                        signed_redirect_url,
+                        staged_path,
+                        allowed_hosts=ALLOWED_MEDIA_HOSTS,
+                        max_bytes=MAX_MATERIAL_BYTES,
+                        cookies=None,  # Cookieless download for signed media URL
+                        timeout=30.0,
+                        transport=media_transport,
+                        host_error_code="disallowed_media_host",
+                        size_error_code="file_too_large",
+                        fetch_error_code="download_failed",
+                    )
+
+                if not resolved_name:
+                    cd = headers_lower.get("content-disposition", "")
+                    cd_match = CD_FILENAME_RE.search(cd)
+                    if cd_match:
+                        resolved_name = _safe_filename(unquote(cd_match.group(1).strip('"')), "")
+                if not resolved_name:
+                    url_name = Path(urlparse(final_url).path).name
+                    resolved_name = _safe_filename(unquote(url_name), f"upload_{upload_id}")
+
+                ext = Path(resolved_name).suffix.lower() or ".bin"
+                cached_path = target_dir / f"upload_{upload_id}{ext}"
+                os.replace(staged_path, cached_path)
+            finally:
+                if staged_path.exists():
+                    with contextlib.suppress(OSError):
+                        staged_path.unlink()
+
+        if extracted_path_hit is not None and extract_meta_hit is not None:
+            text = extracted_path_hit.read_text(encoding="utf-8")
+            meta = dict(extract_meta_hit)
+        else:
+            text, meta = extract_document_text(cached_path, filename=resolved_name)
+            extracted_path = _extracted_text_path(target_dir, upload_id)
+            _atomic_write_text(extracted_path, text)
+            _atomic_write_text(
+                _meta_file_path(target_dir, upload_id),
+                json.dumps(
+                    {
+                        "upload_id": upload_id,
+                        "filename": resolved_name,
+                        "cached_file": cached_path.name,
+                        "extracted_file": extracted_path.name,
+                        "extract_meta": meta,
+                        "size_bytes": cached_path.stat().st_size,
+                        "cached_at": time.time(),
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+            )
+        cached_size = cached_path.stat().st_size
     safe_offset = max(0, offset)
     safe_max = max(1, min(max_chars, 30000))
     total_chars = len(text)
@@ -430,7 +510,7 @@ def download_and_read_upload(
         "upload_id": upload_id,
         "filename": resolved_name,
         "format": meta.get("format", ""),
-        "size_bytes": cached_path.stat().st_size,
+        "size_bytes": cached_size,
         "from_cache": from_cache,
         "total_chars": total_chars,
         "offset": safe_offset,

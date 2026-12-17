@@ -23,7 +23,12 @@ from .config import (
     resolve_paths,
 )
 from .errors import AppError
-from .http_client import ensure_allowed_url, stream_download_verified
+from .http_client import (
+    ensure_allowed_url,
+    get_shared_rate_limiter,
+    request_get_with_retry,
+    stream_download_verified,
+)
 
 YEAR_PATTERN = re.compile(r"(20\d{2})\s*[-–/]\s*(20\d{2})")
 MAX_PDF_BYTES = 15 * 1024 * 1024
@@ -110,8 +115,10 @@ def _fetch_verified_html(url: str, *, transport: httpx.BaseTransport | None = No
     with httpx.Client(**kwargs) as client:
         for _ in range(6):
             ensure_allowed_url(current, allowed_hosts=ALLOWED_CALENDAR_HOSTS, error_code="disallowed_calendar_host")
+            host = (urlparse(current).hostname or "cityu.edu.mo").lower()
+            limiter = get_shared_rate_limiter(host, rpm=30)
             try:
-                resp = client.get(current)
+                resp = request_get_with_retry(client, current, rate_limiter=limiter)
             except httpx.HTTPError as exc:
                 raise AppError(
                     "calendar_fetch_failed",

@@ -21,7 +21,7 @@ from .config import (
     build_ssl_context,
 )
 from .errors import AppError
-from .http_client import ensure_allowed_url
+from .http_client import ensure_allowed_url, get_shared_rate_limiter, request_get_with_retry
 
 PRIMO_PNX_API_URL = f"https://{PRIMO_HOST}/primaws/rest/pub/pnxs"
 
@@ -76,8 +76,15 @@ def _get_verified_library_response(
             ensure_allowed_url(
                 current, allowed_hosts=ALLOWED_LIBRARY_HOSTS, error_code="disallowed_library_host"
             )
+            host = (urlparse(current).hostname or LIBRARY_HOST).lower()
+            limiter = get_shared_rate_limiter(host, rpm=30)
             try:
-                resp = client.get(current, params=params if hop == 0 else None)
+                resp = request_get_with_retry(
+                    client,
+                    current,
+                    params=params if hop == 0 else None,
+                    rate_limiter=limiter,
+                )
             except httpx.HTTPError as exc:
                 raise AppError(
                     "library_fetch_failed",

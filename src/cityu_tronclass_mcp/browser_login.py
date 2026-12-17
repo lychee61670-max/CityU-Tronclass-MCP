@@ -216,6 +216,17 @@ def _is_expected_auth_or_app_page(url: str) -> bool:
     return host in ALLOWED_AUTH_HOSTS or host.endswith(".microsoftonline.com") or host.endswith(".msauth.net")
 
 
+def _is_allowed_cdp_tab_url(url: str) -> bool:
+    cleaned = url.strip()
+    if not cleaned:
+        return True
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme in {"about", "edge", "chrome", "devtools", "data"}:
+        return True
+    return _is_expected_auth_or_app_page(cleaned)
+
+
 def _terminate_browser_tree(proc: subprocess.Popen[bytes] | None) -> None:
     if proc is None:
         return
@@ -311,7 +322,7 @@ def _verify_and_find_timetable_url(cookies: list[StoredCookie]) -> tuple[str, st
 
 def login_via_browser(
     *,
-    timeout_seconds: int = 180,
+    timeout_seconds: int = 120,
     browser_path: str = "",
     include_urp_sso: bool = True,
 ) -> SessionRecord:
@@ -353,6 +364,12 @@ def login_via_browser(
             for page in pages:
                 url = str(page.get("url") or "")
                 ws_url = str(page.get("webSocketDebuggerUrl") or "")
+                if not _is_allowed_cdp_tab_url(url):
+                    host = urlparse(url).hostname or url
+                    raise AppError(
+                        "unexpected_browser_target",
+                        f"偵測到登入瀏覽器開啟非預期頁面（{host}），為保護會話已中止。",
+                    )
                 if _is_expected_auth_or_app_page(url):
                     saw_expected_tab = True
                 if saw_expected_tab and url.startswith(f"{BASE_URL}/user/") and ws_url:
@@ -371,26 +388,43 @@ def login_via_browser(
             raise AppError("auth_no_cookies", "未擷取到有效的 TronClass 會話 Cookie。")
 
         account_hint, timetable_url = _verify_and_find_timetable_url(cookies)
+        urp_warning = ""
 
-        if include_urp_sso and timetable_url:
-            with contextlib.suppress(Exception):
-                _cdp_navigate(target_ws, timetable_url)
-                urp_deadline = time.monotonic() + 15.0
-                while time.monotonic() < urp_deadline:
-                    pages = _list_cdp_pages(port)
-                    if any(URP_HOST in str(p.get("url") or "") for p in pages):
-                        time.sleep(1.0)
-                        break
-                    time.sleep(0.6)
-                refreshed = filter_allowed_cdp_cookies(_cdp_get_cookies(target_ws))
-                if refreshed:
-                    cookies = refreshed
+        if include_urp_sso:
+            if not timetable_url:
+                urp_warning = "未在 TronClass 應用中心找到課表入口，略過 URP 會話預熱；URP 工具可能需重試登入。"
+            else:
+                try:
+                    _cdp_navigate(target_ws, timetable_url)
+                    urp_deadline = time.monotonic() + 15.0
+                    reached_urp = False
+                    while time.monotonic() < urp_deadline:
+                        pages = _list_cdp_pages(port)
+                        if any((urlparse(str(p.get("url") or "")).hostname or "").lower() == URP_HOST for p in pages):
+                            reached_urp = True
+                            time.sleep(1.0)
+                            break
+                        time.sleep(0.6)
+                    refreshed = filter_allowed_cdp_cookies(_cdp_get_cookies(target_ws))
+                    if refreshed:
+                        cookies = refreshed
+                    has_urp_cookie = any(c.domain.lstrip(".").lower() == URP_HOST for c in cookies)
+                    if not has_urp_cookie:
+                        urp_warning = (
+                            "URP SSO 預熱未完成（15 秒內未取得 urp.cityu.edu.mo Cookie），"
+                            "若需查詢課表或成績請再執行一次 `login-browser`。"
+                            if not reached_urp
+                            else "已跳轉至 URP 頁面但未捕獲到 urp.cityu.edu.mo 會話 Cookie。"
+                        )
+                except Exception as exc:
+                    urp_warning = f"URP SSO 預熱過程發生異常（{type(exc).__name__}），課表／成績工具可能需要重新登入。"
 
         return SessionRecord(
             cookies=cookies,
             auth_method="browser_sso",
             account_hint=account_hint,
             base_url=BASE_URL,
+            urp_warning=urp_warning,
         )
     finally:
         if target_ws:

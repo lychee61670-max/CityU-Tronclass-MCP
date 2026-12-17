@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import ssl
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ ALLOWED_REGISTRY_HOSTS = frozenset({REGISTRY_HOST})
 
 GITHUB_REPO = "lychee61670-max/CityU-Tronclass-MCP"
 ALLOWED_UPDATE_HOSTS = frozenset({"api.github.com"})
+VAULT_KEY_ENV = "CITYU_TRONCLASS_MCP_VAULT_KEY"
 
 DEFAULT_TIMEZONE = "Asia/Macau"
 DEFAULT_USER_AGENT = (
@@ -86,8 +88,9 @@ def resolve_paths() -> AppPaths:
     return AppPaths(data_dir=data_dir, cache_dir=cache_dir)
 
 
+@functools.lru_cache(maxsize=1)
 def build_ssl_context() -> ssl.SSLContext:
-    """Use the OS certificate store via truststore, falling back to OpenSSL defaults."""
+    """Use the cached OS certificate store via truststore, falling back to OpenSSL defaults."""
     try:
         return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     except (OSError, RuntimeError):

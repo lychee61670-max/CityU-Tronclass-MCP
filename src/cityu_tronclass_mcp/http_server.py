@@ -82,6 +82,8 @@ def build_authenticated_http_app(
     allow_remote: bool = False,
     auth_token: str = "",
     no_auth: bool = False,
+    has_tls: bool = False,
+    trust_proxy: bool = False,
 ) -> Any:
     """Build Streamable HTTP ASGI app with default loopback auth and strict non-loopback guards."""
     token = (auth_token or os.environ.get(HTTP_TOKEN_ENV, "")).strip()
@@ -102,6 +104,12 @@ def build_authenticated_http_app(
                 "http_auth_required",
                 "非本機 HTTP 監聽必須提供至少 16 字元的 Bearer Token。",
                 hint=f"請設定環境變數 {HTTP_TOKEN_ENV}（至少 16 字元）後重試。",
+            )
+        if not has_tls and not trust_proxy:
+            print(
+                f"[cityu-tronclass-mcp] WARNING: 正在未啟用 TLS 的非本機位址（{host}）啟動明文 HTTP。"
+                "請在前面部署 HTTPS 反向代理（並加上 --trust-proxy）或傳入 --ssl-certfile / --ssl-keyfile。",
+                file=sys.stderr,
             )
     elif not no_auth and not token:
         token = secrets.token_urlsafe(24)

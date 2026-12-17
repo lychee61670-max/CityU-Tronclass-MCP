@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import tomllib
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -78,12 +79,42 @@ def _client_config_path(client: str) -> Path | None:
     return None
 
 
+def _format_toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(_format_toml_value(item) for item in val) + "]"
+    return json.dumps(str(val))
+
+
+def _render_codex_section(command: str, args: list[str], extra: dict[str, Any] | None = None) -> str:
+    lines = [
+        "[mcp_servers.cityu-tronclass]",
+        f"command = {json.dumps(command)}",
+        f"args = {json.dumps(args)}",
+    ]
+    if extra:
+        for key, val in extra.items():
+            if key in {"command", "args"} or isinstance(val, dict):
+                continue
+            lines.append(f"{key} = {_format_toml_value(val)}")
+    return "\n".join(lines) + "\n"
+
+
 def _atomic_write_text_with_backup(target: Path, content: str) -> Path | None:
-    """Create a `.bak` backup if `target` exists and atomically replace `target`."""
+    """Create a timestamped `.bak` backup if `target` exists and atomically replace `target`."""
     target.parent.mkdir(parents=True, exist_ok=True)
     backup_path: Path | None = None
     if target.exists():
-        backup_path = target.with_name(f"{target.name}.bak")
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        candidate = target.with_name(f"{target.name}.{stamp}.bak")
+        idx = 1
+        while candidate.exists():
+            candidate = target.with_name(f"{target.name}.{stamp}.{idx}.bak")
+            idx += 1
+        backup_path = candidate
         shutil.copy2(target, backup_path)
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
@@ -99,19 +130,29 @@ def _atomic_write_text_with_backup(target: Path, content: str) -> Path | None:
     return backup_path
 
 
-def _apply_codex_toml(target: Path, section_toml: str) -> Path | None:
+def _apply_codex_toml(target: Path, command: str, args: list[str]) -> Path | None:
     existing_text = target.read_text(encoding="utf-8") if target.exists() else ""
+    extra_fields: dict[str, Any] = {}
     if existing_text.strip():
         try:
-            tomllib.loads(existing_text)
+            loaded = tomllib.loads(existing_text)
         except tomllib.TOMLDecodeError as exc:
             raise AppError(
                 "invalid_client_config",
                 f"現有 Codex 設定檔不是合法的 TOML：{target}",
             ) from exc
+        mcp_tbl = loaded.get("mcp_servers")
+        if isinstance(mcp_tbl, dict) and isinstance(mcp_tbl.get("cityu-tronclass"), dict):
+            extra_fields = {
+                k: v
+                for k, v in mcp_tbl["cityu-tronclass"].items()
+                if k not in {"command", "args"} and not isinstance(v, dict)
+            }
+
+    section_toml = _render_codex_section(command, args, extra_fields)
 
     if CODEX_SECTION_RE.search(existing_text):
-        updated = CODEX_SECTION_RE.sub(section_toml + "\n", existing_text, count=1)
+        updated = CODEX_SECTION_RE.sub(lambda _m: section_toml + "\n", existing_text, count=1)
     else:
         sep = "\n\n" if existing_text.strip() else ""
         updated = f"{existing_text.rstrip()}{sep}{section_toml}"
@@ -157,7 +198,8 @@ def connect_client(
         )
 
     if client == "codex":
-        backup_path = _apply_codex_toml(target, snippet["codex_toml"])
+        entry = snippet["config"]["mcpServers"]["cityu-tronclass"]
+        backup_path = _apply_codex_toml(target, entry["command"], entry["args"])
         result["applied"] = True
         result["backup_path"] = str(backup_path) if backup_path else None
         return result
@@ -183,7 +225,13 @@ def connect_client(
     elif not isinstance(servers, dict):
         raise AppError("invalid_client_config", f"`mcpServers` 欄位格式不正確：{target}")
 
-    servers["cityu-tronclass"] = snippet["config"]["mcpServers"]["cityu-tronclass"]
+    existing_entry = servers.get("cityu-tronclass")
+    new_entry = snippet["config"]["mcpServers"]["cityu-tronclass"]
+    if isinstance(existing_entry, dict):
+        merged_entry = {**existing_entry, "command": new_entry["command"], "args": new_entry["args"]}
+    else:
+        merged_entry = new_entry
+    servers["cityu-tronclass"] = merged_entry
     existing["mcpServers"] = servers
 
     backup_path = _atomic_write_text_with_backup(

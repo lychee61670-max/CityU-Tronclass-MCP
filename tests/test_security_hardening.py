@@ -150,7 +150,7 @@ def test_vault_key_pinning_and_complete_clear(isolated_env: Path, monkeypatch: p
 
     monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.get_password", broken_get)
     with pytest.raises(AppError) as kr_exc:
-        vault.load()
+        SessionVault(resolve_paths()).load()
     assert kr_exc.value.code == "vault_keyring_unavailable"
     assert not vault.paths.fallback_key_file.exists()
 

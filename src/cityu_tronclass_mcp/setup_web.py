@@ -52,7 +52,7 @@ def _validate_local_headers(
     return True
 
 
-def _render_page(*, csrf_token: str, status: dict[str, Any]) -> str:
+def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = "") -> str:
     logged_in = bool(status.get("logged_in"))
     hint = html.escape(str(status.get("account_hint") or "未設定"))
     method = html.escape(str(status.get("auth_method") or "-"))
@@ -166,7 +166,7 @@ def _render_page(*, csrf_token: str, status: dict[str, Any]) -> str:
     </div>
   </div>
 
-  <script>
+  <script nonce="{csp_nonce}">
     const CSRF = {json.dumps(csrf_token)};
     function showMsg(id, ok, text) {{
       const el = document.getElementById(id);
@@ -274,13 +274,23 @@ def run_setup_server(
             if self.path != "/":
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
+            csp_nonce = secrets.token_urlsafe(16)
             body = _render_page(
                 csrf_token=csrf_token,
                 status=session_vault.status(include_local_path=False),
+                csp_nonce=csp_nonce,
             ).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                f"default-src 'none'; script-src 'nonce-{csp_nonce}'; style-src 'unsafe-inline'; "
+                "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            )
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

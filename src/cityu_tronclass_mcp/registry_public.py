@@ -18,7 +18,7 @@ from .config import (
     build_ssl_context,
 )
 from .errors import AppError
-from .http_client import ensure_allowed_url
+from .http_client import ensure_allowed_url, get_shared_rate_limiter, request_get_with_retry
 
 REGISTRY_CATEGORY_BY_LANG: dict[str, int | None] = {
     "zh": 22,  # 通知公告
@@ -100,13 +100,19 @@ def _get_verified_registry(
         kwargs["transport"] = transport
 
     current = url
+    limiter = get_shared_rate_limiter(ALLOWED_REGISTRY_HOSTS and "registry.cityu.edu.mo", rpm=30)
     with httpx.Client(**kwargs) as client:
         for hop in range(6):
             ensure_allowed_url(
                 current, allowed_hosts=ALLOWED_REGISTRY_HOSTS, error_code="disallowed_registry_host"
             )
             try:
-                resp = client.get(current, params=params if hop == 0 else None)
+                resp = request_get_with_retry(
+                    client,
+                    current,
+                    params=params if hop == 0 else None,
+                    rate_limiter=limiter,
+                )
             except httpx.HTTPError as exc:
                 raise AppError(
                     "registry_fetch_failed",

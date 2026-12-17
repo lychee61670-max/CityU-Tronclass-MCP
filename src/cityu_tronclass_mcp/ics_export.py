@@ -19,6 +19,9 @@ from .config import BASE_URL, DEFAULT_TIMEZONE
 from .errors import AppError
 from .urp_timetable import TimetableSession
 
+MAX_COURSE_WEEKS = 30
+MAX_MEETINGS_INPUT = 100
+
 
 def _parse_hhmm(value: str) -> time:
     text = value.strip()
@@ -32,6 +35,14 @@ def _parse_hhmm(value: str) -> time:
         return time(hour=hour, minute=minute, second=second)
     except ValueError as exc:
         raise AppError("invalid_time", f"無效的時間數值：{value}") from exc
+
+
+def _parse_hhmm_or_end(value: str) -> tuple[time, int]:
+    """Parse HH:MM, treating `24:00` / `24:00:00` cleanly as midnight of the next day."""
+    cleaned = value.strip()
+    if cleaned in {"24:00", "24:00:00"}:
+        return time(0, 0), 1
+    return _parse_hhmm(cleaned), 0
 
 
 def _parse_iso_date(value: str) -> date:
@@ -63,7 +74,7 @@ class CourseMeeting(BaseModel):
     weekday: int = Field(ge=1, le=7, description="1=Monday .. 7=Sunday")
     start_time: str
     end_time: str
-    weeks: list[int] = Field(min_length=1)
+    weeks: list[int] = Field(min_length=1, max_length=MAX_COURSE_WEEKS)
     location: str = ""
     instructor: str = ""
     course_code: str = ""
@@ -72,9 +83,11 @@ class CourseMeeting(BaseModel):
     @field_validator("weeks")
     @classmethod
     def _validate_weeks(cls, value: list[int]) -> list[int]:
-        cleaned = sorted({w for w in value if w >= 1})
+        if any(w < 1 or w > MAX_COURSE_WEEKS for w in value):
+            raise ValueError(f"weeks values must be between 1 and {MAX_COURSE_WEEKS}")
+        cleaned = sorted(set(value))
         if not cleaned:
-            raise ValueError("weeks must contain at least one week >= 1")
+            raise ValueError("weeks must contain at least one week")
         return cleaned
 
 
@@ -120,6 +133,8 @@ def build_timetable_ics(
     """Expand weekly class meetings across semester weeks into an RFC 5545 .ics string."""
     if not meetings:
         raise AppError("empty_meetings", "至少需要提供一筆課程上課時段。")
+    if len(meetings) > MAX_MEETINGS_INPUT:
+        raise AppError("too_many_meetings", f"單次最多僅支援匯入 {MAX_MEETINGS_INPUT} 筆課程時段。")
 
     tz = ZoneInfo(timezone_name)
     start_d = _parse_iso_date(semester_start_date)
@@ -135,8 +150,8 @@ def build_timetable_ics(
 
     for meeting in meetings:
         start_t = _parse_hhmm(meeting.start_time)
-        end_t = _parse_hhmm(meeting.end_time)
-        if end_t <= start_t:
+        end_t, end_day_offset = _parse_hhmm_or_end(meeting.end_time)
+        if end_day_offset == 0 and end_t <= start_t:
             raise AppError(
                 "invalid_time_range",
                 f"課程 `{meeting.course_name}` 的結束時間 ({meeting.end_time}) 必須晚於開始時間 ({meeting.start_time})。",
@@ -149,7 +164,7 @@ def build_timetable_ics(
                 continue
 
             dt_start = datetime.combine(class_date, start_t, tzinfo=tz)
-            dt_end = datetime.combine(class_date, end_t, tzinfo=tz)
+            dt_end = datetime.combine(class_date + timedelta(days=end_day_offset), end_t, tzinfo=tz)
 
             uid_seed = f"{meeting.course_code or meeting.course_name}|{class_date.isoformat()}|{start_t.isoformat()}"
             uid_hash = hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:16]
@@ -279,15 +294,19 @@ def build_sessions_ics(
         if item.is_cancelled and not include_cancelled:
             skipped_cancelled += 1
             continue
-        class_date = _parse_iso_date(item.date)
-        start_t = _parse_hhmm(item.start_time)
-        end_t = _parse_hhmm(item.end_time)
-        if end_t <= start_t:
+        try:
+            class_date = _parse_iso_date(item.date)
+            start_t = _parse_hhmm(item.start_time)
+            end_t, end_day_offset = _parse_hhmm_or_end(item.end_time)
+        except AppError:
+            skipped_invalid_time += 1
+            continue
+        if end_day_offset == 0 and end_t <= start_t:
             skipped_invalid_time += 1
             continue
 
         dt_start = datetime.combine(class_date, start_t, tzinfo=tz)
-        dt_end = datetime.combine(class_date, end_t, tzinfo=tz)
+        dt_end = datetime.combine(class_date + timedelta(days=end_day_offset), end_t, tzinfo=tz)
         uid_seed = f"urp|{item.date}|{item.start_time}|{item.course_name}"
         uid_hash = hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:16]
 

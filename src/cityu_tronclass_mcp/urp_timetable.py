@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import re
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup, Tag
 from pydantic import BaseModel
 
-from .config import URP_HOST
+from .config import DEFAULT_TIMEZONE, URP_HOST
 from .errors import AppError
 from .urp_base import UrpBaseClient
 from .vault import SessionVault
@@ -319,6 +320,27 @@ def merge_adjacent_sessions(
     return merged
 
 
+def detect_current_week_number(weeks: list[UrpWeekInfo], today: date | None = None) -> int:
+    """Return the teaching week containing `today`, or the nearest upcoming/last week."""
+    if not weeks:
+        return 0
+    ref = today or datetime.now(ZoneInfo(DEFAULT_TIMEZONE)).date()
+    parsed: list[tuple[date, int]] = []
+    for wk in weeks:
+        try:
+            start_d = date.fromisoformat(wk.start_date)
+        except ValueError:
+            continue
+        parsed.append((start_d, wk.week_number))
+        if start_d <= ref <= start_d + timedelta(days=6):
+            return wk.week_number
+    parsed.sort()
+    for start_d, num in parsed:
+        if start_d > ref:
+            return num
+    return parsed[-1][1] if parsed else weeks[0].week_number
+
+
 def _rendered_schedule_first_date(soup: BeautifulSoup) -> str:
     table = soup.select_one("#ContentPlaceHolder1_ucScheduleInAWeek_tabSchedule")
     if table is None:
@@ -393,9 +415,16 @@ class UrpTimetableClient(UrpBaseClient):
         academic_year: str = "",
         semester: str = "",
         week_number: int = 0,
+        scope: str = "semester",
         merge_gap_minutes: int = 0,
+        sessions_offset: int = 0,
+        sessions_limit: int = 0,
     ) -> dict[str, Any]:
-        """Fetch official URP schedule sessions for a semester or single week (without student PII)."""
+        """Fetch official URP schedule sessions for a single week or semester (without student PII)."""
+        normalized_scope = (scope or "semester").strip().lower()
+        if normalized_scope not in {"week", "semester"}:
+            raise AppError("invalid_scope", "scope 僅支援 `week` 或 `semester`。")
+
         target_year = normalize_academic_year(academic_year)
         target_sem = normalize_semester_code(semester)
 
@@ -433,15 +462,19 @@ class UrpTimetableClient(UrpBaseClient):
             if not weeks:
                 raise AppError("urp_no_weeks", "未能從 URP 課表頁面解析出學期週次清單。")
 
+            target_week = week_number
+            if target_week <= 0 and normalized_scope == "week":
+                target_week = detect_current_week_number(weeks)
+
             selected_weeks = (
-                [w for w in weeks if w.week_number == week_number]
-                if week_number > 0
+                [w for w in weeks if w.week_number == target_week]
+                if target_week > 0
                 else weeks
             )
-            if week_number > 0 and not selected_weeks:
+            if target_week > 0 and not selected_weeks:
                 raise AppError(
                     "invalid_week",
-                    f"第 {week_number} 週不在目前學期的週次範圍內（共 {len(weeks)} 週）。",
+                    f"第 {target_week} 週不在目前學期的週次範圍內（共 {len(weeks)} 週）。",
                 )
 
             all_sessions: list[TimetableSession] = []
@@ -487,6 +520,17 @@ class UrpTimetableClient(UrpBaseClient):
         ]
         courses_summary.sort(key=lambda item: item["course_name"])
 
+        safe_offset = max(0, sessions_offset)
+        total_sessions = len(merged)
+        if sessions_limit > 0:
+            sliced = merged[safe_offset : safe_offset + sessions_limit]
+            has_more = (safe_offset + len(sliced)) < total_sessions
+            next_offset = safe_offset + len(sliced) if has_more else None
+        else:
+            sliced = merged[safe_offset:] if safe_offset else merged
+            has_more = False
+            next_offset = None
+
         sem_label = "第一學期" if cur_sem == "10:10" else ("第二學期" if cur_sem == "10:20" else cur_sem)
         return {
             "ok": True,
@@ -495,11 +539,17 @@ class UrpTimetableClient(UrpBaseClient):
             "academic_year": cur_year,
             "semester_code": cur_sem,
             "semester_label": sem_label,
+            "scope": normalized_scope if target_week <= 0 else "week",
+            "selected_week_number": target_week if target_week > 0 else None,
             "weeks_scanned": len(selected_weeks),
             "total_weeks_in_semester": len(weeks),
-            "session_count": len(merged),
+            "session_count": total_sessions,
+            "returned_sessions": len(sliced),
+            "sessions_offset": safe_offset,
+            "has_more_sessions": has_more,
+            "next_sessions_offset": next_offset,
             "cancelled_count": cancelled_count,
             "courses_summary": courses_summary,
             "holidays": [{"date": d, "label": lbl} for d, lbl in sorted(holidays_map.items())],
-            "sessions": [s.model_dump() for s in merged],
+            "sessions": [s.model_dump() for s in sliced],
         }

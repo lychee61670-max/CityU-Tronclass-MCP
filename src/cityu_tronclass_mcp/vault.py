@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -18,13 +20,18 @@ from typing import Any
 
 import keyring
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from pydantic import BaseModel, Field
 
-from .config import APP_NAME, BASE_URL, AppPaths, resolve_paths
+from .config import APP_NAME, BASE_URL, URP_HOST, VAULT_KEY_ENV, AppPaths, resolve_paths
 from .errors import AppError
 
 KEYRING_ACCOUNT = "vault-key"
+PORTABLE_BUNDLE_HEADER = "CITYU-MCP-SESSION-V1"
 _LOCKS_GUARD = threading.Lock()
+_ACL_LOCK = threading.Lock()
+_ACL_APPLIED_DIRS: set[Path] = set()
 
 
 class _VaultLockEntry:
@@ -121,14 +128,36 @@ class SessionRecord(BaseModel):
     auth_method: str
     account_hint: str = ""
     base_url: str = BASE_URL
+    urp_warning: str = ""
+
+
+def _derive_env_fernet_key(raw: str) -> bytes:
+    cleaned = raw.strip().encode("utf-8")
+    try:
+        Fernet(cleaned)
+        return cleaned
+    except Exception:
+        return base64.urlsafe_b64encode(hashlib.sha256(cleaned).digest())
+
+
+def _derive_passphrase_fernet_key(passphrase: str, salt: bytes) -> bytes:
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=480_000,
+    )
+    return base64.urlsafe_b64encode(kdf.derive(passphrase.encode("utf-8")))
 
 
 class SessionVault:
-    """Manage Fernet-encrypted session persistence with pinned key backend."""
+    """Manage Fernet-encrypted session persistence with pinned key backend and in-memory mtime cache."""
 
     def __init__(self, paths: AppPaths | None = None) -> None:
         self.paths = paths or resolve_paths()
         self._lock = _get_vault_lock(self.paths.data_dir)
+        self._cached_key: tuple[str, bytes] | None = None
+        self._cached_record: tuple[tuple[int, int], SessionRecord] | None = None
 
     @property
     def _meta_file(self) -> Path:
@@ -142,6 +171,8 @@ class SessionVault:
         }
 
     def _read_key_backend(self) -> str:
+        if os.environ.get(VAULT_KEY_ENV, "").strip():
+            return "env_key"
         if not self._meta_file.exists():
             return ""
         try:
@@ -196,7 +227,15 @@ class SessionVault:
         self._atomic_write_bytes(self._meta_file, payload)
 
     def _load_or_create_key(self) -> bytes:
+        env_raw = os.environ.get(VAULT_KEY_ENV, "").strip()
+        if env_raw:
+            derived = _derive_env_fernet_key(env_raw)
+            self._cached_key = ("env_key", derived)
+            return derived
+
         pinned = self._read_key_backend()
+        if self._cached_key is not None and self._cached_key[0] == pinned and pinned in {"keyring", "fallback_file"}:
+            return self._cached_key[1]
 
         if pinned == "keyring":
             if self._keyring_disabled():
@@ -208,7 +247,9 @@ class SessionVault:
             try:
                 existing = keyring.get_password(APP_NAME, KEYRING_ACCOUNT)
                 if existing:
-                    return existing.encode("utf-8")
+                    key_bytes = existing.encode("utf-8")
+                    self._cached_key = ("keyring", key_bytes)
+                    return key_bytes
             except Exception as exc:
                 raise AppError(
                     "vault_keyring_unavailable",
@@ -226,6 +267,7 @@ class SessionVault:
             if key_file.exists():
                 raw = key_file.read_bytes().strip()
                 if raw:
+                    self._cached_key = ("fallback_file", raw)
                     return raw
             raise AppError(
                 "vault_key_missing",
@@ -238,13 +280,17 @@ class SessionVault:
                 existing = keyring.get_password(APP_NAME, KEYRING_ACCOUNT)
                 if existing:
                     self._write_key_backend("keyring")
-                    return existing.encode("utf-8")
+                    key_bytes = existing.encode("utf-8")
+                    self._cached_key = ("keyring", key_bytes)
+                    return key_bytes
                 generated = Fernet.generate_key().decode("utf-8")
                 keyring.set_password(APP_NAME, KEYRING_ACCOUNT, generated)
                 verified = keyring.get_password(APP_NAME, KEYRING_ACCOUNT)
                 if verified:
                     self._write_key_backend("keyring")
-                    return verified.encode("utf-8")
+                    key_bytes = verified.encode("utf-8")
+                    self._cached_key = ("keyring", key_bytes)
+                    return key_bytes
             except Exception:
                 pass
 
@@ -253,15 +299,25 @@ class SessionVault:
             raw = key_file.read_bytes().strip()
             if raw:
                 self._write_key_backend("fallback_file")
+                self._cached_key = ("fallback_file", raw)
                 return raw
 
         generated_bytes = Fernet.generate_key()
         self._atomic_write_bytes(key_file, generated_bytes)
         self._write_key_backend("fallback_file")
+        self._cached_key = ("fallback_file", generated_bytes)
         return generated_bytes
 
     def _get_existing_key(self) -> bytes | None:
+        env_raw = os.environ.get(VAULT_KEY_ENV, "").strip()
+        if env_raw:
+            derived = _derive_env_fernet_key(env_raw)
+            self._cached_key = ("env_key", derived)
+            return derived
+
         pinned = self._read_key_backend()
+        if self._cached_key is not None and self._cached_key[0] == pinned and pinned in {"keyring", "fallback_file"}:
+            return self._cached_key[1]
 
         if pinned == "keyring" or (not pinned and not self._keyring_disabled()):
             if self._keyring_disabled() and pinned == "keyring":
@@ -273,7 +329,9 @@ class SessionVault:
             try:
                 existing = keyring.get_password(APP_NAME, KEYRING_ACCOUNT)
                 if existing:
-                    return existing.encode("utf-8")
+                    key_bytes = existing.encode("utf-8")
+                    self._cached_key = ("keyring", key_bytes)
+                    return key_bytes
             except Exception as exc:
                 if pinned == "keyring":
                     raise AppError(
@@ -288,12 +346,19 @@ class SessionVault:
         if key_file.exists():
             raw = key_file.read_bytes().strip()
             if raw:
+                self._cached_key = ("fallback_file", raw)
                 return raw
         return None
 
     @staticmethod
     def _restrict_path_permissions(path: Path) -> None:
         if sys.platform == "win32":
+            resolved = path.resolve()
+            # Apply inheritable owner-only ACL once per directory; child files inherit automatically.
+            dir_target = resolved if path.is_dir() else resolved.parent
+            with _ACL_LOCK:
+                if dir_target in _ACL_APPLIED_DIRS or (not path.is_dir() and resolved in _ACL_APPLIED_DIRS):
+                    return
             username = os.environ.get("USERNAME", "").strip()
             if not username:
                 with contextlib.suppress(OSError):
@@ -301,13 +366,16 @@ class SessionVault:
             domain = os.environ.get("USERDOMAIN", "").strip()
             principal = f"{domain}\\{username}" if (domain and username and "\\" not in username) else username
             if principal:
-                perm = f"{principal}:(OI)(CI)(F)" if path.is_dir() else f"{principal}:(F)"
+                target_str = str(dir_target)
+                perm = f"{principal}:(OI)(CI)(F)"
                 with contextlib.suppress(OSError):
                     subprocess.run(
-                        ["icacls", str(path), "/inheritance:r", "/grant:r", perm],
+                        ["icacls", target_str, "/inheritance:r", "/grant:r", perm],
                         check=False,
                         capture_output=True,
                     )
+                with _ACL_LOCK:
+                    _ACL_APPLIED_DIRS.add(dir_target)
             return
         with contextlib.suppress(OSError):
             os.chmod(path, 0o700 if path.is_dir() else 0o600)
@@ -318,12 +386,19 @@ class SessionVault:
             fernet = Fernet(key)
             encrypted = fernet.encrypt(record.model_dump_json().encode("utf-8"))
             self._atomic_write_bytes(self.paths.session_file, encrypted)
+            st = self.paths.session_file.stat()
+            self._cached_record = ((st.st_mtime_ns, st.st_size), record)
 
     def load(self) -> SessionRecord | None:
         with self._locked():
             session_file = self.paths.session_file
             if not session_file.exists():
+                self._cached_record = None
                 return None
+            st = session_file.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+            if self._cached_record is not None and self._cached_record[0] == stamp:
+                return self._cached_record[1]
             key = self._get_existing_key()
             if not key:
                 raise AppError(
@@ -333,7 +408,9 @@ class SessionVault:
                 )
             try:
                 decrypted = Fernet(key).decrypt(session_file.read_bytes())
-                return SessionRecord.model_validate_json(decrypted.decode("utf-8"))
+                record = SessionRecord.model_validate_json(decrypted.decode("utf-8"))
+                self._cached_record = (stamp, record)
+                return record
             except InvalidToken as exc:
                 raise AppError(
                     "vault_corrupted",
@@ -355,6 +432,8 @@ class SessionVault:
 
     def clear(self, *, clear_cache: bool = True) -> bool:
         with self._locked():
+            self._cached_key = None
+            self._cached_record = None
             removed = False
             for path in (self.paths.session_file, self.paths.fallback_key_file, self._meta_file):
                 if path.exists():
@@ -378,11 +457,14 @@ class SessionVault:
             "account_hint": "",
             "saved_at": None,
             "cookie_count": 0,
+            "urp_session": False,
+            "urp_warning": "",
             "key_backend": backend,
         }
         if backend == "fallback_file":
             base["security_note"] = (
-                "目前使用同目錄 `.vault.key` 儲存金鑰（常見於無系統憑證庫環境），安全性等同本機檔案權限隔離。"
+                "目前使用同目錄 `.vault.key` 儲存金鑰（常見於無系統憑證庫或容器環境），安全性等同本機檔案權限隔離；"
+                f"容器部署亦可改用環境變數 `{VAULT_KEY_ENV}` 注入金鑰。"
             )
         if include_local_path:
             base["session_file"] = str(self.paths.session_file)
@@ -395,6 +477,15 @@ class SessionVault:
             return {**base, "error": exc.to_result()["error"]}
         if record is None:
             return base
+        now = time.time()
+        urp_ready = any(
+            c.domain.lstrip(".").lower() == URP_HOST and (c.expires is None or c.expires > now)
+            for c in record.cookies
+            if c.name and c.value
+        )
+        urp_warning = record.urp_warning
+        if record.cookies and not urp_ready and not urp_warning:
+            urp_warning = "目前會話僅含 TronClass Cookie（缺少 urp.cityu.edu.mo 會話），URP 課表/成績工具需要透過 `login-browser` 或 `import-session` 登入。"
         return {
             **base,
             "logged_in": bool(record.cookies),
@@ -402,4 +493,52 @@ class SessionVault:
             "account_hint": record.account_hint,
             "saved_at": record.saved_at,
             "cookie_count": len(record.cookies),
+            "urp_session": urp_ready,
+            "urp_warning": urp_warning,
         }
+
+
+def export_portable_session(vault: SessionVault, passphrase: str) -> str:
+    """Export the encrypted vault session into a passphrase-protected portable bundle."""
+    if len(passphrase.strip()) < 8:
+        raise AppError("weak_passphrase", "匯出會話口令長度至少需要 8 個字元。")
+    record = vault.load()
+    if record is None or not record.cookies:
+        raise AppError("not_authenticated", "目前沒有可匯出的本地登入會話。")
+
+    salt = os.urandom(16)
+    token = Fernet(_derive_passphrase_fernet_key(passphrase.strip(), salt)).encrypt(
+        record.model_dump_json().encode("utf-8")
+    )
+    bundle = {
+        "format": PORTABLE_BUNDLE_HEADER,
+        "salt": base64.urlsafe_b64encode(salt).decode("ascii"),
+        "payload": token.decode("ascii"),
+    }
+    return json.dumps(bundle, ensure_ascii=False)
+
+
+def import_portable_session(bundle_text: str, passphrase: str) -> SessionRecord:
+    """Decrypt and validate a passphrase-protected portable session bundle."""
+    if not passphrase.strip():
+        raise AppError("invalid_passphrase", "請提供匯入口令。")
+    try:
+        bundle = json.loads(bundle_text.strip())
+    except ValueError as exc:
+        raise AppError("invalid_session_bundle", "無法解析會話匯入套件（非合法 JSON）。") from exc
+
+    if not isinstance(bundle, dict) or bundle.get("format") != PORTABLE_BUNDLE_HEADER:
+        raise AppError("invalid_session_bundle", "不支援的會話匯入套件格式。")
+    try:
+        salt = base64.urlsafe_b64decode(str(bundle.get("salt") or "").encode("ascii"))
+        payload = str(bundle.get("payload") or "").encode("ascii")
+        raw = Fernet(_derive_passphrase_fernet_key(passphrase.strip(), salt)).decrypt(payload)
+        record = SessionRecord.model_validate_json(raw.decode("utf-8"))
+    except InvalidToken as exc:
+        raise AppError("invalid_passphrase", "解密會話套件失敗：口令不正確或內容已損壞。") from exc
+    except Exception as exc:
+        raise AppError("invalid_session_bundle", f"會話套件內容無效：{type(exc).__name__}") from exc
+
+    if not record.cookies:
+        raise AppError("invalid_session_bundle", "會話套件中不包含任何 Cookie。")
+    return record

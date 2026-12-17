@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import random
 import tempfile
 import threading
 import time
@@ -72,6 +73,74 @@ def reset_shared_rate_limiters() -> None:
         _SHARED_LIMITERS.clear()
 
 
+LOGIN_PATH_CANDIDATES = frozenset({"/login", "/user/login", "/cas/login", "/auth/login"})
+TRANSIENT_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def is_login_redirect_url(url: str) -> bool:
+    """Return True only when a URL points to an authentication host or login endpoint."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if (
+        host == IDENTITY_HOST
+        or host == "login.microsoftonline.com"
+        or host.endswith(".microsoftonline.com")
+        or host.endswith(".msauth.net")
+    ):
+        return True
+    path = parsed.path.rstrip("/").lower()
+    return path in LOGIN_PATH_CANDIDATES
+
+
+def _parse_retry_after(header_val: str) -> float | None:
+    cleaned = header_val.strip()
+    if not cleaned:
+        return None
+    try:
+        secs = float(cleaned)
+        return max(0.0, min(secs, 10.0))
+    except ValueError:
+        return None
+
+
+def request_get_with_retry(
+    client: httpx.Client,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    rate_limiter: RateLimiter | None = None,
+    max_retries: int = 2,
+    base_delay: float = 0.5,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> httpx.Response:
+    """Execute a read-only GET with rate limiting and exponential backoff on 429/5xx/timeouts."""
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        if rate_limiter is not None:
+            rate_limiter.wait()
+        try:
+            resp = client.get(url, params=params, headers=headers)
+        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            last_exc = exc
+            if attempt < max_retries:
+                sleeper(base_delay * (2**attempt) + random.uniform(0.0, 0.1))
+                continue
+            raise
+
+        if resp.status_code in TRANSIENT_RETRY_STATUSES and attempt < max_retries:
+            retry_after = _parse_retry_after(resp.headers.get("retry-after", ""))
+            delay = (
+                retry_after
+                if retry_after is not None
+                else base_delay * (2**attempt) + random.uniform(0.0, 0.1)
+            )
+            sleeper(delay)
+            continue
+        return resp
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("Unreachable retry state")
 def _not_authenticated_error(reason: str = "") -> AppError:
     msg = "尚未登入 CityU TronClass，或本地會話已過期。"
     if reason:
@@ -380,9 +449,13 @@ class TronClassHttpClient:
         with httpx.Client(**client_kwargs) as client:
             for hop in range(max_hops):
                 self._ensure_allowed_host(current_url)
-                self.rate_limiter.wait()
                 try:
-                    response = client.get(current_url, params=params if hop == 0 else None)
+                    response = request_get_with_retry(
+                        client,
+                        current_url,
+                        params=params if hop == 0 else None,
+                        rate_limiter=self.rate_limiter,
+                    )
                 except httpx.HTTPError as exc:
                     raise AppError(
                         "network_error",
@@ -400,8 +473,7 @@ class TronClassHttpClient:
                     if not location:
                         break
                     next_url = urljoin(current_url, location)
-                    next_host = (urlparse(next_url).hostname or "").lower()
-                    if not allow_identity_redirect and (next_host == IDENTITY_HOST or "login" in next_url.lower()):
+                    if not allow_identity_redirect and is_login_redirect_url(next_url):
                         raise _not_authenticated_error("會話已失效並被重導向至統一認證")
                     current_url = next_url
                     continue

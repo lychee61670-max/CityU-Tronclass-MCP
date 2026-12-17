@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import os
 import sys
 import time
 import tomllib
@@ -260,6 +261,8 @@ def test_issue5_fallback_file_security_note_and_issue6_cache_purge(isolated_env:
     mat_dir.mkdir(parents=True, exist_ok=True)
     orphan = mat_dir / "upload_55.download"
     orphan.write_bytes(b"partial")
+    stale_ts = time.time() - 700
+    os.utime(orphan, (stale_ts, stale_ts))
     stale_bin = mat_dir / "upload_77.txt"
     stale_bin.write_text("old", encoding="utf-8")
     stale_txt = mat_dir / "upload_77.extracted.txt"

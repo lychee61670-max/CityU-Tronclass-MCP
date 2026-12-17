@@ -38,7 +38,7 @@ from .setup_web import run_setup_server
 from .tronclass import TronClassClient
 from .urp_services import UrpServicesClient
 from .urp_timetable import TimetableSession, UrpTimetableClient
-from .vault import SessionVault
+from .vault import SessionVault, export_portable_session, import_portable_session
 
 
 def _configure_utf8_stdio() -> None:
@@ -77,6 +77,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     serve_p.add_argument("--ssl-certfile", default="", help="TLS certificate path for Streamable HTTP")
     serve_p.add_argument("--ssl-keyfile", default="", help="TLS private key path for Streamable HTTP")
+    serve_p.add_argument(
+        "--trust-proxy",
+        action="store_true",
+        help="Suppress plaintext remote HTTP warning when deployed behind a TLS reverse proxy",
+    )
 
     setup_p = sub.add_parser("setup", help="Open local private setup page in browser")
     setup_p.add_argument("--port", type=int, default=0)
@@ -92,7 +97,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     lb_p = sub.add_parser("login-browser", help="Launch local Edge/Chrome for Microsoft SSO + Authenticator login")
-    lb_p.add_argument("--timeout", type=int, default=180, help="Timeout in seconds (default 180)")
+    lb_p.add_argument("--timeout", type=int, default=120, help="Timeout in seconds (default 120)")
     lb_p.add_argument("--browser-path", default="", help="Custom Edge/Chrome executable path")
     lb_p.add_argument("--no-urp", action="store_true", help="Skip URP SSO cookie warm-up")
 
@@ -123,7 +128,8 @@ def _build_parser() -> argparse.ArgumentParser:
     tt_p = sub.add_parser("timetable", help="Fetch official URP weekly/semester timetable JSON")
     tt_p.add_argument("--year", default="", help="Academic year start, e.g. 2026")
     tt_p.add_argument("--semester", default="", help="Semester: 1 / 10:10 or 2 / 10:20")
-    tt_p.add_argument("--week", type=int, default=0, help="Specific week number (0 = all weeks)")
+    tt_p.add_argument("--week", type=int, default=0, help="Specific week number (0 = obey --scope)")
+    tt_p.add_argument("--scope", choices=["week", "semester"], default="semester")
     tt_p.add_argument("--merge-gap", type=int, default=0, help="Merge adjacent slots within N minutes")
 
     ett_p = sub.add_parser("export-timetable-ics", help="Export official URP semester timetable to .ics")
@@ -138,6 +144,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     rf_p = sub.add_parser("read-file", help="Download and extract text from a TronClass upload")
     rf_p.add_argument("upload_id", type=int, help="TronClass upload ID")
+    rf_p.add_argument("--course-id", type=int, default=0, help="Optional course ID to check allow_download")
     rf_p.add_argument("--name", default="", help="Optional filename hint with extension")
     rf_p.add_argument("--offset", type=int, default=0, help="Character offset")
     rf_p.add_argument("--max-chars", type=int, default=6000, help="Max characters to return")
@@ -206,6 +213,12 @@ def _build_parser() -> argparse.ArgumentParser:
     cache_sub = cache_p.add_subparsers(dest="cache_cmd", required=True)
     cache_sub.add_parser("clear", help="Remove all locally cached course files and calendar PDFs")
 
+    exp_s = sub.add_parser("export-session", help="Export encrypted session bundle for headless/Docker import")
+    exp_s.add_argument("--out", default="-", help="Output bundle file path or `-` for stdout")
+
+    imp_s = sub.add_parser("import-session", help="Import an encrypted portable session bundle")
+    imp_s.add_argument("--in", dest="in_path", default="-", help="Input bundle file path or `-` for stdin")
+
     return parser
 
 
@@ -237,6 +250,8 @@ def main(argv: list[str] | None = None) -> int:
                     host=args.host,
                     allow_remote=args.allow_remote,
                     no_auth=args.no_auth,
+                    has_tls=bool(ssl_cert and ssl_key),
+                    trust_proxy=args.trust_proxy,
                 )
                 uvicorn_kwargs: dict[str, Any] = {
                     "host": args.host,
@@ -359,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
                     academic_year=args.year,
                     semester=args.semester,
                     week_number=args.week,
+                    scope=args.scope,
                     merge_gap_minutes=args.merge_gap,
                 )
             )
@@ -398,14 +414,17 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "read-file":
+            tc = TronClassClient(TronClassHttpClient(vault)) if args.course_id > 0 else None
             _print_json(
                 download_and_read_upload(
                     vault,
                     args.upload_id,
+                    course_id=args.course_id,
                     filename=args.name,
                     offset=args.offset,
                     max_chars=args.max_chars,
                     refresh=args.refresh,
+                    tronclass=tc,
                 )
             )
             return 0
@@ -497,6 +516,42 @@ def main(argv: list[str] | None = None) -> int:
 
         if command == "cache" and args.cache_cmd == "clear":
             _print_json({"ok": True, **clear_all_caches(vault.paths)})
+            return 0
+
+        if command == "export-session":
+            import os
+
+            passphrase = os.environ.get("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "").strip()
+            if not passphrase:
+                passphrase = getpass.getpass("設定匯出口令（至少 8 字元）：")
+            bundle = export_portable_session(vault, passphrase)
+            if args.out == "-":
+                print(bundle)
+            else:
+                out_file = Path(args.out).expanduser().resolve()
+                out_file.write_text(bundle + "\n", encoding="utf-8")
+                _print_json({"ok": True, "output_path": str(out_file)})
+            return 0
+
+        if command == "import-session":
+            import os
+
+            if args.in_path == "-":
+                bundle_text = sys.stdin.read()
+                passphrase = os.environ.get("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "").strip()
+                if not passphrase:
+                    raise AppError(
+                        "missing_passphrase",
+                        "從標準輸入匯入會話時，請透過環境變數 CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE 提供口令。",
+                    )
+            else:
+                bundle_text = Path(args.in_path).expanduser().resolve().read_text(encoding="utf-8")
+                passphrase = os.environ.get("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "").strip()
+                if not passphrase:
+                    passphrase = getpass.getpass("請輸入會話匯入口令：")
+            record = import_portable_session(bundle_text, passphrase)
+            vault.save(record)
+            _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 
     except AppError as exc:

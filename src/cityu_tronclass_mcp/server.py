@@ -145,7 +145,7 @@ def build_server(
     def get_capabilities() -> dict[str, Any]:
         """查看目前本地登入狀態、可用工具清單與資料來源邊界（不發起外部網路請求）。"""
         auth_status = session_vault.status(include_local_path=False)
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
             "version": __version__,
             "auth": auth_status,
@@ -153,9 +153,15 @@ def build_server(
             "authenticated_tools": list(authenticated_tool_names),
             "login_instructions": (
                 "未登入時，請使用者在本機終端執行 `cityu-tronclass-mcp login-browser`（一鍵彈出 Edge/Chrome 完成微軟 SSO + Authenticator），"
-                "或執行 `cityu-tronclass-mcp setup` 開啟本地私密設定頁。"
+                "或執行 `cityu-tronclass-mcp setup` 開啟本地私密設定頁；容器環境可使用 `export-session` / `import-session`。"
             ),
         }
+        if auth_status.get("logged_in") and not auth_status.get("urp_session"):
+            payload["urp_note"] = (
+                auth_status.get("urp_warning")
+                or "目前會話尚未包含 urp.cityu.edu.mo，URP 課表／成績工具需執行 `login-browser` 或匯入完整會話後才能使用。"
+            )
+        return payload
 
     @tool(read=True, world=True, auth_required=False)
     def list_academic_calendars() -> dict[str, Any]:
@@ -206,21 +212,24 @@ def build_server(
     @tool(read=True, world=True)
     def read_course_file(
         upload_id: int,
+        course_id: int = 0,
         filename: str = "",
         offset: int = 0,
         max_chars: int = 12000,
         refresh: bool = False,
     ) -> dict[str, Any]:
-        """下載（附本機 TTL 快取）並提取 TronClass 課件附件文字（支援 PDF / PPTX / DOCX / TXT，支援分頁讀取）。"""
+        """下載（附本機 TTL 快取）並提取 TronClass 課件附件文字（支援 PDF / PPTX / DOCX / TXT，檢查教師 allow_download 設定並支援分頁讀取）。"""
         return download_and_read_upload(
             session_vault,
             upload_id,
+            course_id=course_id,
             filename=filename,
             offset=offset,
             max_chars=max_chars,
             refresh=refresh,
             cache_dir=resolved_paths.materials_cache_dir,
             http_client=client_http,
+            tronclass=tc,
         )
 
     @tool(read=True, world=True)
@@ -338,14 +347,20 @@ def build_server(
         academic_year: str = "",
         semester: str = "",
         week_number: int = 0,
+        scope: str = "week",
         merge_gap_minutes: int = 0,
+        sessions_offset: int = 0,
+        sessions_limit: int = 100,
     ) -> dict[str, Any]:
-        """直接從學校 URP 系統讀取個人真實課表（含上課日期、時間、教室、教師及公眾假期，需瀏覽器 SSO 會話）。"""
+        """從學校 URP 系統讀取個人真實課表（預設 scope='week' 僅查本週以免逾時或佔用過多上下文；欲查整學期請傳 scope='semester' 搭配分頁）。"""
         return urp.fetch_semester_timetable(
             academic_year=academic_year,
             semester=semester,
             week_number=week_number,
+            scope=scope,
             merge_gap_minutes=merge_gap_minutes,
+            sessions_offset=sessions_offset,
+            sessions_limit=sessions_limit,
         )
 
     @tool(read=False, world=True, destructive=True)
@@ -372,6 +387,7 @@ def build_server(
             academic_year=academic_year,
             semester=semester,
             week_number=0,
+            scope="semester",
             merge_gap_minutes=merge_gap_minutes,
         )
         sessions = [TimetableSession.model_validate(item) for item in result["sessions"]]
