@@ -9,7 +9,16 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from .config import ALLOWED_AUTH_HOSTS, DEFAULT_USER_AGENT, IDENTITY_HOST, URP_HOST, build_ssl_context
+from .config import (
+    ALLOWED_AUTH_HOSTS,
+    DEFAULT_URP_RPM,
+    DEFAULT_USER_AGENT,
+    IDENTITY_HOST,
+    URP_HOST,
+    URP_RPM_ENV,
+    build_ssl_context,
+    configured_rpm,
+)
 from .errors import AppError
 from .http_client import (
     RateLimiter,
@@ -34,14 +43,15 @@ class UrpBaseClient:
         vault: SessionVault | None = None,
         *,
         timeout: float = 20.0,
-        rpm: int = 60,
+        rpm: int | None = None,
         transport: httpx.BaseTransport | None = None,
         tronclass: TronClassClient | None = None,
         rate_limiter: RateLimiter | None = None,
     ) -> None:
         self.vault = vault or SessionVault()
         self.timeout = timeout
-        self.rate_limiter = rate_limiter or get_shared_rate_limiter(URP_HOST, rpm=rpm)
+        effective_rpm = rpm if rpm is not None else configured_rpm(URP_RPM_ENV, DEFAULT_URP_RPM)
+        self.rate_limiter = rate_limiter or get_shared_rate_limiter(URP_HOST, rpm=effective_rpm)
         self._transport = transport
         self._tronclass = tronclass
 
@@ -85,11 +95,10 @@ class UrpBaseClient:
                 persist_cookie_jar_updates(self.vault, record, client.cookies.jar, sent_keys=sent_keys)
 
     @staticmethod
-    def _is_sso_redirect(url: str) -> bool:
+    def _is_interactive_sso_host(url: str) -> bool:
         host = (urlparse(url).hostname or "").lower()
         return (
-            host == IDENTITY_HOST
-            or host == "login.microsoftonline.com"
+            host == "login.microsoftonline.com"
             or host.endswith(".microsoftonline.com")
             or host.endswith(".msauth.net")
         )
@@ -97,7 +106,7 @@ class UrpBaseClient:
     def _follow_urp_url(self, client: httpx.Client, url: str, *, max_hops: int = 12) -> httpx.Response:
         current = url
         for _ in range(max_hops):
-            if self._is_sso_redirect(current):
+            if self._is_interactive_sso_host(current):
                 raise AppError(
                     "needs_browser_sso",
                     "URP 教務會話已過期並被重導向至微軟統一身份認證。",
@@ -126,7 +135,7 @@ class UrpBaseClient:
             if (resp.url.host or "").lower() == IDENTITY_HOST:
                 raise AppError(
                     "needs_browser_sso",
-                    "需要完整的統一身份認證瀏覽器會話才能讀取 URP 教務資料。",
+                    "CityU CAS 會話需重新透過瀏覽器登入，才能讀取 URP 教務資料。",
                     hint="請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 登入一次。",
                 )
             if resp.status_code >= 400:

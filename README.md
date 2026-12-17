@@ -40,7 +40,7 @@
 - **原生適配微軟 SSO + Authenticator 二次驗證**：提供 `login-browser` 一鍵彈出 Edge / Chrome 登入窗口（支持 Windows / macOS `.app` / Linux），自動同步 `tronclass.cityu.edu.mo` 與 `urp.cityu.edu.mo` 多域名 Cookie。
 - **智能 URP 課表解析與 `.ics` 日曆導出**：直接讀取 URP 週課表，自動合併相鄰節次、標註「補課」與「停課」、跳過停課時段並保留澳門公眾假期標題，生成標準 RFC 5545（`Asia/Macau` 時區）`.ics`。
 - **Agent 自主下載課件入口**：`list_course_files` 回傳章節／活動位置、`course_url` 與 `allow_download`；`get_course_file_download_link` 每次建立 120 秒有效、只能使用一次的下載連結，由工作 Agent 自行用 HTTP 下載。學校 Cookie 不會交給 Agent，MCP 不再自動解析 Word／PPT／PDF。
-- **跨平台與安全/性能強化**：配置頁 CSP 與 POST 表單相容、CDP 連線強制直連回環地址並忽略 `HTTP_PROXY`、遠端 HTTP 預設要求 TLS／HTTPS 反向代理、公開範例 Token 會被拒絕、課件下載必須帶 `course_id` 並在簽發及使用連結時重新校驗 `allow_download`、429/5xx 退避重試與全站共享限速，以及可移植口令加密包 `export-session` / `import-session`。
+- **跨平台與安全/性能強化**：配置頁 CSP 與 POST 表單相容、CDP 連線強制直連回環地址並忽略 `HTTP_PROXY`、遠端 HTTP 預設要求 TLS／HTTPS 反向代理、公開範例 Token 會被拒絕、課件下載必須帶 `course_id` 並在簽發及使用連結時重新校驗 `allow_download`、TronClass／URP 預設共享限速提升至 120 RPM 且可用環境變數調整、課件列表與章節快取 30 秒／10 分鐘、URP 先使用已保存的 CityU CAS Cookie 完成 SSO 跳轉，以及可移植口令加密包 `export-session` / `import-session`。
 
 ---
 
@@ -268,7 +268,7 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 | 工具名稱 | 來源 | 功能說明 |
 | :--- | :--- | :--- |
 | `list_campus_apps` | 應用中心 `:8082` | 獲取澳門城大應用中心已脫敏的校園系統入口清單 |
-| `get_my_timetable` | URP 教務 | 解析 `OuterStudWeeklySchedule.aspx` 真實課表（預設 `scope='week'` 僅抓本週，查整學期可傳 `scope='semester'` 搭配分頁） |
+| `get_my_timetable` | URP 教務 | 解析 `OuterStudWeeklySchedule.aspx` 真實課表（預設本週；查特定月份可傳 `start_date`/`end_date` 只抓重疊週次，整學期用 `scope='semester'` 搭配分頁） |
 | `get_academic_records` | URP 教務 | 讀取各學期修課成績、學分、待評定門數及官方/計算累計 GPA（自動脫敏 PII） |
 | `get_course_selection_list` | URP 教務 | 讀取本學期選課清單、學分、授課教師與上課教室（自動脫敏 PII） |
 | `search_teacher_tutoring` | URP 教務 | 查詢本學期任課教師或全校教師的課外輔導時間（Office Hours） |
@@ -286,6 +286,8 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 > 安全與上下文限制：三個 MCP `.ics` 導出工具默認僅允許寫入下載目錄（`~/Downloads`）或 `CITYU_TRONCLASS_MCP_EXPORT_DIR`（不再信任客戶端啟動工作目錄 `cwd`），`overwrite=False` 防止誤覆蓋，且成功寫入 `output_path` 後默認省略 `ics_content` 以節省模型上下文（如需原文可傳 `include_content=True`）。
 
 ---
+
+> 速度與限速：預設 TronClass 與 URP 各 120 RPM（每次請求至少間隔 0.5 秒）；如學校限流或想更保守，可設定 `CITYU_TRONCLASS_MCP_RPM`、`CITYU_TRONCLASS_MCP_URP_RPM`（1–600）。URP 工具會先帶着已保存的 `tcidentity.cityu.edu.mo` Cookie 走完 CAS 跳轉，只有真的被送到 Microsoft 登入頁時才提示重新執行 `login-browser`。
 
 ## 常见问题（FAQ）
 

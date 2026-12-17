@@ -375,16 +375,20 @@ def build_server(
         semester: str = "",
         week_number: int = 0,
         scope: str = "week",
+        start_date: str = "",
+        end_date: str = "",
         merge_gap_minutes: int = 0,
         sessions_offset: int = 0,
         sessions_limit: int = 100,
     ) -> dict[str, Any]:
-        """從學校 URP 系統讀取個人真實課表（預設 scope='week' 僅查本週以免逾時或佔用過多上下文；欲查整學期請傳 scope='semester' 搭配分頁）。"""
+        """讀取個人真實課表（預設本週；查特定月份可傳 start_date/end_date 減少抓取週數，整學期用 scope='semester' 搭配分頁）。"""
         return urp.fetch_semester_timetable(
             academic_year=academic_year,
             semester=semester,
             week_number=week_number,
             scope=scope,
+            start_date=start_date,
+            end_date=end_date,
             merge_gap_minutes=merge_gap_minutes,
             sessions_offset=sessions_offset,
             sessions_limit=sessions_limit,

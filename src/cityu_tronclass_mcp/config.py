@@ -40,6 +40,10 @@ ALLOWED_REGISTRY_HOSTS = frozenset({REGISTRY_HOST})
 GITHUB_REPO = "lychee61670-max/CityU-Tronclass-MCP"
 ALLOWED_UPDATE_HOSTS = frozenset({"api.github.com"})
 VAULT_KEY_ENV = "CITYU_TRONCLASS_MCP_VAULT_KEY"
+TRONCLASS_RPM_ENV = "CITYU_TRONCLASS_MCP_RPM"
+URP_RPM_ENV = "CITYU_TRONCLASS_MCP_URP_RPM"
+DEFAULT_TRONCLASS_RPM = 120
+DEFAULT_URP_RPM = 120
 
 DEFAULT_TIMEZONE = "Asia/Macau"
 DEFAULT_USER_AGENT = (
@@ -70,6 +74,18 @@ class AppPaths:
     @property
     def materials_cache_dir(self) -> Path:
         return self.cache_dir / "materials"
+
+
+def configured_rpm(env_name: str, default: int) -> int:
+    """Return a bounded per-minute request limit from an environment override."""
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return default
+    return max(1, min(parsed, 600))
 
 
 def resolve_paths() -> AppPaths:

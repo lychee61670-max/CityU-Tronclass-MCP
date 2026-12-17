@@ -362,7 +362,7 @@ class UrpTimetableClient(UrpBaseClient):
         vault: SessionVault | None = None,
         *,
         timeout: float = 20.0,
-        rpm: int = 60,
+        rpm: int | None = None,
         transport: Any = None,
         tronclass: Any = None,
         rate_limiter: Any = None,
@@ -416,6 +416,8 @@ class UrpTimetableClient(UrpBaseClient):
         semester: str = "",
         week_number: int = 0,
         scope: str = "semester",
+        start_date: str = "",
+        end_date: str = "",
         merge_gap_minutes: int = 0,
         sessions_offset: int = 0,
         sessions_limit: int = 0,
@@ -427,6 +429,13 @@ class UrpTimetableClient(UrpBaseClient):
 
         target_year = normalize_academic_year(academic_year)
         target_sem = normalize_semester_code(semester)
+        try:
+            range_start = date.fromisoformat(start_date.strip()) if start_date.strip() else None
+            range_end = date.fromisoformat(end_date.strip()) if end_date.strip() else None
+        except ValueError as exc:
+            raise AppError("invalid_date", "日期篩選需使用 YYYY-MM-DD 格式。") from exc
+        if range_start and range_end and range_end < range_start:
+            raise AppError("invalid_date_range", "end_date 不可早於 start_date。")
 
         with self._session_client() as client:
             soup, page_url = self._open_schedule_page(client)
@@ -476,6 +485,25 @@ class UrpTimetableClient(UrpBaseClient):
                     "invalid_week",
                     f"第 {target_week} 週不在目前學期的週次範圍內（共 {len(weeks)} 週）。",
                 )
+            if range_start or range_end:
+                filtered_weeks: list[UrpWeekInfo] = []
+                for week in selected_weeks:
+                    try:
+                        week_start = date.fromisoformat(week.start_date)
+                    except ValueError:
+                        continue
+                    week_end = week_start + timedelta(days=6)
+                    if range_start and week_end < range_start:
+                        continue
+                    if range_end and week_start > range_end:
+                        continue
+                    filtered_weeks.append(week)
+                selected_weeks = filtered_weeks
+                if not selected_weeks:
+                    raise AppError(
+                        "no_weeks_in_date_range",
+                        "指定日期範圍內沒有可讀取的教學週次。",
+                    )
 
             all_sessions: list[TimetableSession] = []
             holidays_map: dict[str, str] = {}
@@ -541,6 +569,10 @@ class UrpTimetableClient(UrpBaseClient):
             "semester_label": sem_label,
             "scope": normalized_scope if target_week <= 0 else "week",
             "selected_week_number": target_week if target_week > 0 else None,
+            "date_range": {
+                "start_date": range_start.isoformat() if range_start else None,
+                "end_date": range_end.isoformat() if range_end else None,
+            },
             "weeks_scanned": len(selected_weeks),
             "total_weeks_in_semester": len(weeks),
             "session_count": total_sessions,

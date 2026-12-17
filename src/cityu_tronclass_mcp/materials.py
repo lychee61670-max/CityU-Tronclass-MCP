@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import shutil
 import tempfile
 import threading
 import time
+import weakref
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,6 +37,8 @@ from .vault import SessionVault, _cross_process_lock
 MAX_MATERIAL_BYTES = 25 * 1024 * 1024
 DEFAULT_MATERIAL_CACHE_TTL_SECONDS = 7 * 86400
 ORPHAN_DOWNLOAD_MAX_AGE_SECONDS = 600
+COURSE_LISTING_CACHE_TTL_SECONDS = 30
+COURSE_MODULES_CACHE_TTL_SECONDS = 600
 MAX_PDF_PAGES = 300
 MAX_PPTX_SLIDES = 300
 MAX_EXTRACTED_CHARS = 600_000
@@ -46,6 +50,13 @@ CD_FILENAME_RE = re.compile(r"""filename\*?=(?:UTF-8''|"?)([^";]+)""", re.IGNORE
 
 _UPLOAD_LOCKS_GUARD = threading.Lock()
 _UPLOAD_LOCKS: dict[tuple[Path, int], threading.Lock] = {}
+_COURSE_CACHE_LOCK = threading.Lock()
+_COURSE_LISTING_CACHE: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, dict[str, Any]]]] = (
+    weakref.WeakKeyDictionary()
+)
+_COURSE_MODULES_CACHE: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, dict[str, str]]]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _get_upload_lock(target_dir: Path, upload_id: int) -> threading.Lock:
@@ -76,6 +87,41 @@ def _safe_filename(name: str, fallback: str) -> str:
     cleaned = Path(name.strip()).name if name.strip() else fallback
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", cleaned).strip(" .")
     return cleaned or fallback
+
+
+def _cache_lookup(
+    store: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, Any]]],
+    tc: TronClassClient,
+    course_id: int,
+    ttl_seconds: int,
+) -> Any | None:
+    now = time.monotonic()
+    try:
+        with _COURSE_CACHE_LOCK:
+            by_course = store.get(tc)
+            entry = by_course.get(course_id) if by_course else None
+    except TypeError:
+        return None
+    if entry is None or (now - entry[0]) >= ttl_seconds:
+        return None
+    return copy.deepcopy(entry[1])
+
+
+def _cache_store(
+    store: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, Any]]],
+    tc: TronClassClient,
+    course_id: int,
+    value: Any,
+) -> None:
+    try:
+        with _COURSE_CACHE_LOCK:
+            by_course = store.get(tc)
+            if by_course is None:
+                by_course = {}
+                store[tc] = by_course
+            by_course[course_id] = (time.monotonic(), copy.deepcopy(value))
+    except TypeError:
+        return
 
 
 def _truncate_text(text: str) -> tuple[str, bool]:
@@ -257,7 +303,16 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
     }
 
 
-def _index_course_modules(tc: TronClassClient, course_id: int) -> dict[str, str]:
+def _index_course_modules(
+    tc: TronClassClient,
+    course_id: int,
+    *,
+    refresh: bool = False,
+) -> dict[str, str]:
+    if not refresh:
+        cached = _cache_lookup(_COURSE_MODULES_CACHE, tc, course_id, COURSE_MODULES_CACHE_TTL_SECONDS)
+        if cached is not None:
+            return cached
     try:
         data = tc.get_course_modules(course_id)
     except AppError as exc:
@@ -288,6 +343,7 @@ def _index_course_modules(tc: TronClassClient, course_id: int) -> dict[str, str]
 
     modules = data.get("modules") if isinstance(data, dict) else None
     walk(modules, [])
+    _cache_store(_COURSE_MODULES_CACHE, tc, course_id, index)
     return index
 
 
@@ -305,12 +361,21 @@ def _activity_module_id(act: dict[str, Any]) -> str:
     return ""
 
 
-def list_course_files(tc: TronClassClient, course_id: int) -> dict[str, Any]:
-    """Flatten course uploads with module/activity location and download permissions."""
+def _fetch_course_file_listing(
+    tc: TronClassClient,
+    course_id: int,
+    *,
+    include_modules: bool,
+) -> dict[str, Any]:
     if course_id <= 0:
         raise AppError("invalid_course_id", "course_id 必須為正整數。")
     data = tc.list_course_materials(course_id)
-    module_index = _index_course_modules(tc, course_id)
+    if include_modules:
+        module_index = _index_course_modules(tc, course_id)
+    else:
+        module_index = (
+            _cache_lookup(_COURSE_MODULES_CACHE, tc, course_id, COURSE_MODULES_CACHE_TTL_SECONDS) or {}
+        )
     course_url = f"{BASE_URL}/course/{course_id}/content#/"
     files: list[dict[str, Any]] = []
     for act in data.get("activities", []):
@@ -354,6 +419,19 @@ def list_course_files(tc: TronClassClient, course_id: int) -> dict[str, Any]:
         "file_count": len(files),
         "files": files,
     }
+
+
+def list_course_files(tc: TronClassClient, course_id: int, *, refresh: bool = False) -> dict[str, Any]:
+    """Return cached course upload locations while keeping short-lived policy checks bounded."""
+    if not refresh:
+        cached = _cache_lookup(_COURSE_LISTING_CACHE, tc, course_id, COURSE_LISTING_CACHE_TTL_SECONDS)
+        if cached is not None:
+            cached["from_cache"] = True
+            return cached
+    listing = _fetch_course_file_listing(tc, course_id, include_modules=True)
+    listing["from_cache"] = False
+    _cache_store(_COURSE_LISTING_CACHE, tc, course_id, listing)
+    return listing
 
 
 def _meta_file_path(target_dir: Path, upload_id: int) -> Path:
@@ -495,7 +573,11 @@ def require_downloadable_upload(
         )
     if upload_id <= 0:
         raise AppError("invalid_upload_id", "upload_id 必須為正整數。")
-    effective_listing = listing if listing is not None else list_course_files(tc, course_id)
+    effective_listing = (
+        listing
+        if listing is not None
+        else _fetch_course_file_listing(tc, course_id, include_modules=False)
+    )
     upload = find_upload_in_listing(effective_listing, upload_id)
     if upload is None:
         raise AppError(

@@ -77,3 +77,76 @@ def test_urp_base_raises_needs_browser_sso_on_microsoft_redirect(isolated_env: P
     with urp._session_client() as client, pytest.raises(AppError) as sso_exc:
         urp._follow_urp_url(client, "https://urp.cityu.edu.mo/soffice/IdentityLogin.aspx")
     assert sso_exc.value.code == "needs_browser_sso"
+
+
+def test_urp_base_uses_saved_cas_cookie_before_declaring_sso_expired(isolated_env: Path) -> None:
+    vault = SessionVault(resolve_paths())
+    vault.save(
+        SessionRecord(
+            cookies=[
+                StoredCookie(
+                    name="KEYCLOAK_SESSION",
+                    value="kc-valid",
+                    domain="tcidentity.cityu.edu.mo",
+                    path="/auth/",
+                ),
+                StoredCookie(
+                    name="ASP.NET_SessionId",
+                    value="urp-valid",
+                    domain="urp.cityu.edu.mo",
+                ),
+            ],
+            auth_method="browser_sso",
+        )
+    )
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        if request.url.host == "tcidentity.cityu.edu.mo":
+            assert "KEYCLOAK_SESSION=kc-valid" in request.headers.get("cookie", "")
+            return httpx.Response(
+                302,
+                headers={"Location": "https://urp.cityu.edu.mo/soffice/IdentityLogin.aspx?ticket=ST-1"},
+            )
+        if request.url.host == "urp.cityu.edu.mo":
+            assert "ASP.NET_SessionId=urp-valid" in request.headers.get("cookie", "")
+            return httpx.Response(200, text="<html>URP timetable ready</html>")
+        return httpx.Response(404)
+
+    urp = UrpBaseClient(vault, rpm=600, transport=httpx.MockTransport(handler))
+    with urp._session_client() as client:
+        response = urp._follow_urp_url(
+            client,
+            "https://tcidentity.cityu.edu.mo/auth/realms/cityu/protocol/cas/login?service=urp",
+        )
+    assert response.status_code == 200
+    assert len(requested) == 2
+
+
+def test_urp_base_raises_when_cas_returns_login_page_instead_of_redirect(isolated_env: Path) -> None:
+    vault = SessionVault(resolve_paths())
+    vault.save(
+        SessionRecord(
+            cookies=[
+                StoredCookie(
+                    name="KEYCLOAK_SESSION",
+                    value="expired",
+                    domain="tcidentity.cityu.edu.mo",
+                    path="/auth/",
+                )
+            ],
+            auth_method="browser_sso",
+        )
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>Please sign in</html>")
+
+    urp = UrpBaseClient(vault, rpm=600, transport=httpx.MockTransport(handler))
+    with urp._session_client() as client, pytest.raises(AppError) as sso_exc:
+        urp._follow_urp_url(
+            client,
+            "https://tcidentity.cityu.edu.mo/auth/realms/cityu/protocol/cas/login?service=urp",
+        )
+    assert sso_exc.value.code == "needs_browser_sso"

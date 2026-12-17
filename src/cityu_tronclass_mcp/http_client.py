@@ -18,10 +18,13 @@ import httpx
 from .config import (
     ALLOWED_AUTH_HOSTS,
     BASE_URL,
+    DEFAULT_TRONCLASS_RPM,
     DEFAULT_USER_AGENT,
     IDENTITY_HOST,
     TRONCLASS_HOST,
+    TRONCLASS_RPM_ENV,
     build_ssl_context,
+    configured_rpm,
 )
 from .errors import AppError
 from .vault import SessionRecord, SessionVault, StoredCookie
@@ -379,14 +382,15 @@ class TronClassHttpClient:
         vault: SessionVault | None = None,
         *,
         base_url: str = BASE_URL,
-        rpm: int = 30,
+        rpm: int | None = None,
         timeout: float = 20.0,
         transport: httpx.BaseTransport | None = None,
         rate_limiter: RateLimiter | None = None,
     ) -> None:
         self.vault = vault or SessionVault()
         self.base_url = base_url.rstrip("/")
-        self.rate_limiter = rate_limiter or get_shared_rate_limiter(TRONCLASS_HOST, rpm=rpm)
+        effective_rpm = rpm if rpm is not None else configured_rpm(TRONCLASS_RPM_ENV, DEFAULT_TRONCLASS_RPM)
+        self.rate_limiter = rate_limiter or get_shared_rate_limiter(TRONCLASS_HOST, rpm=effective_rpm)
         self.timeout = timeout
         self._transport = transport
 
