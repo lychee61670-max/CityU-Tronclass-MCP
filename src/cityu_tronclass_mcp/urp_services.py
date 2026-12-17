@@ -281,7 +281,7 @@ class UrpServicesClient(UrpBaseClient):
         vault: SessionVault | None = None,
         *,
         timeout: float = 20.0,
-        rpm: int = 60,
+        rpm: int | None = None,
         transport: Any = None,
         tronclass: Any = None,
         rate_limiter: Any = None,

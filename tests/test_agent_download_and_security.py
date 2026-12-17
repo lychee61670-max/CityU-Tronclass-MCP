@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlparse
@@ -13,11 +14,11 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 
-from cityu_tronclass_mcp import browser_login, config, http_server, materials
+from cityu_tronclass_mcp import browser_login, config, http_server, materials, urp_base
 from cityu_tronclass_mcp import vault as vault_mod
 from cityu_tronclass_mcp.download_links import DownloadLinkBroker
 from cityu_tronclass_mcp.errors import AppError
-from cityu_tronclass_mcp.http_client import TronClassHttpClient
+from cityu_tronclass_mcp.http_client import TronClassHttpClient, reset_shared_rate_limiters
 from cityu_tronclass_mcp.server import build_server
 from cityu_tronclass_mcp.tronclass import TronClassClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
@@ -36,8 +37,10 @@ def test_agent_download_link_flow_enforces_allow_download_and_is_single_use(isol
     vault = SessionVault(config.resolve_paths())
     _seed_vault(vault)
     blob_calls: list[str] = []
+    path_counts: Counter[str] = Counter()
 
     def handler(request: httpx.Request) -> httpx.Response:
+        path_counts[request.url.path] += 1
         if request.url.path == "/api/courses/50/modules":
             return httpx.Response(
                 200,
@@ -148,6 +151,9 @@ def test_agent_download_link_flow_enforces_allow_download_and_is_single_use(isol
         assert client.get(path).status_code == 404
 
     assert blob_calls == ["/api/uploads/202/blob"]
+    assert path_counts["/api/courses/50/modules"] == 1
+    assert path_counts["/api/courses/50/activities"] == 2  # listing cache + fresh redemption policy check
+    assert path_counts["/api/uploads/202/blob"] == 1
     download_dir = config.resolve_paths().cache_dir / "agent_downloads"
     assert not list(download_dir.glob(".agent_*.part"))
 
@@ -155,6 +161,66 @@ def test_agent_download_link_flow_enforces_allow_download_and_is_single_use(isol
         srv.call_tool("get_course_file_download_link", {"upload_id": 203, "course_id": 50})
     )
     assert default_allowed.is_error is False
+
+
+def test_download_link_rechecks_policy_when_agent_downloads(isolated_env: Path) -> None:
+    vault = SessionVault(config.resolve_paths())
+    _seed_vault(vault)
+    allow = {"value": True}
+    blob_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/courses/50/activities":
+            return httpx.Response(
+                200,
+                json={
+                    "activities": [
+                        {
+                            "id": 1,
+                            "title": "Files",
+                            "uploads": [
+                                {
+                                    "id": 202,
+                                    "name": "slides.txt",
+                                    "allow_download": allow["value"],
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/uploads/202/blob":
+            blob_calls.append(request.url.path)
+            return httpx.Response(200, content=b"should not download")
+        return httpx.Response(404)
+
+    http_cli = TronClassHttpClient(vault, rpm=6000, transport=httpx.MockTransport(handler))
+    srv = build_server(
+        paths=config.resolve_paths(),
+        vault=vault,
+        http_client=http_cli,
+        tronclass=TronClassClient(http_cli),
+        download_base_url="http://127.0.0.1:8765",
+        allow_local_download_server=False,
+    )
+    app = http_server.build_authenticated_http_app(srv, host="127.0.0.1", auth_token="agent-download-test-token-123456")
+
+    listed = asyncio.run(srv.call_tool("list_course_files", {"course_id": 50}))
+    assert listed.is_error is False
+    issued = asyncio.run(
+        srv.call_tool("get_course_file_download_link", {"upload_id": 202, "course_id": 50})
+    )
+    assert issued.is_error is False
+    payload = issued.structured_content
+    assert payload is not None
+    path = urlparse(payload["download_url"]).path
+
+    allow["value"] = False
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        response = client.get(path)
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "download_not_allowed"
+    assert blob_calls == []
 
 
 def test_local_stdio_download_broker_serves_file_once(isolated_env: Path) -> None:
@@ -317,3 +383,28 @@ def test_office_archive_limits_and_windows_acl_failure_is_not_cached(
     )
     assert SessionVault._restrict_path_permissions(target) is False
     assert target.resolve() not in vault_mod._ACL_APPLIED_DIRS
+
+
+def test_rate_limits_default_faster_and_allow_env_override(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(config.TRONCLASS_RPM_ENV, raising=False)
+    monkeypatch.delenv(config.URP_RPM_ENV, raising=False)
+    reset_shared_rate_limiters()
+    try:
+        vault = SessionVault(config.resolve_paths())
+        tronclass_client = TronClassHttpClient(vault)
+        urp_client = urp_base.UrpBaseClient(vault)
+        assert tronclass_client.rate_limiter._min_interval == pytest.approx(0.5)
+        assert urp_client.rate_limiter._min_interval == pytest.approx(0.5)
+
+        reset_shared_rate_limiters()
+        monkeypatch.setenv(config.TRONCLASS_RPM_ENV, "30")
+        monkeypatch.setenv(config.URP_RPM_ENV, "60")
+        slower_tronclass = TronClassHttpClient(vault)
+        slower_urp = urp_base.UrpBaseClient(vault)
+        assert slower_tronclass.rate_limiter._min_interval == pytest.approx(2.0)
+        assert slower_urp.rate_limiter._min_interval == pytest.approx(1.0)
+    finally:
+        reset_shared_rate_limiters()

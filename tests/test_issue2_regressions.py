@@ -207,6 +207,24 @@ def test_issue2_3_timetable_default_current_week_and_semester_pagination(isolate
     assert res_paged["returned_sessions"] == 1
     assert res_paged["sessions"][0]["course_name"] == "CourseB"
 
+    post_count = 0
+    res_range = client.fetch_semester_timetable(
+        scope="semester",
+        start_date="2026-09-14",
+        end_date="2026-09-20",
+    )
+    assert res_range["weeks_scanned"] == 1
+    assert res_range["sessions"][0]["course_name"] == "CourseB"
+    assert post_count == 1
+
+    with pytest.raises(AppError) as bad_range:
+        client.fetch_semester_timetable(
+            scope="semester",
+            start_date="2026-09-20",
+            end_date="2026-09-14",
+        )
+    assert bad_range.value.code == "invalid_date_range"
+
 
 def test_issue2_4_allow_download_compliance(isolated_env: Path) -> None:
     vault = SessionVault(config.resolve_paths())
