@@ -3,106 +3,98 @@
 <img src="assets/logo.png" alt="CityU-Tronclass-MCP" width="100%" />
 
 <br />
+<br />
 
-### 澳門城市大學 TronClass × URP 教務系統全棧 MCP 引擎
+**Campus portals weren't built for agents. So we built the protocol layer.**
+<br />
+<sub>澳門城市大學 TronClass × URP 教務系統全棧 MCP 引擎 · 本地零信任直連 · RFC 5545 日曆自動化</sub>
 
-*Zero-trust local bridge connecting CityU Macau's LMS, academic portal, public calendars, and RFC 5545 `.ics` schedules directly to your AI Agent.*
+<br />
+<br />
+
+[![CI](https://img.shields.io/github/actions/workflow/status/lychee61670-max/CityU-Tronclass-MCP/ci.yml?branch=main&style=flat-square&color=18181b&labelColor=09090b&logo=githubactions&logoColor=white&label=CI)](https://github.com/lychee61670-max/CityU-Tronclass-MCP/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/release-v0.2.0-09090b?style=flat-square&labelColor=18181b&color=0f766e)](CHANGELOG.md)
+[![Python](https://img.shields.io/badge/python-3.11%20–%203.14-09090b?style=flat-square&labelColor=18181b&color=2563eb)](pyproject.toml)
+[![MCP](https://img.shields.io/badge/MCP-2.3%2B-09090b?style=flat-square&labelColor=18181b&color=4f46e5)](https://modelcontextprotocol.io/)
+[![Tools](https://img.shields.io/badge/tools-26_structured-09090b?style=flat-square&labelColor=18181b&color=0891b2)](#protocol-surface)
+[![License](https://img.shields.io/badge/license-MIT-09090b?style=flat-square&labelColor=18181b&color=16a34a)](LICENSE)
 
 <br />
 
-[![CI](https://img.shields.io/github/actions/workflow/status/lychee61670-max/CityU-Tronclass-MCP/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=CI)](https://github.com/lychee61670-max/CityU-Tronclass-MCP/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/version-v0.2.0-0f766e?style=flat-square)](CHANGELOG.md)
-[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
-[![MCP](https://img.shields.io/badge/MCP-2.3%2B-111827?style=flat-square)](https://modelcontextprotocol.io/)
-[![Tools](https://img.shields.io/badge/MCP_Tools-26-6366f1?style=flat-square)](#-tool-matrix-26-tools)
-[![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
+`STDIO & Streamable HTTP` · `Microsoft SSO + MFA` · `URP Timetable -> .ics` · `PDF / PPTX / DOCX Reader` · `Zero Secrets in Chat`
 
-<p>
-  <a href="#-just-ask-your-agent">對話場景</a> ·
-  <a href="#-architecture">系統架構</a> ·
-  <a href="#-quick-start">快速開始</a> ·
-  <a href="#-tool-matrix-26-tools">26 項能力清單</a> ·
-  <a href="#-security-model">零信任隱私</a> ·
-  <a href="skills/cityu-tronclass/SKILL.md">Agent Skill</a>
-</p>
+<br />
+
+[Architecture](#architecture) · [Why This Exists](#before--after) · [Quick Start](#deploy-in-60-seconds) · [26 Tools](#protocol-surface) · [Security](#zero-trust-security) · [Agent Skill](skills/cityu-tronclass/SKILL.md)
 
 </div>
 
 ---
 
-> **在學期初，不用再把教務課表一條條手打進日曆；在期末週，不用在五個網頁與課件資料夾之間來回切換。**
-> **CityU-Tronclass-MCP** 把澳門城市大學的 **官網校曆**、**TronClass 課程與課件**、以及 **應用中心背後的 URP 教務系統** 抽象成 26 個結構化、只讀安全的 MCP 工具，交給你常用的 AI Agent 統一調度。
+<div align="center">
+  <img src="assets/terminal-demo.svg" alt="CityU-Tronclass-MCP Execution Trace" width="100%" />
+</div>
 
----
-
-## ✨ Just Ask Your Agent
-
-接好之後，你只需要像平常聊天一樣問你的 Agent：
+<br />
 
 <table>
   <tr>
-    <td width="50%">
-      <strong>📅 整學期課表一鍵入曆</strong><br />
-      <sub>「幫我抓取 2026 第一學期的正式課表，合併連堂並跳過停課與公眾假期，直接匯出成 <code>.ics</code> 檔案。」</sub>
+    <td width="33.3%" valign="top">
+      <strong>01 · PROTOCOL-NATIVE</strong><br />
+      <sub>將封閉的 WebForms、CAS SSO、AngularJS 教務接口與 REST API 統一收斂為 <strong>26 個帶型別註解的 MCP 工具</strong>，適配 Claude、Cursor、Codex 與 Cherry Studio。</sub>
     </td>
-    <td width="50%">
-      <strong>📑 直接讀懂課堂 PPT / PDF</strong><br />
-      <sub>「列出《計量經濟學導論》這門課的所有 PDF 與 PPTX 課件，幫我讀完第 5 週投影片後整理核心公式。」</sub>
+    <td width="33.3%" valign="top">
+      <strong>02 · ZERO-TRUST LOCAL</strong><br />
+      <sub>會話以 <code>Fernet</code> 加密並由系統 <code>Keyring</code> 託管。憑證與 Cookie <strong>永不進入對話上下文</strong>，媒體下載自動剝離會話，解析結果剔除學號與姓名。</sub>
     </td>
-  </tr>
-  <tr>
-    <td>
-      <strong>🎓 歷年成績與學分盤點</strong><br />
-      <sub>「查一下我在 URP 的歷年成績單和目前累計 GPA，順便列出這學期選科小表的總學分與教室。」</sub>
-    </td>
-    <td>
-      <strong>⏰ DDL 提醒 & 教師答疑查詢</strong><br />
-      <sub>「把近期所有未交作業 DDL 匯出成日曆提醒，再查一下本週金融學院老師的輔導時間（Office Hours）。」</sub>
+    <td width="33.3%" valign="top">
+      <strong>03 · CAMPUS-COMPLETE</strong><br />
+      <sub>橫跨 <strong>官網公開校曆</strong>、<strong>TronClass 課程與課件</strong>、<strong>:8082 應用中心</strong> 與 <strong>URP 教務系統</strong>，從課表入曆到 PPT 複習一站閉環。</sub>
     </td>
   </tr>
 </table>
 
 ---
 
-## 🏗 Architecture
+## Before & After
 
-```mermaid
-flowchart LR
-    Agent["AI Clients: Claude / Cursor / Codex / Cherry Studio"] <-->|"MCP stdio or HTTP"| Server["CityU-Tronclass-MCP: 26 Tools"]
-
-    subgraph Local ["Local Security Boundary (Your Machine Only)"]
-        Server --> Vault["Fernet Vault + OS Keyring"]
-        Browser["Edge / Chrome CDP (Microsoft SSO + MFA)"] -->|"CityU Hosts Only"| Vault
-        Docs["PDF / PPTX / DOCX + RFC 5545 .ics"] --- Server
-    end
-
-    Server -->|"Public HTTPS"| Cal["cityu.edu.mo: Public Academic Calendars"]
-    Server -->|"Session Cookies"| TC["tronclass.cityu.edu.mo + :8082 App Center"]
-    TC -->|"302 Signed URL"| Media["tcmedia.cityu.edu.mo (Cookieless)"]
-    Server -->|"CAS SSO Session"| URP["urp.cityu.edu.mo: Timetable / GPA / Courses / Tuition"]
-```
-
----
-
-## 🛡 Security Model
-
-設計上完全對標零信任本地代理原則：
-
-| 原則 | 實作細節 |
+| 過去的人肉操作 | 接入 CityU-Tronclass-MCP 之後 |
 | --- | --- |
-| **憑證不進對話** | 密碼、Cookie 與 Token **永不**出現在 MCP 工具參數、客戶端設定環境變數或對話紀錄中。 |
-| **原生適配微軟 SSO + MFA** | `login-browser` 直接喚起本機 Edge / Chrome 臨時視窗完成微軟統一身份認證與手機 Authenticator；僅保留城大網域 Cookie，**不擷取微軟或第三方站點 Cookie**。 |
-| **本地加密 + 系統憑證託管** | 會話採用 `cryptography.fernet` 加密儲存，金鑰優先交由作業系統憑證管理員（`keyring`）保護。 |
-| **網域白名單 & 無 Cookie 媒體下載** | 會話 Cookie 嚴格限制僅傳送至 `tronclass.cityu.edu.mo`（含 `:8082`）、`tcidentity.cityu.edu.mo` 與 `urp.cityu.edu.mo`；課件媒體跳轉至 `tcmedia.cityu.edu.mo` 時自動剝離 Cookie。 |
-| **去識別化解析 & 嚴格紅線** | 解析 URP 頁面時主動剝離學號與真實姓名；**不做**自動點名、簽到、猜 PIN、自動選課或表單提交。 |
+| 開學打開 URP 一週一週翻課表，手動把幾十節課逐條敲進日曆，還要核對停課、補課與澳門公眾假期 | **`export_my_timetable_to_ics`**：自動掃描整學期全部週次，合併連堂、**過濾「停課」**、**標註「補課」**，輸出 `Asia/Macau` 標準 `.ics` |
+| 為了複習一門課，逐個點開活動下載幾十個 PDF / PPTX，再手動上傳給 AI | **`list_course_files` + `read_course_file`**：無 Cookie 安全下載簽名直鏈並快取，直接提取 **PDF / PPTX（含講者備忘）/ DOCX / TXT** 分頁閱讀 |
+| 在應用中心跳轉多次才能分別看到歷年成績、GPA、選科小表、教師答疑與繳費單 | **`get_academic_records` / `get_course_selection_list` / `search_teacher_tutoring` / `get_tuition_bills`**：一鍵結構化直讀 |
+| 每次接入新工具要冒險複製帳密、在聊天框貼 Cookie，或觸發 Keycloak 錯誤鎖定 | **`login-browser`**：喚起本機 Edge / Chrome 完成微軟 SSO + Authenticator，自動擷取城大網域會話並加密封存 |
 
 ---
 
-## ⚡ Quick Start
+## Architecture
 
-### 方式一：複製一段話，交給你的 Agent 自動安裝
+<div align="center">
+  <img src="assets/architecture.svg" alt="CityU-Tronclass-MCP Architecture" width="100%" />
+</div>
 
-把 [install-prompt.txt](install-prompt.txt) 貼給支援終端執行的 Agent（Claude Code、Cursor、Codex、Antigravity 等）：
+- **Session Isolation**：`login-browser` 透過本機 CDP（繞過系統代理直連 `127.0.0.1`）僅採集 `tronclass.cityu.edu.mo`、`tcidentity.cityu.edu.mo` 與 `urp.cityu.edu.mo` 的會話 Cookie，**自動丟棄所有微軟與第三方網域 Cookie**。
+- **Signed Media Boundary**：當 TronClass `/api/uploads/{id}/blob` 重導向至 `tcmedia.cityu.edu.mo` 時，切換為**無 Cookie 獨立客戶端**下載，絕不外洩主站會話。
+- **ASP.NET ViewState & Collision Grid**：URP 課表解析器逐週追蹤 `__VIEWSTATE` / `__EVENTVALIDATION`，並正確處理同節多課 `Collision` 巢狀格與 `rowspan`。
+
+---
+
+## Zero-Trust Security
+
+| 防線 | 工程實現 |
+| --- | --- |
+| **Credential Boundary** | 帳號密碼、Cookie、Token **不可作為任何 MCP 工具參數或設定檔環境變數**。 |
+| **Host Allowlist** | HTTP Client 在每次請求前強制校驗協定（`https`）與白名單網域；越權立即拋出 `disallowed_host`。 |
+| **PII Stripping** | URP 選科小表與學習地圖解析時主動剔除學號與真實姓名；`probe` 脫敏探針強制抹除所有個人欄位與 URL 參數。 |
+| **Read-Only Discipline** | 不實作任何自動點名、自動簽到、PIN 猜測、自動選課或表單提交；唯一寫入僅限本地快取與 `.ics` 匯出。 |
+
+---
+
+## Deploy in 60 Seconds
+
+### Option A · One-Prompt Agent Setup
+
+將 [install-prompt.txt](install-prompt.txt) 直接貼給支援終端執行的 Agent（Claude Code、Cursor、Codex、Antigravity 等）：
 
 ```text
 幫我安裝並接入 CityU-Tronclass-MCP（澳門城市大學 TronClass 與 URP 校園 MCP）：https://github.com/lychee61670-max/CityU-Tronclass-MCP
@@ -112,115 +104,113 @@ flowchart LR
 4. 不要向我索取學號、密碼或 Cookie；安裝完成後，告訴我如何在本機終端執行 `cityu-tronclass-mcp login-browser` 完成微軟統一身份認證登入。
 ```
 
-### 方式二：60 秒手動部署（Python >= 3.11）
+### Option B · Manual Installation (`Python >= 3.11`)
 
 ```powershell
 git clone https://github.com/lychee61670-max/CityU-Tronclass-MCP.git
 cd CityU-Tronclass-MCP
 python -m venv .venv
 
-# Windows PowerShell:
+# Windows PowerShell
 .\.venv\Scripts\Activate.ps1
-# macOS / Linux:
-# source .venv/bin/activate
+# macOS / Linux: source .venv/bin/activate
 
 pip install -e .
 ```
 
-#### Step 1 · 本機完成微軟統一身份認證（僅需一次）
+#### 1. Authenticate Locally (Microsoft SSO + Authenticator)
 
 ```powershell
-# 推薦：一鍵彈出本機 Edge / Chrome 完成微軟 SSO + Authenticator
+# 推薦：彈出本機 Edge / Chrome 完成微軟 SSO + 手機 Authenticator（自動預熱 URP 會話）
 cityu-tronclass-mcp login-browser
 
-# 或啟動 127.0.0.1 本地私密設定頁（支援瀏覽器登入與 Cookie 匯入）
+# 或啟動 127.0.0.1 本地私密設定頁（含一鍵瀏覽器登入與 Cookie 匯入）
 cityu-tronclass-mcp setup
 ```
 
-#### Step 2 · 接入你的 AI 客戶端
+#### 2. Connect Your AI Client
 
 ```powershell
-# 預覽對應客戶端的 MCP 設定（支援 claude-desktop / cursor / codex / cherry-studio / generic）
+# 預覽對應客戶端的設定（支援 claude-desktop / cursor / codex / cherry-studio / generic）
 cityu-tronclass-mcp connect claude-desktop
 cityu-tronclass-mcp connect cursor
+cityu-tronclass-mcp connect codex
 
-# 自動安全合併至現有設定檔（不覆蓋其他 MCP）
+# 安全合併寫入本機設定檔（保留原有其他 MCP Server）
 cityu-tronclass-mcp connect claude-desktop --apply
 ```
 
-#### Step 3 · 終端常用指令速查
+#### 3. CLI Power Commands
 
 ```powershell
-# 免登入查詢官網校曆
+# 免登入：讀取官方校曆 PDF 清單與正文
 cityu-tronclass-mcp calendar list
 cityu-tronclass-mcp calendar read --year 2026-2027
 
-# 一鍵匯出整學期官方課表為 .ics（自動合併 15 分鐘內連堂、跳過停課、標記補課）
+# 一鍵匯出整學期官方課表 .ics（自動合併 15 分鐘內連堂並跳過停課）
 cityu-tronclass-mcp export-timetable-ics --year 2026 --semester 1 --out cityu-2026-sem1.ics
 
-# 一鍵匯出 TronClass 作業 DDL 為 .ics
+# 一鍵匯出 TronClass 待辦 DDL .ics
 cityu-tronclass-mcp export-todos-ics --out cityu-todos.ics
 
-# 查詢 URP 歷年成績 / 選科小表 / 教師輔導時間 / 繳費單
+# 查詢 URP 歷年成績 / 選科小表 / 教師輔導時間 / 繳費單 / 課件文本
 cityu-tronclass-mcp grades
 cityu-tronclass-mcp course-list
 cityu-tronclass-mcp tutoring
 cityu-tronclass-mcp tuition --year 2026 --semester 1
-
-# 列出某門課的課件並提取文字（PDF / PPTX / DOCX / TXT）
 cityu-tronclass-mcp files <course_id>
 cityu-tronclass-mcp read-file <upload_id>
 ```
 
 ---
 
-## 🧩 Tool Matrix (26 Tools)
+## Protocol Surface
 
-| 領域 | 核心能力 | 工具數 | 登入要求 |
-| --- | --- | :---: | :---: |
-| **Status & Public Calendar** | 檢查本地會話狀態；免登入讀取官網校曆 PDF 與文字 | 3 | 公開免登 |
-| **TronClass Courses & Docs** | 學期、課程、教學大綱、活動、附件清單與 PDF/PPTX/DOCX 分頁提取 | 6 | TronClass 會話 |
-| **Todos, Notices & Exams** | 跨課程待辦 DDL、作業詳情、全校/課程公告、提醒、測驗成績與考試 | 7 | TronClass 會話 |
-| **App Center & URP Portal** | 應用中心入口、官方週/學期課表、歷年成績與 GPA、選科小表、教師輔導、培養方案、繳費單 | 7 | 微軟 SSO 會話 |
-| **RFC 5545 `.ics` Engine** | 官方整學期課表導出、TronClass DDL 導出、自訂週課表展開導出 | 3 | 視資料來源 |
+| 模組 | 涵蓋能力 | 工具數 | 認證邊界 |
+| --- | --- | :---: | --- |
+| **Diagnostics & Calendar** | 本地狀態檢查、官網公開校曆目錄與 PDF 文字提取 | 3 | `Public` |
+| **TronClass LMS** | 學期、課程、教學大綱、活動、作業、DDL、公告、通知、測驗與考試 | 11 | `TronClass` |
+| **Courseware Engine** | 課程附件索引、安全快取下載與 PDF / PPTX / DOCX / TXT 分頁提取 | 2 | `TronClass` |
+| **URP & App Center** | 應用中心清單、官方課表、歷年成績 GPA、選科小表、教師輔導、培養方案、繳費單 | 7 | `Browser SSO` |
+| **Calendar Exporter** | 官方整學期課表 `.ics`、作業 DDL `.ics`、自訂排程 `.ics` | 3 | `Local / SSO` |
 
 <details>
-<summary><strong>展開查看全部 26 個 MCP 工具詳細規格</strong></summary>
+<summary><strong>Inspect All 26 MCP Tools</strong></summary>
 
-| 工具名稱 | 類型 | 說明 |
+| Tool | Scope | Description |
 | --- | --- | --- |
-| `get_capabilities` | Local | 查看本地登入狀態、可用工具與接入說明 |
-| `list_academic_calendars` | Public | 列出澳門城市大學官網公開校曆 PDF（含一般課程及夜間 4 段） |
-| `read_academic_calendar` | Public | 下載並快取官方校曆 PDF，提取文字內容 |
+| `get_capabilities` | Local | 查看本地加密會話狀態、可用工具與登入指引 |
+| `list_academic_calendars` | Public | 列出 `cityu.edu.mo` 公開校曆 PDF（一般課程 / 夜間 4 段） |
+| `read_academic_calendar` | Public | 下載並提取官方校曆 PDF 文字內容 |
 | `list_semesters` | TronClass | 列出所有學期 |
 | `list_courses` | TronClass | 列出在修 / 已結束 / 全部課程 |
 | `get_course_modules` | TronClass | 取得課程章節與教學大綱（`syllabuses`） |
-| `list_course_materials` | TronClass | 列出課程學習活動與教材 |
-| `list_course_files` | TronClass | 扁平化列出可下載的課程附件（含 `upload_id`） |
-| `read_course_file` | TronClass | 下載並分頁提取 PDF / PPTX（含備忘）/ DOCX / TXT 文字 |
+| `list_course_materials` | TronClass | 列出課程活動與教材 |
+| `list_course_files` | TronClass | 扁平化列出可下載的課件附件與 `upload_id` |
+| `read_course_file` | TronClass | 下載（無 Cookie 媒體直鏈）並分頁提取 PDF / PPTX / DOCX / TXT |
 | `list_todos` | TronClass | 彙整跨課程待辦與作業 DDL |
-| `list_course_assignments` | TronClass | 列出指定課程作業清單 |
+| `list_course_assignments` | TronClass | 列出課程作業清單 |
 | `get_assignment_detail` | TronClass | 取得作業要求、附件與批改狀態 |
-| `list_announcements` | TronClass | 查詢全校或課程公告 |
+| `list_announcements` | TronClass | 查詢全校機構公告或課程公告 |
 | `list_notifications` | TronClass | 查詢 TronClass 系統通知 |
 | `list_course_grades` | TronClass | 查詢課程測驗成績紀錄 |
 | `list_course_exams` | TronClass | 查詢課程考試清單 |
-| `list_campus_apps` | App Center | 列出 `:8082` 應用中心已開放的 18 項校內入口（已脫敏） |
-| `get_my_timetable` | URP | 讀取整學期/單週真實課表（含停課/補課與公眾假期標註） |
+| `list_campus_apps` | App Center | 列出 `:8082` 應用中心校內入口清單（已脫敏） |
+| `get_my_timetable` | URP | 讀取整學期 / 單週真實課表（含停課、補課與假期） |
 | `get_academic_records` | URP | 解析歷年成績單、學分、等第與累計 GPA |
-| `get_course_selection_list` | URP | 解析本學期選科小表與總學分（已去識別化） |
+| `get_course_selection_list` | URP | 解析選科小表與總學分（已去識別化） |
 | `search_teacher_tutoring` | URP | 查詢修課教師或全校教師 Office Hours |
 | `get_study_map` | URP | 讀取個人培養方案／學習地圖狀態 |
 | `get_tuition_bills` | URP | 唯讀查詢學年/學期繳費帳單與收據上傳狀態 |
-| `export_my_timetable_to_ics` | `.ics` Export | 一鍵抓取整學期 URP 課表並輸出 `Asia/Macau` 標準 `.ics` |
-| `export_todos_to_ics` | `.ics` Export | 一鍵把 TronClass 作業 DDL 輸出為 `.ics` 提醒日曆 |
-| `export_timetable_to_ics` | `.ics` Export | 通用結構化課表展開 `.ics` 匯出器 |
+| `export_my_timetable_to_ics` | `.ics` | 一鍵抓取整學期 URP 課表並輸出 `Asia/Macau` 標準 `.ics` |
+| `export_todos_to_ics` | `.ics` | 一鍵把 TronClass 作業 DDL 輸出為 `.ics` 提醒日曆 |
+| `export_timetable_to_ics` | `.ics` | 通用結構化週課表展開 `.ics` 匯出器 |
 
 </details>
 
 ---
 
-## 🛠 Development & Docs
+## Development & Docs
 
 ```powershell
 pip install -e ".[dev]"
@@ -228,8 +218,9 @@ pytest -q
 ruff check .
 ```
 
-- 相關文件：[SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [skills/cityu-tronclass/SKILL.md](skills/cityu-tronclass/SKILL.md)
+[Security Policy](SECURITY.md) · [Contributing Guide](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Companion Agent Skill](skills/cityu-tronclass/SKILL.md)
 
 <div align="center">
-  <sub>MIT License · 獨立開源社群專案，與澳門城市大學（CityU Macau）及 TronClass 官方無關，僅供學習與個人日程效率用途。</sub>
+  <br />
+  <sub><strong>MIT License</strong> · Built for City University of Macau students · Unofficial open-source project, not affiliated with CityU Macau or Wisdom Garden.</sub>
 </div>
