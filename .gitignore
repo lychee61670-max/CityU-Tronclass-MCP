@@ -1,0 +1,19 @@
+# Python / virtualenv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Local secrets, sessions, and probe/calendar exports
+.env
+.env.*
+session.enc
+.vault.key
+*.ics
+probe-report*.json

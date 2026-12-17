@@ -1,0 +1,541 @@
+"""CityU Macau URP (OuterStudWeeklySchedule.aspx) timetable parser and client."""
+
+from __future__ import annotations
+
+import re
+import time
+from datetime import UTC, date, datetime
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import httpx
+from bs4 import BeautifulSoup, Tag
+from pydantic import BaseModel
+
+from .config import (
+    ALLOWED_AUTH_HOSTS,
+    DEFAULT_USER_AGENT,
+    IDENTITY_HOST,
+    TRONCLASS_HOST,
+    URP_HOST,
+    build_ssl_context,
+)
+from .errors import AppError
+from .http_client import TronClassHttpClient
+from .tronclass import TronClassClient
+from .vault import SessionVault
+
+WEEK_POSTBACK_RE = re.compile(r"__doPostBack\(\s*'([^']+)'\s*,\s*'([^']*)'\s*\)")
+DDMMYYYY_RE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})")
+TIME_SLOT_RE = re.compile(r"(\d{1,2}:\d{2})\s*[-–~]\s*(\d{1,2}:\d{2})")
+YEAR_4_RE = re.compile(r"(20\d{2})")
+WEEKDAY_TAIL_RE = re.compile(r"星期[日一二三四五六天]\s*(.*)")
+
+
+class TimetableSession(BaseModel):
+    """Concrete class meeting session parsed from URP weekly timetable."""
+
+    date: str
+    weekday: int
+    start_time: str
+    end_time: str
+    course_name: str
+    instructor: str = ""
+    location: str = ""
+    week_label: str = ""
+    holiday_note: str = ""
+    session_tag: str = ""
+    is_cancelled: bool = False
+
+
+class UrpWeekInfo(BaseModel):
+    """Teaching week entry in `#ContentPlaceHolder1_gvWeeks`."""
+
+    week_number: int
+    week_label: str
+    start_date: str
+    event_target: str
+
+
+def normalize_semester_code(value: str) -> str:
+    """Normalize human semester labels to URP dropdown values (`10:10` / `10:20`)."""
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    if lowered in {"1", "10:10", "first", "sem1", "term1", "第一學期", "第一学期"}:
+        return "10:10"
+    if lowered in {"2", "10:20", "second", "sem2", "term2", "第二學期", "第二学期"}:
+        return "10:20"
+    raise AppError(
+        "invalid_semester",
+        f"無法識別的學期代碼：{value}",
+        hint="請使用 `1` / `10:10`（第一學期）或 `2` / `10:20`（第二學期）。",
+    )
+
+
+def normalize_academic_year(value: str) -> str:
+    """Extract the starting 4-digit academic year (e.g. `2026-2027` -> `2026`)."""
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    match = YEAR_4_RE.search(cleaned)
+    if not match:
+        raise AppError("invalid_academic_year", f"無效的學年格式：{value}，請使用例如 `2026` 或 `2026-2027`。")
+    return match.group(1)
+
+
+def extract_aspnet_form_state(soup: BeautifulSoup) -> dict[str, str]:
+    """Extract ASP.NET WebForms hidden inputs and active select values."""
+    form = soup.find("form")
+    if form is None:
+        return {}
+    data: dict[str, str] = {}
+    for inp in form.find_all("input"):
+        name = inp.get("name")
+        if not name or inp.get("type") in {"submit", "button", "image", "reset"}:
+            continue
+        data[str(name)] = str(inp.get("value") or "")
+    for sel in form.find_all("select"):
+        name = sel.get("name")
+        if not name:
+            continue
+        selected = sel.find("option", selected=True) or sel.find("option")
+        if selected is not None:
+            data[str(name)] = str(selected.get("value") or "")
+    return data
+
+
+def _parse_ddmmyyyy(text: str) -> str:
+    match = DDMMYYYY_RE.search(text)
+    if not match:
+        return ""
+    day, month, year = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    try:
+        return date(year, month, day).isoformat()
+    except ValueError:
+        return ""
+
+
+def parse_week_list(soup: BeautifulSoup) -> list[UrpWeekInfo]:
+    """Parse teaching weeks from `#ContentPlaceHolder1_gvWeeks`."""
+    gv = soup.select_one("#ContentPlaceHolder1_gvWeeks")
+    if gv is None:
+        return []
+    weeks: list[UrpWeekInfo] = []
+    for idx, row in enumerate(gv.find_all("tr"), start=1):
+        link = row.find("a", href=True)
+        if link is None:
+            continue
+        href = str(link["href"])
+        pm = WEEK_POSTBACK_RE.search(href)
+        if not pm:
+            continue
+        row_text = " ".join(row.get_text(" ", strip=True).split())
+        week_match = re.search(r"第\s*(\d+)\s*[周週]", row_text)
+        week_num = int(week_match.group(1)) if week_match else idx
+        week_label = f"第{week_num}周"
+        start_date = _parse_ddmmyyyy(row_text)
+        weeks.append(
+            UrpWeekInfo(
+                week_number=week_num,
+                week_label=week_label,
+                start_date=start_date,
+                event_target=pm.group(1),
+            )
+        )
+    return weeks
+
+
+def _hhmm_to_minutes(hhmm: str) -> int:
+    h, m = hhmm.split(":", 1)
+    return int(h) * 60 + int(m)
+
+
+def _extract_cell_blocks(cell: Tag) -> list[list[str]]:
+    """Extract `[course_name, instructor, location, ...]` line lists from leaf div blocks."""
+    leaf_divs = [div for div in cell.find_all("div") if not div.find("div")]
+    containers: list[Tag] = leaf_divs if leaf_divs else ([cell] if cell.get_text(strip=True) else [])
+    blocks: list[list[str]] = []
+    for container in containers:
+        raw_text = container.get_text("\n", strip=True)
+        lines = [
+            " ".join(ln.split())
+            for ln in raw_text.splitlines()
+            if ln.strip() and not TIME_SLOT_RE.fullmatch(" ".join(ln.split()))
+        ]
+        if lines:
+            blocks.append(lines)
+    return blocks
+
+
+def parse_weekly_schedule_table(
+    soup: BeautifulSoup,
+    *,
+    week_label: str = "",
+) -> tuple[list[TimetableSession], list[dict[str, str]]]:
+    """Parse one week's schedule grid (`#ContentPlaceHolder1_ucScheduleInAWeek_tabSchedule`)."""
+    table = soup.select_one("#ContentPlaceHolder1_ucScheduleInAWeek_tabSchedule")
+    if table is None:
+        return [], []
+
+    rows = table.find_all("tr")
+    if len(rows) < 2:
+        return [], []
+
+    header_cells = rows[0].find_all(["th", "td"])
+    day_cols: list[dict[str, Any]] = []
+    holidays: list[dict[str, str]] = []
+    for cell in header_cells[1:]:
+        htext = " ".join(cell.get_text(" ", strip=True).split())
+        iso_d = _parse_ddmmyyyy(htext)
+        weekday = date.fromisoformat(iso_d).isoweekday() if iso_d else 0
+        holiday_note = ""
+        tail = WEEKDAY_TAIL_RE.search(htext)
+        if tail and tail.group(1).strip():
+            holiday_note = tail.group(1).strip()
+            if iso_d:
+                holidays.append({"date": iso_d, "label": holiday_note})
+        day_cols.append({"date": iso_d, "weekday": weekday, "holiday_note": holiday_note})
+
+    body_rows = rows[1:]
+    time_slots: list[tuple[str, str] | None] = []
+    for row in body_rows:
+        cells = row.find_all(["th", "td"])
+        slot_text = " ".join(cells[0].get_text(" ", strip=True).split()) if cells else ""
+        tm = TIME_SLOT_RE.search(slot_text)
+        if tm:
+            start_hm = f"{int(tm.group(1).split(':')[0]):02d}:{tm.group(1).split(':')[1]}"
+            end_hm = f"{int(tm.group(2).split(':')[0]):02d}:{tm.group(2).split(':')[1]}"
+            time_slots.append((start_hm, end_hm))
+        else:
+            time_slots.append(None)
+
+    num_days = len(day_cols)
+    occupied: list[list[bool]] = [[False] * num_days for _ in range(len(body_rows))]
+    sessions: list[TimetableSession] = []
+
+    for r_idx, row in enumerate(body_rows):
+        cells = row.find_all(["th", "td"])
+        data_cells = cells[1:]
+        col_cursor = 0
+        for cell in data_cells:
+            while col_cursor < num_days and occupied[r_idx][col_cursor]:
+                col_cursor += 1
+            if col_cursor >= num_days:
+                break
+
+            rowspan = max(1, int(cell.get("rowspan") or 1))
+            colspan = max(1, int(cell.get("colspan") or 1))
+            for dr in range(rowspan):
+                for dc in range(colspan):
+                    rr, cc = r_idx + dr, col_cursor + dc
+                    if rr < len(body_rows) and cc < num_days:
+                        occupied[rr][cc] = True
+
+            blocks = _extract_cell_blocks(cell)
+            day_info = day_cols[col_cursor]
+            start_slot = time_slots[r_idx]
+            end_row_idx = min(len(body_rows) - 1, r_idx + rowspan - 1)
+            end_slot = time_slots[end_row_idx] or start_slot
+
+            if blocks and day_info["date"] and start_slot and end_slot:
+                for lines in blocks:
+                    remaining = list(lines)
+                    session_tag = ""
+                    is_cancelled = False
+                    if len(remaining) >= 2 and remaining[-1] in {"停課", "停课", "補課", "补课"}:
+                        session_tag = remaining.pop()
+                        is_cancelled = session_tag in {"停課", "停课"}
+                    course_name = remaining[0]
+                    instructor = remaining[1] if len(remaining) >= 2 else ""
+                    location = " / ".join(remaining[2:]) if len(remaining) >= 3 else ""
+                    sessions.append(
+                        TimetableSession(
+                            date=day_info["date"],
+                            weekday=day_info["weekday"],
+                            start_time=start_slot[0],
+                            end_time=end_slot[1],
+                            course_name=course_name,
+                            instructor=instructor,
+                            location=location,
+                            week_label=week_label,
+                            holiday_note=day_info["holiday_note"],
+                            session_tag=session_tag,
+                            is_cancelled=is_cancelled,
+                        )
+                    )
+
+            col_cursor += colspan
+
+    return sessions, holidays
+
+
+def merge_adjacent_sessions(
+    sessions: list[TimetableSession],
+    *,
+    max_gap_minutes: int = 0,
+) -> list[TimetableSession]:
+    """Deduplicate, sort chronologically, and optionally merge adjacent same-course slots."""
+    seen: set[tuple[str, str, str, str, str, str, bool, str]] = set()
+    unique: list[TimetableSession] = []
+    for item in sorted(sessions, key=lambda s: (s.date, s.start_time, s.end_time, s.course_name, s.is_cancelled)):
+        key = (
+            item.date,
+            item.start_time,
+            item.end_time,
+            item.course_name,
+            item.instructor,
+            item.location,
+            item.is_cancelled,
+            item.session_tag,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+
+    if max_gap_minutes <= 0:
+        return unique
+
+    merged: list[TimetableSession] = []
+    for item in unique:
+        if not merged:
+            merged.append(item)
+            continue
+        prev = merged[-1]
+        same_class = (
+            prev.date == item.date
+            and prev.course_name == item.course_name
+            and prev.instructor == item.instructor
+            and prev.location == item.location
+            and prev.is_cancelled == item.is_cancelled
+            and prev.session_tag == item.session_tag
+        )
+        if same_class:
+            gap = _hhmm_to_minutes(item.start_time) - _hhmm_to_minutes(prev.end_time)
+            if 0 <= gap <= max_gap_minutes:
+                merged[-1] = prev.model_copy(update={"end_time": max(prev.end_time, item.end_time)})
+                continue
+        merged.append(item)
+    return merged
+
+
+class UrpTimetableClient:
+    """Read-only client for CityU Macau URP `OuterStudWeeklySchedule.aspx`."""
+
+    def __init__(self, vault: SessionVault | None = None, *, timeout: float = 20.0) -> None:
+        self.vault = vault or SessionVault()
+        self.timeout = timeout
+
+    @staticmethod
+    def _ensure_allowed_host(url: str) -> None:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        valid_port = port in (None, 443) or (host == TRONCLASS_HOST and port == 8082)
+        if parsed.scheme != "https" or host not in ALLOWED_AUTH_HOSTS or not valid_port:
+            raise AppError("disallowed_host", f"拒絕連線至未授權網域：{host or url}")
+
+    def _build_cookies(self) -> httpx.Cookies:
+        record = self.vault.load()
+        if record is None or not record.cookies:
+            raise AppError(
+                "not_authenticated",
+                "尚未登入 CityU TronClass。",
+                hint="請執行 `cityu-tronclass-mcp login-browser` 完成登入。",
+            )
+        jar = httpx.Cookies()
+        for c in record.cookies:
+            if c.name and c.value and c.domain.lstrip(".").lower() in ALLOWED_AUTH_HOSTS:
+                jar.set(c.name, c.value, domain=c.domain, path=c.path or "/")
+        return jar
+
+    def _follow_get(self, client: httpx.Client, url: str, *, max_hops: int = 12) -> httpx.Response:
+        current = url
+        for _ in range(max_hops):
+            self._ensure_allowed_host(current)
+            resp = client.get(current)
+            if 300 <= resp.status_code < 400:
+                loc = resp.headers.get("location", "")
+                if not loc:
+                    break
+                current = urljoin(current, loc)
+                continue
+            if (resp.url.host or "").lower() == URP_HOST and len(resp.text) < 2000:
+                js_redir = re.search(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]", resp.text)
+                if js_redir:
+                    current = urljoin(str(resp.url), js_redir.group(1))
+                    continue
+            return resp
+        raise AppError("too_many_redirects", "開啟 URP 課表頁面時重導向次數過多。")
+
+    def _open_schedule_page(self, client: httpx.Client) -> tuple[BeautifulSoup, str]:
+        tc = TronClassClient(TronClassHttpClient(self.vault, rpm=60))
+        timetable_url = tc.find_campus_app_url(("課表", "课表", "teaching timetable", "timetable"))
+        if not timetable_url:
+            raise AppError("timetable_entry_not_found", "在 TronClass 應用中心找不到課表入口。")
+
+        resp = self._follow_get(client, timetable_url)
+        final_host = (resp.url.host or "").lower()
+        if final_host == IDENTITY_HOST:
+            raise AppError(
+                "needs_browser_sso",
+                "需要完整的統一身份認證瀏覽器會話才能讀取 URP 課表。",
+                hint="請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 登入一次。",
+            )
+        if final_host != URP_HOST or resp.status_code != 200:
+            raise AppError(
+                "urp_fetch_failed",
+                f"無法開啟 URP 課表頁面（HTTP {resp.status_code}）。",
+            )
+        return BeautifulSoup(resp.text, "html.parser"), str(resp.url)
+
+    def _postback(
+        self,
+        client: httpx.Client,
+        page_url: str,
+        soup: BeautifulSoup,
+        *,
+        event_target: str,
+        event_argument: str = "",
+        overrides: dict[str, str] | None = None,
+    ) -> BeautifulSoup:
+        self._ensure_allowed_host(page_url)
+        data = extract_aspnet_form_state(soup)
+        if overrides:
+            data.update(overrides)
+        data["__EVENTTARGET"] = event_target
+        data["__EVENTARGUMENT"] = event_argument
+        resp = client.post(page_url, data=data)
+        if resp.status_code >= 400:
+            raise AppError("urp_postback_failed", f"切換 URP 課表週次或學期失敗（HTTP {resp.status_code}）。")
+        return BeautifulSoup(resp.text, "html.parser")
+
+    def fetch_semester_timetable(
+        self,
+        *,
+        academic_year: str = "",
+        semester: str = "",
+        week_number: int = 0,
+        merge_gap_minutes: int = 0,
+    ) -> dict[str, Any]:
+        """Fetch official URP schedule sessions for a semester or single week (without student PII)."""
+        target_year = normalize_academic_year(academic_year)
+        target_sem = normalize_semester_code(semester)
+        jar = self._build_cookies()
+
+        with httpx.Client(
+            cookies=jar,
+            headers={"User-Agent": DEFAULT_USER_AGENT},
+            verify=build_ssl_context(),
+            timeout=self.timeout,
+            follow_redirects=False,
+        ) as client:
+            soup, page_url = self._open_schedule_page(client)
+
+            cur_year_opt = soup.select_one("#ContentPlaceHolder1_ddlOpenSemeYear option[selected]")
+            cur_sem_opt = soup.select_one("#ContentPlaceHolder1_ddlOpenSemeSter option[selected]")
+            cur_year = str(cur_year_opt["value"]) if cur_year_opt else ""
+            cur_sem = str(cur_sem_opt["value"]) if cur_sem_opt else ""
+
+            if target_year and target_year != cur_year:
+                soup = self._postback(
+                    client,
+                    page_url,
+                    soup,
+                    event_target="ctl00$ContentPlaceHolder1$ddlOpenSemeYear",
+                    overrides={"ctl00$ContentPlaceHolder1$ddlOpenSemeYear": target_year},
+                )
+                cur_year = target_year
+                cur_sem_opt = soup.select_one("#ContentPlaceHolder1_ddlOpenSemeSter option[selected]")
+                cur_sem = str(cur_sem_opt["value"]) if cur_sem_opt else cur_sem
+
+            if target_sem and target_sem != cur_sem:
+                soup = self._postback(
+                    client,
+                    page_url,
+                    soup,
+                    event_target="ctl00$ContentPlaceHolder1$ddlOpenSemeSter",
+                    overrides={"ctl00$ContentPlaceHolder1$ddlOpenSemeSter": target_sem},
+                )
+                cur_sem = target_sem
+
+            weeks = parse_week_list(soup)
+            if not weeks:
+                raise AppError("urp_no_weeks", "未能從 URP 課表頁面解析出學期週次清單。")
+
+            selected_weeks = (
+                [w for w in weeks if w.week_number == week_number]
+                if week_number > 0
+                else weeks
+            )
+            if week_number > 0 and not selected_weeks:
+                raise AppError(
+                    "invalid_week",
+                    f"第 {week_number} 週不在目前學期的週次範圍內（共 {len(weeks)} 週）。",
+                )
+
+            all_sessions: list[TimetableSession] = []
+            holidays_map: dict[str, str] = {}
+            for idx, wk in enumerate(selected_weeks):
+                if idx > 0 or week_number > 0:
+                    time.sleep(0.08)
+                    soup = self._postback(client, page_url, soup, event_target=wk.event_target)
+                else:
+                    # Ensure Week 1 matches the currently rendered grid if page defaulted to current week
+                    soup = self._postback(client, page_url, soup, event_target=wk.event_target)
+                wk_sessions, wk_holidays = parse_weekly_schedule_table(soup, week_label=wk.week_label)
+                all_sessions.extend(wk_sessions)
+                for h in wk_holidays:
+                    holidays_map[h["date"]] = h["label"]
+
+        merged = merge_adjacent_sessions(all_sessions, max_gap_minutes=merge_gap_minutes)
+        courses_map: dict[str, dict[str, Any]] = {}
+        cancelled_count = 0
+        for s in merged:
+            if s.is_cancelled:
+                cancelled_count += 1
+                continue
+            entry = courses_map.setdefault(
+                s.course_name,
+                {
+                    "course_name": s.course_name,
+                    "instructors": set(),
+                    "locations": set(),
+                    "session_count": 0,
+                },
+            )
+            if s.instructor:
+                entry["instructors"].add(s.instructor)
+            if s.location:
+                entry["locations"].add(s.location)
+            entry["session_count"] += 1
+
+        courses_summary = [
+            {
+                "course_name": v["course_name"],
+                "instructors": sorted(v["instructors"]),
+                "locations": sorted(v["locations"]),
+                "session_count": v["session_count"],
+            }
+            for v in courses_map.values()
+        ]
+        courses_summary.sort(key=lambda item: item["course_name"])
+
+        sem_label = "第一學期" if cur_sem == "10:10" else ("第二學期" if cur_sem == "10:20" else cur_sem)
+        return {
+            "ok": True,
+            "source_url": f"https://{URP_HOST}/ClassManagement/Pages/OuterStudWeeklySchedule.aspx",
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "academic_year": cur_year,
+            "semester_code": cur_sem,
+            "semester_label": sem_label,
+            "weeks_scanned": len(selected_weeks),
+            "total_weeks_in_semester": len(weeks),
+            "session_count": len(merged),
+            "cancelled_count": cancelled_count,
+            "courses_summary": courses_summary,
+            "holidays": [{"date": d, "label": lbl} for d, lbl in sorted(holidays_map.items())],
+            "sessions": [s.model_dump() for s in merged],
+        }

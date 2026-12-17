@@ -1,0 +1,329 @@
+"""RFC 5545 (.ics) iCalendar generator for CityU Macau schedules and TronClass deadlines."""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from icalendar import Alarm, Calendar, Event
+from pydantic import BaseModel, Field, field_validator
+
+from .config import BASE_URL, DEFAULT_TIMEZONE
+from .errors import AppError
+from .urp_timetable import TimetableSession
+
+
+def _parse_hhmm(value: str) -> time:
+    text = value.strip()
+    parts = text.split(":")
+    if len(parts) not in {2, 3}:
+        raise AppError("invalid_time", f"無效的時間格式：{value}，請使用 HH:MM（例如 09:00）。")
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+        second = int(parts[2]) if len(parts) == 3 else 0
+        return time(hour=hour, minute=minute, second=second)
+    except ValueError as exc:
+        raise AppError("invalid_time", f"無效的時間數值：{value}") from exc
+
+
+def _parse_iso_date(value: str) -> date:
+    try:
+        return date.fromisoformat(value.strip())
+    except ValueError as exc:
+        raise AppError("invalid_date", f"無效的日期格式：{value}，請使用 YYYY-MM-DD。") from exc
+
+
+def _parse_iso_datetime(value: str, tz: ZoneInfo) -> datetime | None:
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=tz)
+    return dt.astimezone(tz)
+
+
+class CourseMeeting(BaseModel):
+    """Single recurring class meeting slot to expand onto a semester calendar."""
+
+    course_name: str
+    weekday: int = Field(ge=1, le=7, description="1=Monday .. 7=Sunday")
+    start_time: str
+    end_time: str
+    weeks: list[int] = Field(min_length=1)
+    location: str = ""
+    instructor: str = ""
+    course_code: str = ""
+    notes: str = ""
+
+    @field_validator("weeks")
+    @classmethod
+    def _validate_weeks(cls, value: list[int]) -> list[int]:
+        cleaned = sorted({w for w in value if w >= 1})
+        if not cleaned:
+            raise ValueError("weeks must contain at least one week >= 1")
+        return cleaned
+
+
+def _new_calendar(calendar_name: str, timezone_name: str) -> Calendar:
+    cal = Calendar()
+    cal.add("prodid", "-//CityU-Tronclass-MCP//CityU Macau Schedule//ZH")
+    cal.add("version", "2.0")
+    cal.add("calscale", "GREGORIAN")
+    cal.add("method", "PUBLISH")
+    cal.add("X-WR-CALNAME", calendar_name)
+    cal.add("X-WR-TIMEZONE", timezone_name)
+    return cal
+
+
+def _add_valarm(event: Event, reminder_minutes: int, description: str) -> None:
+    if reminder_minutes <= 0:
+        return
+    alarm = Alarm()
+    alarm.add("action", "DISPLAY")
+    alarm.add("description", description)
+    alarm.add("trigger", timedelta(minutes=-reminder_minutes))
+    event.add_component(alarm)
+
+
+def _render_ics_text(cal: Calendar) -> str:
+    raw = cal.to_ical().decode("utf-8")
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    if not normalized.endswith("\r\n"):
+        normalized += "\r\n"
+    return normalized
+
+
+def build_timetable_ics(
+    meetings: list[CourseMeeting],
+    semester_start_date: str,
+    *,
+    exclude_dates: list[str] | None = None,
+    reminder_minutes: int = 15,
+    calendar_name: str = "CityU Macau 課表",
+    timezone_name: str = DEFAULT_TIMEZONE,
+) -> tuple[str, dict[str, Any]]:
+    """Expand weekly class meetings across semester weeks into an RFC 5545 .ics string."""
+    if not meetings:
+        raise AppError("empty_meetings", "至少需要提供一筆課程上課時段。")
+
+    tz = ZoneInfo(timezone_name)
+    start_d = _parse_iso_date(semester_start_date)
+    week1_monday = start_d - timedelta(days=start_d.weekday())
+    adjusted_to_monday = start_d.weekday() != 0
+
+    excluded: set[date] = {_parse_iso_date(item) for item in (exclude_dates or []) if item.strip()}
+
+    cal = _new_calendar(calendar_name, timezone_name)
+    created_events = 0
+    skipped_holidays = 0
+    now_utc = datetime.now(UTC)
+
+    for meeting in meetings:
+        start_t = _parse_hhmm(meeting.start_time)
+        end_t = _parse_hhmm(meeting.end_time)
+        if end_t <= start_t:
+            raise AppError(
+                "invalid_time_range",
+                f"課程 `{meeting.course_name}` 的結束時間 ({meeting.end_time}) 必須晚於開始時間 ({meeting.start_time})。",
+            )
+
+        for week in meeting.weeks:
+            class_date = week1_monday + timedelta(days=(week - 1) * 7 + (meeting.weekday - 1))
+            if class_date in excluded:
+                skipped_holidays += 1
+                continue
+
+            dt_start = datetime.combine(class_date, start_t, tzinfo=tz)
+            dt_end = datetime.combine(class_date, end_t, tzinfo=tz)
+
+            uid_seed = f"{meeting.course_code}|{meeting.course_name}|{class_date.isoformat()}|{start_t.isoformat()}|{end_t.isoformat()}"
+            uid_hash = hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:16]
+
+            event = Event()
+            event.add("uid", f"cityu-class-{uid_hash}@cityu-tronclass-mcp")
+            event.add("dtstamp", now_utc)
+            event.add("dtstart", dt_start)
+            event.add("dtend", dt_end)
+            summary = f"[{meeting.course_code}] {meeting.course_name}" if meeting.course_code else meeting.course_name
+            event.add("summary", summary)
+            if meeting.location:
+                event.add("location", meeting.location)
+
+            desc_lines = [f"第 {week} 週"]
+            if meeting.course_code:
+                desc_lines.append(f"課程編號：{meeting.course_code}")
+            if meeting.instructor:
+                desc_lines.append(f"授課教師：{meeting.instructor}")
+            if meeting.notes:
+                desc_lines.append(f"備註：{meeting.notes}")
+            event.add("description", "\n".join(desc_lines))
+
+            _add_valarm(event, reminder_minutes, f"即將上課：{summary}")
+            cal.add_component(event)
+            created_events += 1
+
+    ics_text = _render_ics_text(cal)
+    summary_info = {
+        "calendar_name": calendar_name,
+        "timezone": timezone_name,
+        "semester_start_date": start_d.isoformat(),
+        "week1_monday": week1_monday.isoformat(),
+        "adjusted_start_to_monday": adjusted_to_monday,
+        "meetings_input_count": len(meetings),
+        "events_created": created_events,
+        "skipped_holidays_count": skipped_holidays,
+        "reminder_minutes": reminder_minutes,
+    }
+    return ics_text, summary_info
+
+
+def build_todos_ics(
+    todos: list[dict[str, Any]],
+    *,
+    reminder_minutes: int = 60,
+    calendar_name: str = "CityU Macau 作業 DDL",
+    timezone_name: str = DEFAULT_TIMEZONE,
+) -> tuple[str, dict[str, Any]]:
+    """Convert TronClass todo/homework deadlines into an RFC 5545 .ics string."""
+    tz = ZoneInfo(timezone_name)
+    cal = _new_calendar(calendar_name, timezone_name)
+    now_utc = datetime.now(UTC)
+
+    created_events = 0
+    skipped_without_due = 0
+
+    for item in todos:
+        raw_due = str(item.get("end_time") or item.get("due_date") or "").strip()
+        due_dt = _parse_iso_datetime(raw_due, tz)
+        if due_dt is None:
+            skipped_without_due += 1
+            continue
+
+        title = str(item.get("title") or "未命名待辦").strip()
+        course_name = str(item.get("course_name") or "").strip()
+        todo_type = str(item.get("type") or "todo").strip()
+        item_id = str(item.get("id") or "")
+        course_id = item.get("course_id")
+
+        summary = f"[DDL] {course_name} - {title}" if course_name else f"[DDL] {title}"
+        start_dt = due_dt - timedelta(minutes=30)
+
+        uid_seed = f"todo|{item_id}|{course_id}|{title}|{due_dt.isoformat()}"
+        uid_hash = hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:16]
+
+        event = Event()
+        event.add("uid", f"cityu-ddl-{uid_hash}@cityu-tronclass-mcp")
+        event.add("dtstamp", now_utc)
+        event.add("dtstart", start_dt)
+        event.add("dtend", due_dt)
+        event.add("summary", summary)
+
+        desc_lines = [f"類型：{todo_type}", f"截止時間：{due_dt.strftime('%Y-%m-%d %H:%M %Z')}"]
+        if course_id:
+            desc_lines.append(f"課程頁面：{BASE_URL}/course/{course_id}/content#/")
+        event.add("description", "\n".join(desc_lines))
+
+        _add_valarm(event, reminder_minutes, f"作業即將截止：{summary}")
+        cal.add_component(event)
+        created_events += 1
+
+    ics_text = _render_ics_text(cal)
+    summary_info = {
+        "calendar_name": calendar_name,
+        "timezone": timezone_name,
+        "todos_input_count": len(todos),
+        "events_created": created_events,
+        "skipped_without_due": skipped_without_due,
+        "reminder_minutes": reminder_minutes,
+    }
+    return ics_text, summary_info
+
+
+def build_sessions_ics(
+    sessions: list[TimetableSession],
+    *,
+    reminder_minutes: int = 15,
+    include_cancelled: bool = False,
+    calendar_name: str = "CityU Macau 課表",
+    timezone_name: str = DEFAULT_TIMEZONE,
+) -> tuple[str, dict[str, Any]]:
+    """Convert concrete URP TimetableSession records into an RFC 5545 .ics string."""
+    if not sessions:
+        raise AppError("empty_sessions", "該學期未查到任何課程時段，無法生成課表 .ics。")
+
+    tz = ZoneInfo(timezone_name)
+    cal = _new_calendar(calendar_name, timezone_name)
+    now_utc = datetime.now(UTC)
+
+    created_events = 0
+    skipped_cancelled = 0
+    for item in sessions:
+        if item.is_cancelled and not include_cancelled:
+            skipped_cancelled += 1
+            continue
+        class_date = _parse_iso_date(item.date)
+        start_t = _parse_hhmm(item.start_time)
+        end_t = _parse_hhmm(item.end_time)
+        if end_t <= start_t:
+            continue
+
+        dt_start = datetime.combine(class_date, start_t, tzinfo=tz)
+        dt_end = datetime.combine(class_date, end_t, tzinfo=tz)
+        uid_seed = f"urp|{item.date}|{item.start_time}|{item.end_time}|{item.course_name}|{item.location}"
+        uid_hash = hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:16]
+
+        summary_title = f"[{item.session_tag}] {item.course_name}" if item.session_tag else item.course_name
+        event = Event()
+        event.add("uid", f"cityu-urp-{uid_hash}@cityu-tronclass-mcp")
+        event.add("dtstamp", now_utc)
+        event.add("dtstart", dt_start)
+        event.add("dtend", dt_end)
+        event.add("summary", summary_title)
+        if item.location:
+            event.add("location", item.location)
+
+        desc_lines: list[str] = []
+        if item.week_label:
+            desc_lines.append(item.week_label)
+        if item.session_tag:
+            desc_lines.append(f"課程狀態：{item.session_tag}")
+        if item.instructor:
+            desc_lines.append(f"授課教師：{item.instructor}")
+        if item.holiday_note:
+            desc_lines.append(f"當日備註：{item.holiday_note}")
+        if desc_lines:
+            event.add("description", "\n".join(desc_lines))
+
+        _add_valarm(event, reminder_minutes, f"即將上課：{summary_title}")
+        cal.add_component(event)
+        created_events += 1
+
+    ics_text = _render_ics_text(cal)
+    summary_info = {
+        "calendar_name": calendar_name,
+        "timezone": timezone_name,
+        "sessions_input_count": len(sessions),
+        "events_created": created_events,
+        "skipped_cancelled_count": skipped_cancelled,
+        "reminder_minutes": reminder_minutes,
+    }
+    return ics_text, summary_info
+
+
+def write_ics_file(ics_text: str, output_path: Path) -> Path:
+    """Write .ics content preserving CRLF line endings."""
+    resolved = output_path.expanduser().resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    with resolved.open("w", encoding="utf-8", newline="") as fh:
+        fh.write(ics_text)
+    return resolved

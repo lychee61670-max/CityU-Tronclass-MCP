@@ -1,0 +1,314 @@
+"""Sanitized read-only API probe for mapping CityU TronClass and Application Center endpoints."""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import parse_qs, urljoin, urlparse
+
+from bs4 import BeautifulSoup
+
+from .config import IDENTITY_HOST, URP_HOST
+from .errors import AppError
+from .http_client import TronClassHttpClient
+from .tronclass import TronClassClient
+
+SENSITIVE_KEY_TOKENS = (
+    "token",
+    "cookie",
+    "password",
+    "secret",
+    "email",
+    "phone",
+    "mobile",
+    "id_card",
+    "identity",
+    "user_no",
+    "student_no",
+    "name",
+    "nickname",
+    "avatar",
+    "address",
+    "birthday",
+)
+
+ISO_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?")
+URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+NAV_URL_RE = re.compile(
+    r"""(?:https?://[a-zA-Z0-9.-]+)?/(?:api|app|apps|portal|user|schedule|timetable|calendar)[a-zA-Z0-9/_-]*"""
+)
+URP_API_RE = re.compile(r"""["']((?:/|[a-zA-Z0-9_.-]+/)[a-zA-Z0-9_./-]+\.(?:aspx|ashx|json)|/api/[a-zA-Z0-9_./-]+)["']""")
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lowered = key.lower()
+    return any(tok in lowered for tok in SENSITIVE_KEY_TOKENS)
+
+
+def sanitize_structure(data: Any, *, max_depth: int = 6) -> Any:
+    """Reduce arbitrary JSON payloads into a PII-free schema description."""
+    if max_depth <= 0:
+        return "<max_depth>"
+    if data is None:
+        return None
+    if isinstance(data, bool):
+        return "<bool>"
+    if isinstance(data, int):
+        return "<int>"
+    if isinstance(data, float):
+        return "<float>"
+    if isinstance(data, str):
+        if URL_RE.match(data):
+            parsed = urlparse(data)
+            return f"<url host={parsed.hostname or ''} path={parsed.path or '/'}>"
+        if ISO_DT_RE.match(data):
+            return "<iso_datetime>"
+        return "<str>"
+    if isinstance(data, list):
+        if not data:
+            return {"_type": "list", "count": 0, "sample_item_schema": None}
+        sample_dicts = [item for item in data[:3] if isinstance(item, dict)]
+        if sample_dicts:
+            merged: dict[str, Any] = {}
+            for item in sample_dicts:
+                for k, v in item.items():
+                    if k not in merged or merged[k] is None:
+                        merged[k] = (
+                            "<redacted>"
+                            if _is_sensitive_key(str(k))
+                            else sanitize_structure(v, max_depth=max_depth - 1)
+                        )
+            return {"_type": "list", "count": len(data), "sample_item_schema": merged}
+        return {
+            "_type": "list",
+            "count": len(data),
+            "sample_item_schema": sanitize_structure(data[0], max_depth=max_depth - 1),
+        }
+    if isinstance(data, dict):
+        result: dict[str, Any] = {}
+        for k, v in data.items():
+            key_str = str(k)
+            if _is_sensitive_key(key_str):
+                result[key_str] = "<redacted>"
+            else:
+                result[key_str] = sanitize_structure(v, max_depth=max_depth - 1)
+        return result
+    return f"<{type(data).__name__}>"
+
+
+def _probe_json_endpoint(
+    http_client: TronClassHttpClient,
+    path: str,
+    *,
+    label: str | None = None,
+) -> dict[str, Any]:
+    report_path = label or path
+    try:
+        resp = http_client.get_raw(path, accept="application/json")
+    except AppError as exc:
+        return {
+            "path": report_path,
+            "status": "error",
+            "error_code": exc.code,
+        }
+
+    entry: dict[str, Any] = {
+        "path": report_path,
+        "status_code": resp.status_code,
+        "content_type": resp.headers.get("content-type", ""),
+    }
+    if resp.status_code == 200:
+        try:
+            payload = resp.json()
+            entry["schema"] = sanitize_structure(payload)
+        except ValueError:
+            entry["schema"] = "<non_json_body>"
+    return entry
+
+
+def _extract_sanitized_nav_paths(html: str) -> list[str]:
+    found: set[str] = set()
+    for match in NAV_URL_RE.findall(html):
+        cleaned = match.split("?", 1)[0].split("#", 1)[0]
+        if cleaned.startswith("http"):
+            parsed = urlparse(cleaned)
+            found.add(f"{parsed.scheme}://{parsed.hostname}{parsed.path}")
+        elif len(cleaned) > 3:
+            found.add(cleaned)
+    return sorted(found)[:120]
+
+
+def probe_campus_apps(http_client: TronClassHttpClient) -> dict[str, Any]:
+    """Probe the Application Center (:8082) safely without exposing student UIDs or tokens."""
+    tc = TronClassClient(http_client)
+    try:
+        return tc.list_campus_apps()
+    except AppError as exc:
+        return {"ok": False, "error": exc.to_result()["error"]}
+
+
+def probe_urp_timetable(http_client: TronClassHttpClient) -> dict[str, Any]:
+    """Probe the URP Teaching Timetable SSO target structurally without returning personal content."""
+    tc = TronClassClient(http_client)
+    try:
+        timetable_url = tc.find_campus_app_url(("課表", "课表", "teaching timetable", "timetable"))
+    except AppError as exc:
+        return {"status": "error", "error_code": exc.code}
+
+    if not timetable_url:
+        return {"status": "not_found", "message": "應用中心中未找到課表入口。"}
+
+    try:
+        resp = http_client.get_raw(
+            timetable_url,
+            accept="text/html,application/xhtml+xml,application/json",
+            allow_identity_redirect=True,
+            max_hops=12,
+        )
+    except AppError as exc:
+        return {"status": "error", "error_code": exc.code}
+
+    for _ in range(3):
+        final_host = (resp.url.host or "").lower()
+        final_path = resp.url.path or "/"
+        if final_host == URP_HOST and len(resp.text) < 2000:
+            js_redir = re.search(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]", resp.text)
+            if js_redir:
+                next_url = urljoin(str(resp.url), js_redir.group(1))
+                try:
+                    resp = http_client.get_raw(
+                        next_url,
+                        accept="text/html,application/xhtml+xml,application/json",
+                        allow_identity_redirect=True,
+                        max_hops=12,
+                    )
+                    continue
+                except AppError as exc:
+                    return {"status": "error", "error_code": exc.code}
+        break
+
+    final_host = (resp.url.host or "").lower()
+    final_path = resp.url.path or "/"
+    raw_query = resp.url.query
+    query_str = raw_query.decode("utf-8", errors="ignore") if isinstance(raw_query, bytes) else str(raw_query or "")
+    query_keys = sorted(str(k) for k in parse_qs(query_str))
+
+    if final_host == IDENTITY_HOST:
+        return {
+            "status": "needs_browser_sso",
+            "final_host": final_host,
+            "final_path": final_path,
+            "message": "課表單點登入需要完整的統一身份認證瀏覽器會話。",
+            "hint": "請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 完成一次登入後再探測。",
+        }
+
+    if final_host != URP_HOST:
+        return {
+            "status": "unexpected_host",
+            "final_host": final_host,
+            "final_path": final_path,
+            "status_code": resp.status_code,
+        }
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    tables_meta: list[dict[str, Any]] = []
+    for table in soup.find_all("table")[:10]:
+        headers = [" ".join(th.get_text(" ", strip=True).split())[:40] for th in table.find_all("th")]
+        tables_meta.append(
+            {
+                "id": table.get("id") or "",
+                "class": table.get("class") or [],
+                "row_count": len(table.find_all("tr")),
+                "headers": [h for h in headers if h][:20],
+            }
+        )
+
+    forms_meta: list[dict[str, Any]] = []
+    for form in soup.find_all("form")[:5]:
+        action_raw = str(form.get("action") or "").split("?", 1)[0]
+        input_names = [str(inp.get("name")) for inp in form.find_all(["input", "select"]) if inp.get("name")]
+        forms_meta.append({"action_path": action_raw, "field_names": input_names[:30]})
+
+    script_endpoints: set[str] = set()
+    for script in soup.find_all("script"):
+        if script.string:
+            for match in URP_API_RE.findall(script.string):
+                script_endpoints.add(match.split("?", 1)[0])
+
+    return {
+        "status": "ok",
+        "status_code": resp.status_code,
+        "final_host": final_host,
+        "final_path": final_path,
+        "query_keys": query_keys,
+        "table_count": len(soup.find_all("table")),
+        "tables": tables_meta,
+        "forms": forms_meta,
+        "iframe_paths": [
+            urlparse(str(fr.get("src") or "")).path for fr in soup.find_all("iframe") if fr.get("src")
+        ][:10],
+        "script_endpoints": sorted(script_endpoints)[:40],
+    }
+
+
+def run_probe(http_client: TronClassHttpClient) -> dict[str, Any]:
+    """Run read-only GET probes across TronClass & Application Center endpoints, returning sanitized schemas."""
+    core_paths = [
+        "/api/my-semesters",
+        "/api/my-academic-years",
+        "/api/my-courses",
+        "/api/todos",
+        "/api/bulletins/latest",
+        "/api/alert/messages",
+    ]
+    app_center_candidates = [
+        "/api/calendar-events",
+    ]
+
+    core_results = [_probe_json_endpoint(http_client, p) for p in core_paths]
+    app_results = [_probe_json_endpoint(http_client, p) for p in app_center_candidates]
+
+    first_course_id: int | None = None
+    try:
+        courses_payload, _ = http_client.get_json("/api/my-courses")
+        if isinstance(courses_payload, dict) and courses_payload.get("courses"):
+            cid = courses_payload["courses"][0].get("id")
+            if isinstance(cid, int):
+                first_course_id = cid
+    except AppError:
+        pass
+
+    course_results: list[dict[str, Any]] = []
+    if first_course_id is not None:
+        course_templates = [
+            "/api/courses/{course_id}",
+            "/api/courses/{course_id}/modules",
+            "/api/courses/{course_id}/activities?sub_course_id=0",
+            "/api/courses/{course_id}/homework-activities",
+            "/api/courses/{course_id}/exam-scores",
+            "/api/courses/{course_id}/exam-list",
+        ]
+        for tmpl in course_templates:
+            actual = tmpl.format(course_id=first_course_id)
+            course_results.append(_probe_json_endpoint(http_client, actual, label=tmpl))
+
+    discovered_nav_paths: list[str] = []
+    try:
+        index_resp = http_client.get_raw("/user/index", accept="text/html")
+        if index_resp.status_code == 200:
+            discovered_nav_paths = _extract_sanitized_nav_paths(index_resp.text)
+    except AppError:
+        pass
+
+    return {
+        "ok": True,
+        "generated_at": datetime.now(UTC).isoformat(),
+        "note": "所有個人姓名、學號、Token、文字內容與 URL Query 參數均已自動脫敏，僅保留欄位結構與端點狀態。",
+        "core_endpoints": core_results,
+        "app_center_and_timetable_candidates": app_results,
+        "campus_apps": probe_campus_apps(http_client),
+        "urp_timetable_probe": probe_urp_timetable(http_client),
+        "sample_course_endpoints": course_results,
+        "user_index_discovered_paths": discovered_nav_paths,
+    }

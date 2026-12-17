@@ -1,0 +1,303 @@
+"""One-click local Edge/Chrome Microsoft SSO + Authenticator login via CDP."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import websocket
+
+from .config import (
+    ALLOWED_AUTH_HOSTS,
+    BASE_URL,
+    DEFAULT_USER_AGENT,
+    LOGIN_URL,
+    TRONCLASS_HOST,
+    URP_HOST,
+    build_ssl_context,
+)
+from .errors import AppError
+from .tronclass import LOAD_APPS_UID_RE
+from .vault import SessionRecord, StoredCookie, mask_account
+
+
+def find_system_browser(override: str = "") -> Path:
+    """Locate Microsoft Edge or Google Chrome on the user's machine."""
+    explicit = (override or os.environ.get("CITYU_TRONCLASS_MCP_BROWSER", "")).strip()
+    if explicit:
+        path = Path(explicit).expanduser()
+        if path.is_file():
+            return path
+        raise AppError("browser_not_found", f"指定的瀏覽器路徑不存在：{explicit}")
+
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        for root in (
+            os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+            os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+            os.environ.get("LOCALAPPDATA", ""),
+        ):
+            if not root:
+                continue
+            base = Path(root)
+            candidates.extend(
+                [
+                    base / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                    base / "Google" / "Chrome" / "Application" / "chrome.exe",
+                ]
+            )
+    elif sys.platform == "darwin":
+        candidates.extend(
+            [
+                Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ]
+        )
+    else:
+        for exe in ("microsoft-edge", "microsoft-edge-stable", "google-chrome", "chromium", "chromium-browser"):
+            found = shutil.which(exe)
+            if found:
+                candidates.append(Path(found))
+
+    for exe in ("msedge", "chrome"):
+        found = shutil.which(exe)
+        if found:
+            candidates.append(Path(found))
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+
+    raise AppError(
+        "browser_not_found",
+        "找不到本機 Microsoft Edge 或 Google Chrome 瀏覽器。",
+        hint="請確認已安裝 Edge / Chrome，或設定環境變數 CITYU_TRONCLASS_MCP_BROWSER。",
+    )
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def filter_allowed_cdp_cookies(raw_cookies: list[dict[str, Any]]) -> list[StoredCookie]:
+    """Keep only non-empty cookies belonging to CityU TronClass / Identity / URP hosts."""
+    stored: list[StoredCookie] = []
+    seen: set[tuple[str, str, str]] = set()
+    for item in raw_cookies:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        value = str(item.get("value") or "")
+        domain = str(item.get("domain") or "").strip()
+        normalized = domain.lstrip(".").lower()
+        if not name or not value or normalized not in ALLOWED_AUTH_HOSTS:
+            continue
+        path = str(item.get("path") or "/") or "/"
+        key = (name, domain, path)
+        if key in seen:
+            continue
+        seen.add(key)
+        raw_exp = item.get("expires")
+        expires = int(raw_exp) if isinstance(raw_exp, (int, float)) and raw_exp > 0 else None
+        stored.append(
+            StoredCookie(
+                name=name,
+                value=value,
+                domain=domain or TRONCLASS_HOST,
+                path=path,
+                expires=expires,
+            )
+        )
+    return stored
+
+
+def _cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, msg_id: int = 1) -> dict[str, Any]:
+    ws = websocket.create_connection(
+        ws_url,
+        timeout=10,
+        http_proxy_host=None,
+        http_proxy_port=None,
+    )
+    try:
+        ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+        while True:
+            raw = ws.recv()
+            payload = json.loads(raw)
+            if payload.get("id") == msg_id:
+                return payload
+    finally:
+        ws.close()
+
+
+def _cdp_get_cookies(ws_url: str) -> list[dict[str, Any]]:
+    resp = _cdp_call(ws_url, "Storage.getCookies", {}, msg_id=1)
+    if "error" in resp:
+        resp = _cdp_call(ws_url, "Network.getAllCookies", {}, msg_id=2)
+    result = resp.get("result")
+    if not isinstance(result, dict):
+        return []
+    cookies = result.get("cookies")
+    return cookies if isinstance(cookies, list) else []
+
+
+def _cdp_navigate(ws_url: str, url: str) -> None:
+    _cdp_call(ws_url, "Page.navigate", {"url": url}, msg_id=3)
+
+
+def _list_cdp_pages(port: int) -> list[dict[str, Any]]:
+    with httpx.Client(trust_env=False, timeout=3.0) as client:
+        resp = client.get(f"http://127.0.0.1:{port}/json/list")
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, dict) and item.get("type") == "page"]
+
+
+def _verify_and_find_timetable_url(cookies: list[StoredCookie]) -> tuple[str, str | None]:
+    jar = httpx.Cookies()
+    for c in cookies:
+        jar.set(c.name, c.value, domain=c.domain, path=c.path)
+
+    with httpx.Client(
+        cookies=jar,
+        headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"},
+        verify=build_ssl_context(),
+        timeout=15.0,
+        follow_redirects=False,
+    ) as client:
+        sem = client.get(f"{BASE_URL}/api/my-semesters")
+        if sem.status_code != 200:
+            raise AppError(
+                "auth_verify_failed",
+                f"瀏覽器登入後驗證 TronClass API 失敗（HTTP {sem.status_code}）。",
+            )
+
+        account_hint = ""
+        timetable_url: str | None = None
+        idx = client.get(f"{BASE_URL}/user/index", headers={"Accept": "text/html"})
+        if idx.status_code == 200:
+            m = LOAD_APPS_UID_RE.search(idx.text)
+            if m:
+                uid = m.group(1).strip()
+                account_hint = mask_account(uid)
+                perms = client.get(f"https://{TRONCLASS_HOST}:8082/api/users/{uid}/permissions")
+                if perms.status_code == 200:
+                    data = perms.json()
+                    groups = data if isinstance(data, list) else next((v for v in data.values() if isinstance(v, list)), [])
+                    for grp in groups if isinstance(groups, list) else []:
+                        if not isinstance(grp, dict):
+                            continue
+                        for app in grp.get("applications") or grp.get("apps") or []:
+                            if not isinstance(app, dict):
+                                continue
+                            labels = " ".join(
+                                str(app.get(k) or "") for k in ("traditional_name", "name", "english_name")
+                            ).lower()
+                            if "課表" in labels or "timetable" in labels:
+                                raw_url = str(app.get("url") or "").strip()
+                                if raw_url:
+                                    timetable_url = raw_url
+                                    break
+                        if timetable_url:
+                            break
+
+        return account_hint, timetable_url
+
+
+def login_via_browser(
+    *,
+    timeout_seconds: int = 180,
+    browser_path: str = "",
+    include_urp_sso: bool = True,
+) -> SessionRecord:
+    """Launch local Edge/Chrome for interactive Microsoft SSO + Authenticator login."""
+    browser = find_system_browser(browser_path)
+    port = _pick_free_port()
+    tmp_dir = tempfile.mkdtemp(prefix="cityu-mcp-browser-")
+    proc: subprocess.Popen[bytes] | None = None
+
+    try:
+        cmd = [
+            str(browser),
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={tmp_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--new-window",
+            LOGIN_URL,
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        deadline = time.monotonic() + max(30, timeout_seconds)
+        target_ws = ""
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise AppError("browser_closed", "瀏覽器在完成登入前已關閉。")
+            try:
+                pages = _list_cdp_pages(port)
+            except httpx.HTTPError:
+                pages = []
+
+            for page in pages:
+                url = str(page.get("url") or "")
+                ws_url = str(page.get("webSocketDebuggerUrl") or "")
+                if url.startswith(f"{BASE_URL}/user/") and ws_url:
+                    target_ws = ws_url
+                    break
+            if target_ws:
+                break
+            time.sleep(1.0)
+
+        if not target_ws:
+            raise AppError("login_timeout", "等候微軟統一認證登入逾時，請重試。")
+
+        raw_cookies = _cdp_get_cookies(target_ws)
+        cookies = filter_allowed_cdp_cookies(raw_cookies)
+        if not cookies:
+            raise AppError("auth_no_cookies", "未擷取到有效的 TronClass 會話 Cookie。")
+
+        account_hint, timetable_url = _verify_and_find_timetable_url(cookies)
+
+        if include_urp_sso and timetable_url:
+            with contextlib.suppress(Exception):
+                _cdp_navigate(target_ws, timetable_url)
+                urp_deadline = time.monotonic() + 15.0
+                while time.monotonic() < urp_deadline:
+                    pages = _list_cdp_pages(port)
+                    if any(URP_HOST in str(p.get("url") or "") for p in pages):
+                        time.sleep(1.0)
+                        break
+                    time.sleep(0.6)
+                refreshed = filter_allowed_cdp_cookies(_cdp_get_cookies(target_ws))
+                if refreshed:
+                    cookies = refreshed
+
+        return SessionRecord(
+            cookies=cookies,
+            auth_method="browser_sso",
+            account_hint=account_hint,
+            base_url=BASE_URL,
+        )
+    finally:
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+                proc.wait(timeout=3)
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+        shutil.rmtree(tmp_dir, ignore_errors=True)

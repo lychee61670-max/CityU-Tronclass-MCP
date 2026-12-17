@@ -1,0 +1,249 @@
+"""Public CityU Macau academic calendar discovery and PDF text extraction."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import httpx
+from bs4 import BeautifulSoup
+from pydantic import BaseModel
+from pypdf import PdfReader
+
+from .config import (
+    ACADEMIC_CALENDAR_INDEX_URL,
+    ALLOWED_CALENDAR_HOSTS,
+    DEFAULT_USER_AGENT,
+    build_ssl_context,
+    resolve_paths,
+)
+from .errors import AppError
+
+YEAR_PATTERN = re.compile(r"(20\d{2})\s*[-–/]\s*(20\d{2})")
+MAX_PDF_BYTES = 15 * 1024 * 1024
+
+
+class AcademicCalendarEntry(BaseModel):
+    """Official CityU Macau academic calendar PDF entry."""
+
+    title: str
+    academic_year: str
+    track: str
+    pdf_url: str
+    source_page_url: str
+
+
+def _classify_track(title: str) -> str:
+    if "夜間" in title or "4段" in title or "四段" in title:
+        return "evening_4_term"
+    if "校曆" in title or "calendar" in title.lower():
+        return "regular"
+    return "other"
+
+
+def _extract_year(title: str) -> str:
+    match = YEAR_PATTERN.search(title)
+    if not match:
+        return ""
+    return f"{match.group(1)}-{match.group(2)}"
+
+
+def parse_calendar_index_html(
+    html: str,
+    source_page_url: str = ACADEMIC_CALENDAR_INDEX_URL,
+) -> list[AcademicCalendarEntry]:
+    """Parse official calendar PDF links from CityU Macau's academic calendar page."""
+    soup = BeautifulSoup(html, "html.parser")
+    entries: list[AcademicCalendarEntry] = []
+    seen_urls: set[str] = set()
+
+    for link in soup.find_all("a", href=True):
+        href = str(link["href"]).strip()
+        if ".pdf" not in href.lower():
+            continue
+        abs_url = urljoin(source_page_url, href)
+        parsed = urlparse(abs_url)
+        if parsed.scheme not in {"http", "https"}:
+            continue
+        if abs_url in seen_urls:
+            continue
+        title = " ".join(link.get_text(" ", strip=True).split())
+        if not title:
+            title = Path(parsed.path).name
+        academic_year = _extract_year(title)
+        if not academic_year and "校曆" not in title and "calendar" not in title.lower():
+            continue
+        seen_urls.add(abs_url)
+        entries.append(
+            AcademicCalendarEntry(
+                title=title,
+                academic_year=academic_year,
+                track=_classify_track(title),
+                pdf_url=abs_url,
+                source_page_url=source_page_url,
+            )
+        )
+
+    entries.sort(key=lambda item: (item.academic_year, item.track == "regular"), reverse=True)
+    return entries
+
+
+def _make_public_client(transport: httpx.BaseTransport | None = None) -> httpx.Client:
+    kwargs: dict[str, Any] = {
+        "headers": {"User-Agent": DEFAULT_USER_AGENT},
+        "timeout": 20.0,
+        "follow_redirects": True,
+        "verify": build_ssl_context(),
+    }
+    if transport is not None:
+        kwargs["transport"] = transport
+    return httpx.Client(**kwargs)
+
+
+def fetch_calendar_index(
+    *,
+    index_url: str = ACADEMIC_CALENDAR_INDEX_URL,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    """Fetch and parse CityU Macau's public academic calendar index page."""
+    with _make_public_client(transport=transport) as client:
+        try:
+            resp = client.get(index_url)
+        except httpx.HTTPError as exc:
+            raise AppError(
+                "calendar_fetch_failed",
+                f"無法讀取澳門城市大學校曆頁面：{type(exc).__name__}",
+            ) from exc
+
+        if resp.status_code >= 400:
+            raise AppError(
+                "calendar_fetch_failed",
+                f"校曆頁面回傳 HTTP {resp.status_code}",
+            )
+
+        calendars = parse_calendar_index_html(resp.text, source_page_url=str(resp.url))
+        return {
+            "ok": True,
+            "source_url": str(resp.url),
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "count": len(calendars),
+            "calendars": [entry.model_dump() for entry in calendars],
+        }
+
+
+def _select_calendar(
+    calendars: list[AcademicCalendarEntry],
+    academic_year: str = "",
+    track: str = "regular",
+) -> AcademicCalendarEntry:
+    if not calendars:
+        raise AppError("calendar_not_found", "未在官方頁面找到任何校曆 PDF 連結。")
+
+    candidates = calendars
+    if academic_year.strip():
+        normalized = _extract_year(academic_year) or academic_year.strip()
+        year_matches = [c for c in candidates if c.academic_year == normalized]
+        if not year_matches:
+            raise AppError(
+                "calendar_not_found",
+                f"找不到學年 `{academic_year}` 的校曆。",
+                details={"available_years": sorted({c.academic_year for c in calendars if c.academic_year}, reverse=True)},
+            )
+        candidates = year_matches
+
+    if track.strip():
+        track_matches = [c for c in candidates if c.track == track.strip()]
+        if track_matches:
+            return track_matches[0]
+
+    return candidates[0]
+
+
+def read_calendar_pdf(
+    *,
+    academic_year: str = "",
+    track: str = "regular",
+    max_pages: int = 6,
+    index_url: str = ACADEMIC_CALENDAR_INDEX_URL,
+    cache_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    """Download (with local cache) and extract text from a CityU Macau academic calendar PDF."""
+    index_result = fetch_calendar_index(index_url=index_url, transport=transport)
+    entries = [AcademicCalendarEntry.model_validate(item) for item in index_result["calendars"]]
+    selected = _select_calendar(entries, academic_year=academic_year, track=track)
+
+    parsed_pdf_url = urlparse(selected.pdf_url)
+    host = (parsed_pdf_url.hostname or "").lower()
+    if host not in ALLOWED_CALENDAR_HOSTS:
+        raise AppError(
+            "disallowed_calendar_host",
+            f"拒絕下載非官方校曆網域的檔案：{host}",
+        )
+
+    target_cache_dir = cache_dir or resolve_paths().calendar_cache_dir
+    target_cache_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(selected.pdf_url.encode("utf-8")).hexdigest()[:16]
+    pdf_path = target_cache_dir / f"{digest}.pdf"
+
+    from_cache = pdf_path.exists() and pdf_path.stat().st_size > 0
+    if not from_cache:
+        with _make_public_client(transport=transport) as client:
+            try:
+                resp = client.get(selected.pdf_url)
+            except httpx.HTTPError as exc:
+                raise AppError(
+                    "calendar_pdf_fetch_failed",
+                    f"無法下載校曆 PDF：{type(exc).__name__}",
+                ) from exc
+            if resp.status_code >= 400:
+                raise AppError(
+                    "calendar_pdf_fetch_failed",
+                    f"下載校曆 PDF 回傳 HTTP {resp.status_code}",
+                )
+            if len(resp.content) > MAX_PDF_BYTES:
+                raise AppError(
+                    "calendar_pdf_too_large",
+                    "校曆 PDF 檔案超過 15 MB 上限。",
+                )
+            pdf_path.write_bytes(resp.content)
+
+    try:
+        reader = PdfReader(str(pdf_path))
+    except Exception as exc:
+        raise AppError(
+            "calendar_pdf_parse_failed",
+            f"無法解析校曆 PDF：{type(exc).__name__}",
+        ) from exc
+
+    total_pages = len(reader.pages)
+    limit = max(1, min(max_pages, total_pages))
+    pages: list[dict[str, Any]] = []
+    non_ws_chars = 0
+    for idx in range(limit):
+        text = (reader.pages[idx].extract_text() or "").strip()
+        non_ws_chars += len("".join(text.split()))
+        pages.append({"page": idx + 1, "text": text})
+
+    needs_visual_review = non_ws_chars < 40
+    note = (
+        "提取到的純文字極少，該官方校曆 PDF 可能為掃描圖片或向量圖表；請直接開啟 pdf_url 核對開學週與公眾假期。"
+        if needs_visual_review
+        else "已從官方校曆 PDF 提取文字；請核對開學首週與公眾假期後再生成課表 .ics。"
+    )
+
+    return {
+        "ok": True,
+        "calendar": selected.model_dump(),
+        "total_pages": total_pages,
+        "extracted_pages": limit,
+        "from_cache": from_cache,
+        "needs_visual_review": needs_visual_review,
+        "note": note,
+        "pages": pages,
+        "fetched_at": datetime.now(UTC).isoformat(),
+    }

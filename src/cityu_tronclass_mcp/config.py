@@ -1,0 +1,76 @@
+"""Configuration constants and local storage paths for CityU-Tronclass-MCP."""
+
+from __future__ import annotations
+
+import os
+import ssl
+from dataclasses import dataclass
+from pathlib import Path
+
+import truststore
+from platformdirs import user_cache_dir, user_data_dir
+
+APP_NAME = "cityu-tronclass-mcp"
+BASE_URL = "https://tronclass.cityu.edu.mo"
+APPS_PANEL_BASE_URL = "https://tronclass.cityu.edu.mo:8082"
+LOGIN_URL = f"{BASE_URL}/login?next=/user/index"
+TRONCLASS_HOST = "tronclass.cityu.edu.mo"
+IDENTITY_HOST = "tcidentity.cityu.edu.mo"
+URP_HOST = "urp.cityu.edu.mo"
+MEDIA_HOST = "tcmedia.cityu.edu.mo"
+ALLOWED_AUTH_HOSTS = frozenset({TRONCLASS_HOST, IDENTITY_HOST, URP_HOST})
+ALLOWED_MEDIA_HOSTS = frozenset({TRONCLASS_HOST, MEDIA_HOST})
+
+ACADEMIC_CALENDAR_INDEX_URL = "https://cityu.edu.mo/zh-hant/%e5%a4%a7%e5%ad%b8%e6%a0%a1%e6%9b%86/"
+ALLOWED_CALENDAR_HOSTS = frozenset({"cityu.edu.mo", "www.cityu.edu.mo", "cityu.mo", "www.cityu.mo"})
+
+DEFAULT_TIMEZONE = "Asia/Macau"
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+@dataclass(frozen=True)
+class AppPaths:
+    """Resolved directories for encrypted session storage and public caches."""
+
+    data_dir: Path
+    cache_dir: Path
+
+    @property
+    def session_file(self) -> Path:
+        return self.data_dir / "session.enc"
+
+    @property
+    def fallback_key_file(self) -> Path:
+        return self.data_dir / ".vault.key"
+
+    @property
+    def calendar_cache_dir(self) -> Path:
+        return self.cache_dir / "calendars"
+
+    @property
+    def materials_cache_dir(self) -> Path:
+        return self.cache_dir / "materials"
+
+
+def resolve_paths() -> AppPaths:
+    """Return local application directories, honoring CITYU_TRONCLASS_MCP_HOME."""
+    override = os.environ.get("CITYU_TRONCLASS_MCP_HOME", "").strip()
+    if override:
+        root = Path(override).expanduser().resolve()
+        data_dir = root / "data"
+        cache_dir = root / "cache"
+    else:
+        data_dir = Path(user_data_dir(APP_NAME, appauthor=False))
+        cache_dir = Path(user_cache_dir(APP_NAME, appauthor=False))
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return AppPaths(data_dir=data_dir, cache_dir=cache_dir)
+
+
+def build_ssl_context() -> ssl.SSLContext:
+    """Use the OS certificate store via truststore for university/intermediate CAs."""
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)

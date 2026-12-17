@@ -1,0 +1,302 @@
+"""Local private HTTP setup UI (127.0.0.1 only) for CityU-Tronclass-MCP."""
+
+from __future__ import annotations
+
+import html
+import json
+import secrets
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs
+
+from .auth import KeycloakCasAuth
+from .browser_login import login_via_browser
+from .errors import AppError
+from .http_client import TronClassHttpClient
+from .tronclass import TronClassClient
+from .vault import SessionVault
+
+
+def _render_page(*, csrf_token: str, status: dict[str, Any]) -> str:
+    logged_in = bool(status.get("logged_in"))
+    hint = html.escape(str(status.get("account_hint") or "未設定"))
+    method = html.escape(str(status.get("auth_method") or "-"))
+    saved_at = html.escape(str(status.get("saved_at") or "-"))
+    badge = "已登入" if logged_in else "未登入"
+    badge_cls = "ok" if logged_in else "warn"
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CityU-Tronclass-MCP 本地私密設定</title>
+  <style>
+    :root {{
+      --bg: #f6f7f9; --card: #ffffff; --ink: #17202a; --muted: #5d6d7e;
+      --accent: #0f766e; --accent-hover: #0d5f59; --border: #dce1e7;
+      --ok-bg: #e6f4ea; --ok-ink: #137333; --warn-bg: #fef7e0; --warn-ink: #b06000;
+      --err-bg: #fce8e6; --err-ink: #c5221f;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0; padding: 24px; background: var(--bg); color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
+    }}
+    .wrap {{ max-width: 720px; margin: 0 auto; display: grid; gap: 16px; }}
+    .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }}
+    h1 {{ margin: 0 0 8px; font-size: 20px; }}
+    h2 {{ margin: 0 0 12px; font-size: 16px; }}
+    p {{ margin: 6px 0; color: var(--muted); line-height: 1.5; font-size: 14px; }}
+    .badge {{ display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }}
+    .badge.ok {{ background: var(--ok-bg); color: var(--ok-ink); }}
+    .badge.warn {{ background: var(--warn-bg); color: var(--warn-ink); }}
+    .meta {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin-top: 12px; font-size: 13px; }}
+    .meta div {{ background: #f9fafb; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); }}
+    label {{ display: block; font-size: 13px; font-weight: 600; margin: 10px 0 4px; }}
+    input, textarea {{
+      width: 100%; padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px;
+      font-size: 14px; font-family: inherit;
+    }}
+    textarea {{ min-height: 84px; resize: vertical; font-family: Consolas, monospace; font-size: 12px; }}
+    .row {{ display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }}
+    button {{
+      padding: 9px 14px; border: 0; border-radius: 8px; font-size: 14px; font-weight: 600;
+      cursor: pointer; background: var(--accent); color: #fff;
+    }}
+    button:hover {{ background: var(--accent-hover); }}
+    button:disabled {{ opacity: 0.6; cursor: wait; }}
+    button.secondary {{ background: #edf1f5; color: var(--ink); }}
+    button.danger {{ background: #fbe9e7; color: #b71c1c; }}
+    .msg {{ margin-top: 12px; padding: 10px 12px; border-radius: 8px; font-size: 13px; display: none; }}
+    .msg.ok {{ display: block; background: var(--ok-bg); color: var(--ok-ink); }}
+    .msg.err {{ display: block; background: var(--err-bg); color: var(--err-ink); }}
+    .notice {{ background: #fff8e1; border: 1px solid #ffe082; padding: 10px 12px; border-radius: 8px; font-size: 13px; color: #6d4c00; margin-bottom: 10px; }}
+    code {{ background: #f1f3f5; padding: 2px 5px; border-radius: 4px; font-size: 12px; }}
+    summary {{ cursor: pointer; font-weight: 600; font-size: 15px; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>CityU-Tronclass-MCP 本地私密設定 <span id="status-badge" class="badge {badge_cls}">{badge}</span></h1>
+      <p>此頁面僅在本機 <code>127.0.0.1</code> 運行。帳號密碼與 Cookie 不會經過 AI Agent，僅在本地驗證並加密儲存會話。</p>
+      <div class="meta">
+        <div>帳號提示：<strong id="hint">{hint}</strong></div>
+        <div>登入方式：<strong id="method">{method}</strong></div>
+        <div>儲存時間：<strong id="saved_at">{saved_at}</strong></div>
+      </div>
+      <div class="row">
+        <button type="button" class="secondary" onclick="verifySession()">測試目前會話</button>
+        <button type="button" class="danger" onclick="logoutSession()">清除本地會話</button>
+      </div>
+      <div id="global-msg" class="msg"></div>
+    </div>
+
+    <div class="card">
+      <h2>方式一（推薦）：一鍵瀏覽器登入（微軟 SSO + Authenticator）</h2>
+      <p>點擊下方按鈕會在本機彈出一個臨時 Edge / Chrome 視窗並開啟學校登入頁；請在該視窗點擊「統一身份認證登入」完成微軟帳號與手機 Authenticator 驗證。登入成功後視窗會自動關閉，並加密儲存會話。</p>
+      <div class="row">
+        <button id="browser-btn" type="button" onclick="startBrowserLogin()">啟動瀏覽器完成微軟 SSO 登入</button>
+      </div>
+      <div id="browser-msg" class="msg"></div>
+    </div>
+
+    <div class="card">
+      <h2>方式二：瀏覽器 Cookie 手動匯入</h2>
+      <p>若你已在 Edge / Chrome 登入 <code>tronclass.cityu.edu.mo</code>，可按 F12 打開 Network，複製任一 <code>/api/</code> 請求標頭中的 <code>Cookie</code> 值貼到下方。</p>
+      <form onsubmit="submitCookie(event)">
+        <label for="cookie_header">瀏覽器 Cookie 字串</label>
+        <textarea id="cookie_header" name="cookie_header" placeholder="session=...; ..." required></textarea>
+        <div class="row"><button type="submit">驗證並儲存 Cookie</button></div>
+      </form>
+      <div id="cookie-msg" class="msg"></div>
+    </div>
+
+    <div class="card">
+      <details>
+        <summary>方式三（僅限舊版／特殊帳號）：Keycloak 帳號密碼登入</summary>
+        <div class="notice" style="margin-top: 12px;">
+          澳門城市大學學生目前全面使用「微軟統一身份認證 + Authenticator」。若你的帳號已遷移至微軟 SSO，請勿在此反覆輸入密碼，以免觸發短期「帳戶已停用」鎖定。
+        </div>
+        <form onsubmit="submitPassword(event)">
+          <label for="username">學號 / 帳號</label>
+          <input id="username" name="username" autocomplete="username" required />
+          <label for="password">密碼</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required />
+          <div class="row"><button type="submit" class="secondary">嘗試 Keycloak 登入</button></div>
+        </form>
+        <div id="pw-msg" class="msg"></div>
+      </details>
+    </div>
+  </div>
+
+  <script>
+    const CSRF = {json.dumps(csrf_token)};
+    function showMsg(id, ok, text) {{
+      const el = document.getElementById(id);
+      el.className = "msg " + (ok ? "ok" : "err");
+      el.textContent = text;
+    }}
+    function refreshMeta(st) {{
+      const badge = document.getElementById("status-badge");
+      badge.className = "badge " + (st.logged_in ? "ok" : "warn");
+      badge.textContent = st.logged_in ? "已登入" : "未登入";
+      document.getElementById("hint").textContent = st.account_hint || "未設定";
+      document.getElementById("method").textContent = st.auth_method || "-";
+      document.getElementById("saved_at").textContent = st.saved_at || "-";
+    }}
+    async function postForm(url, data) {{
+      data.csrf_token = CSRF;
+      const body = new URLSearchParams(data);
+      const res = await fetch(url, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/x-www-form-urlencoded" }},
+        body
+      }});
+      return await res.json();
+    }}
+    async function startBrowserLogin() {{
+      const btn = document.getElementById("browser-btn");
+      btn.disabled = true;
+      showMsg("browser-msg", true, "已啟動瀏覽器視窗，請在彈出視窗點擊「統一身份認證登入」並完成 Authenticator 驗證…");
+      try {{
+        const res = await postForm("/api/login-browser", {{}});
+        showMsg("browser-msg", res.ok, res.ok ? "微軟 SSO 登入成功，會話已加密儲存！" : (res.error?.message || "登入失敗"));
+        if (res.status) refreshMeta(res.status);
+      }} catch (err) {{
+        showMsg("browser-msg", false, "請求失敗：" + err);
+      }} finally {{
+        btn.disabled = false;
+      }}
+    }}
+    async function submitPassword(e) {{
+      e.preventDefault();
+      const username = document.getElementById("username").value;
+      const password = document.getElementById("password").value;
+      const res = await postForm("/api/login", {{ username, password }});
+      document.getElementById("password").value = "";
+      showMsg("pw-msg", res.ok, res.ok ? "登入成功，會話已加密儲存！" : (res.error?.message || "登入失敗"));
+      if (res.status) refreshMeta(res.status);
+    }}
+    async function submitCookie(e) {{
+      e.preventDefault();
+      const cookie_header = document.getElementById("cookie_header").value;
+      const res = await postForm("/api/import-cookie", {{ cookie_header }});
+      document.getElementById("cookie_header").value = "";
+      showMsg("cookie-msg", res.ok, res.ok ? "Cookie 驗證成功並已加密儲存！" : (res.error?.message || "驗證失敗"));
+      if (res.status) refreshMeta(res.status);
+    }}
+    async function verifySession() {{
+      const res = await postForm("/api/verify", {{}});
+      showMsg("global-msg", res.ok, res.ok ? ("會話有效！學期數量：" + res.semester_count) : (res.error?.message || "驗證失敗"));
+      if (res.status) refreshMeta(res.status);
+    }}
+    async function logoutSession() {{
+      const res = await postForm("/api/logout", {{}});
+      showMsg("global-msg", res.ok, "已清除本地加密會話。");
+      if (res.status) refreshMeta(res.status);
+    }}
+  </script>
+</body>
+</html>"""
+
+
+def run_setup_server(
+    *,
+    vault: SessionVault | None = None,
+    auth: KeycloakCasAuth | None = None,
+    port: int = 0,
+    open_browser: bool = True,
+) -> None:
+    """Start a local-only setup HTTP server on 127.0.0.1."""
+    session_vault = vault or SessionVault()
+    cas_auth = auth or KeycloakCasAuth()
+    csrf_token = secrets.token_urlsafe(24)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, payload: dict[str, Any], code: int = 200) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path != "/":
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            body = _render_page(csrf_token=csrf_token, status=session_vault.status()).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 65536:
+                self._send_json({"ok": False, "error": {"message": "Request too large"}}, code=413)
+                return
+            raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
+            form = {k: v[0] for k, v in parse_qs(raw_body, keep_blank_values=True).items()}
+            if form.get("csrf_token") != csrf_token:
+                self._send_json({"ok": False, "error": {"message": "CSRF token 無效，請重新整理頁面。"}}, code=403)
+                return
+
+            try:
+                if self.path == "/api/login-browser":
+                    record = login_via_browser()
+                    session_vault.save(record)
+                    self._send_json({"ok": True, "status": session_vault.status()})
+                    return
+                if self.path == "/api/login":
+                    record = cas_auth.login_with_password(form.get("username", ""), form.get("password", ""))
+                    session_vault.save(record)
+                    self._send_json({"ok": True, "status": session_vault.status()})
+                    return
+                if self.path == "/api/import-cookie":
+                    record = cas_auth.import_cookie_header(form.get("cookie_header", ""), verify=True)
+                    session_vault.save(record)
+                    self._send_json({"ok": True, "status": session_vault.status()})
+                    return
+                if self.path == "/api/verify":
+                    client = TronClassClient(TronClassHttpClient(session_vault))
+                    semesters = client.list_semesters()
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "semester_count": semesters["count"],
+                            "status": session_vault.status(),
+                        }
+                    )
+                    return
+                if self.path == "/api/logout":
+                    session_vault.clear()
+                    self._send_json({"ok": True, "status": session_vault.status()})
+                    return
+                self._send_json({"ok": False, "error": {"message": "Unknown endpoint"}}, code=404)
+            except AppError as exc:
+                self._send_json({**exc.to_result(), "status": session_vault.status()}, code=400)
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    actual_port = server.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/"
+    print(f"CityU-Tronclass-MCP 本地私密設定頁已啟動：{url}")
+    print("請在瀏覽器完成登入；按 Ctrl+C 可結束設定伺服器。")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n設定伺服器已關閉。")
+    finally:
+        server.server_close()
