@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -78,9 +78,25 @@ class UrpBaseClient:
             finally:
                 persist_cookie_jar_updates(self.vault, record, client.cookies.jar)
 
+    @staticmethod
+    def _is_sso_redirect(url: str) -> bool:
+        host = (urlparse(url).hostname or "").lower()
+        return (
+            host == IDENTITY_HOST
+            or host == "login.microsoftonline.com"
+            or host.endswith(".microsoftonline.com")
+            or host.endswith(".msauth.net")
+        )
+
     def _follow_urp_url(self, client: httpx.Client, url: str, *, max_hops: int = 12) -> httpx.Response:
         current = url
         for _ in range(max_hops):
+            if self._is_sso_redirect(current):
+                raise AppError(
+                    "needs_browser_sso",
+                    "URP 教務會話已過期並被重導向至微軟統一身份認證。",
+                    hint="請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 重新整理會話。",
+                )
             self._ensure_allowed_host(current)
             self.rate_limiter.wait()
             try:

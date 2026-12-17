@@ -1,0 +1,274 @@
+"""Public CityU Macau Registry (教務處) notices and downloadable application forms."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import httpx
+from bs4 import BeautifulSoup
+
+from .config import (
+    ALLOWED_REGISTRY_HOSTS,
+    DEFAULT_USER_AGENT,
+    REGISTRY_API_BASE,
+    REGISTRY_FORMS_URL,
+    build_ssl_context,
+)
+from .errors import AppError
+from .http_client import ensure_allowed_url
+
+REGISTRY_CATEGORY_BY_LANG: dict[str, int | None] = {
+    "zh": 22,  # 通知公告
+    "en": 54,  # Announcement
+    "all": None,
+}
+DOC_EXTENSIONS = (".pdf", ".doc", ".docx", ".xls", ".xlsx")
+
+
+def _strip_html(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    soup = BeautifulSoup(raw_html, "html.parser")
+    return " ".join(soup.get_text(" ", strip=True).split())
+
+
+def _extract_doc_attachments(raw_html: str, *, base_url: str = REGISTRY_FORMS_URL) -> list[dict[str, str]]:
+    if not raw_html:
+        return []
+    soup = BeautifulSoup(raw_html, "html.parser")
+    attachments: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for link in soup.find_all("a", href=True):
+        href = str(link["href"]).strip()
+        abs_url = urljoin(base_url, href)
+        parsed = urlparse(abs_url)
+        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_REGISTRY_HOSTS:
+            continue
+        ext = Path(parsed.path).suffix.lower()
+        if ext not in DOC_EXTENSIONS:
+            continue
+        if abs_url in seen:
+            continue
+        seen.add(abs_url)
+        title = " ".join(link.get_text(" ", strip=True).split()) or Path(parsed.path).name
+        attachments.append({"title": title, "file_type": ext.lstrip("."), "url": abs_url})
+    return attachments
+
+
+def parse_registry_post(post: dict[str, Any], *, include_full_content: bool = False) -> dict[str, Any]:
+    """Normalize a WordPress REST post from `registry.cityu.edu.mo`."""
+    title_raw = (post.get("title") or {}).get("rendered", "") if isinstance(post.get("title"), dict) else ""
+    excerpt_raw = (post.get("excerpt") or {}).get("rendered", "") if isinstance(post.get("excerpt"), dict) else ""
+    content_raw = (post.get("content") or {}).get("rendered", "") if isinstance(post.get("content"), dict) else ""
+    link = str(post.get("link") or "").strip()
+
+    item: dict[str, Any] = {
+        "id": int(post.get("id") or 0),
+        "date": str(post.get("date") or ""),
+        "modified": str(post.get("modified") or ""),
+        "title": _strip_html(title_raw),
+        "excerpt": _strip_html(excerpt_raw),
+        "link": link,
+        "categories": post.get("categories") if isinstance(post.get("categories"), list) else [],
+        "attachments": _extract_doc_attachments(content_raw, base_url=link or REGISTRY_FORMS_URL),
+    }
+    if include_full_content:
+        soup = BeautifulSoup(content_raw, "html.parser")
+        lines = [" ".join(line.split()) for line in soup.stripped_strings]
+        item["content_text"] = "\n".join(line for line in lines if line)
+    return item
+
+
+def _get_verified_registry(
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    accept: str = "application/json, text/html;q=0.9, */*;q=0.8",
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Response:
+    ensure_allowed_url(url, allowed_hosts=ALLOWED_REGISTRY_HOSTS, error_code="disallowed_registry_host")
+    kwargs: dict[str, Any] = {
+        "headers": {"User-Agent": DEFAULT_USER_AGENT, "Accept": accept},
+        "timeout": 20.0,
+        "follow_redirects": False,
+        "verify": build_ssl_context(),
+    }
+    if transport is not None:
+        kwargs["transport"] = transport
+
+    current = url
+    with httpx.Client(**kwargs) as client:
+        for hop in range(6):
+            ensure_allowed_url(
+                current, allowed_hosts=ALLOWED_REGISTRY_HOSTS, error_code="disallowed_registry_host"
+            )
+            try:
+                resp = client.get(current, params=params if hop == 0 else None)
+            except httpx.HTTPError as exc:
+                raise AppError(
+                    "registry_fetch_failed",
+                    f"無法連線至澳門城市大學教務處網站：{type(exc).__name__}",
+                ) from exc
+
+            if 300 <= resp.status_code < 400:
+                loc = resp.headers.get("location", "")
+                if not loc:
+                    break
+                current = urljoin(current, loc)
+                continue
+            return resp
+
+    raise AppError("too_many_redirects", "教務處網站重導向次數過多。")
+
+
+def list_registry_notices(
+    *,
+    keyword: str = "",
+    language: str = "zh",
+    page: int = 1,
+    page_size: int = 10,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    """List official notices published by CityU Macau Registry (`registry.cityu.edu.mo`)."""
+    lang_norm = (language or "zh").strip().lower()
+    if lang_norm not in REGISTRY_CATEGORY_BY_LANG:
+        raise AppError(
+            "invalid_language",
+            f"不支援的語言篩選：{language}",
+            details={"supported_languages": sorted(REGISTRY_CATEGORY_BY_LANG.keys())},
+        )
+
+    safe_page = max(1, page)
+    safe_size = max(1, min(page_size, 30))
+    params: dict[str, Any] = {"page": safe_page, "per_page": safe_size}
+    cat_id = REGISTRY_CATEGORY_BY_LANG[lang_norm]
+    if cat_id is not None:
+        params["categories"] = cat_id
+    if keyword.strip():
+        params["search"] = keyword.strip()
+
+    url = f"{REGISTRY_API_BASE}/posts"
+    resp = _get_verified_registry(url, params=params, accept="application/json", transport=transport)
+    if resp.status_code == 400:
+        try:
+            err_json = resp.json()
+        except ValueError:
+            err_json = {}
+        if isinstance(err_json, dict) and err_json.get("code") == "rest_post_invalid_page_number":
+            return {
+                "ok": True,
+                "source_url": str(resp.url),
+                "fetched_at": datetime.now(UTC).isoformat(),
+                "language": lang_norm,
+                "page": safe_page,
+                "page_size": safe_size,
+                "total": 0,
+                "total_pages": 0,
+                "count": 0,
+                "notices": [],
+            }
+
+    if resp.status_code >= 400:
+        raise AppError("registry_fetch_failed", f"查詢教務處公告失敗（HTTP {resp.status_code}）。")
+
+    try:
+        posts = resp.json()
+    except ValueError as exc:
+        raise AppError("invalid_json", "教務處公告 API 回傳非 JSON 資料。") from exc
+
+    if not isinstance(posts, list):
+        raise AppError("unexpected_upstream_schema", "教務處公告回傳格式非陣列。")
+
+    notices = [parse_registry_post(p, include_full_content=False) for p in posts if isinstance(p, dict)]
+    total = int(resp.headers.get("x-wp-total", len(notices))) if str(resp.headers.get("x-wp-total", "")).isdigit() else len(notices)
+    total_pages = (
+        int(resp.headers.get("x-wp-totalpages", 1))
+        if str(resp.headers.get("x-wp-totalpages", "")).isdigit()
+        else 1
+    )
+
+    return {
+        "ok": True,
+        "source_url": str(resp.url),
+        "fetched_at": datetime.now(UTC).isoformat(),
+        "language": lang_norm,
+        "page": safe_page,
+        "page_size": safe_size,
+        "total": total,
+        "total_pages": total_pages,
+        "count": len(notices),
+        "notices": notices,
+    }
+
+
+def get_registry_notice_detail(
+    post_id: int,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    """Fetch full content and downloadable attachments for a Registry notice by post ID."""
+    if post_id <= 0:
+        raise AppError("invalid_post_id", "教務處公告 ID 必須為正整數。")
+    url = f"{REGISTRY_API_BASE}/posts/{post_id}"
+    resp = _get_verified_registry(url, accept="application/json", transport=transport)
+    if resp.status_code == 404:
+        raise AppError("notice_not_found", f"找不到編號為 {post_id} 的教務處公告。")
+    if resp.status_code >= 400:
+        raise AppError("registry_fetch_failed", f"讀取教務處公告詳情失敗（HTTP {resp.status_code}）。")
+
+    try:
+        post = resp.json()
+    except ValueError as exc:
+        raise AppError("invalid_json", "教務處公告詳情回傳非 JSON 資料。") from exc
+
+    if not isinstance(post, dict):
+        raise AppError("unexpected_upstream_schema", "教務處公告詳情格式異常。")
+
+    return {
+        "ok": True,
+        "source_url": str(resp.url),
+        "fetched_at": datetime.now(UTC).isoformat(),
+        "notice": parse_registry_post(post, include_full_content=True),
+    }
+
+
+def parse_registry_forms_html(
+    html: str,
+    *,
+    source_url: str = REGISTRY_FORMS_URL,
+    keyword: str = "",
+) -> list[dict[str, str]]:
+    """Extract official downloadable application forms from Registry downloads page."""
+    forms = _extract_doc_attachments(html, base_url=source_url)
+    kw = keyword.strip().lower()
+    if kw:
+        forms = [
+            f
+            for f in forms
+            if kw in f["title"].lower() or kw in Path(urlparse(f["url"]).path).name.lower()
+        ]
+    return forms
+
+
+def list_registry_forms(
+    *,
+    keyword: str = "",
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    """List official downloadable forms from CityU Macau Registry (no login required)."""
+    resp = _get_verified_registry(REGISTRY_FORMS_URL, accept="text/html", transport=transport)
+    if resp.status_code >= 400:
+        raise AppError("registry_fetch_failed", f"讀取教務處表格下載頁失敗（HTTP {resp.status_code}）。")
+
+    forms = parse_registry_forms_html(resp.text, source_url=str(resp.url), keyword=keyword)
+    return {
+        "ok": True,
+        "source_url": str(resp.url),
+        "fetched_at": datetime.now(UTC).isoformat(),
+        "keyword": keyword.strip(),
+        "count": len(forms),
+        "forms": forms,
+    }

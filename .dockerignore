@@ -1,0 +1,17 @@
+.git
+.venv
+venv
+dist
+build
+*.egg-info
+__pycache__
+.pytest_cache
+.ruff_cache
+tests
+scripts
+assets
+docs
+*.ics
+probe-report*.json
+.DS_Store
+Thumbs.db

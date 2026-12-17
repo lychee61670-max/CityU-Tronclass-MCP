@@ -1,0 +1,19 @@
+services:
+  cityu-tronclass-mcp:
+    build: .
+    image: cityu-tronclass-mcp:0.4.0
+    container_name: cityu-tronclass-mcp
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      CITYU_TRONCLASS_MCP_HOME: /data
+      CITYU_TRONCLASS_MCP_DISABLE_KEYRING: "1"
+      CITYU_TRONCLASS_MCP_HTTP_TOKEN: ${CITYU_TRONCLASS_MCP_HTTP_TOKEN:?Please set CITYU_TRONCLASS_MCP_HTTP_TOKEN (min 16 chars)}
+    volumes:
+      - cityu_mcp_data:/data
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  cityu_mcp_data:

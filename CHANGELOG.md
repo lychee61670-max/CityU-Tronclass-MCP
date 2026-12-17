@@ -2,6 +2,24 @@
 
 All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
+## [0.4.0] - 2026-12-17
+
+### Added
+- **Public Campus Data Sources (+7 MCP Tools)**:
+  - **CityU Library (`library_public.py`)**: `search_library_catalog` (Primo VE `853CUM_INST:cityu` search across books, journals, multimedia, and articles with holdings & call numbers), `get_library_hours`, `list_library_announcements`, and `read_library_announcement`.
+  - **CityU Registry (`registry_public.py`)**: `list_registry_notices`, `get_registry_notice_detail`, and `list_registry_forms` (official application form PDFs/DOCX links on `registry.cityu.edu.mo`).
+- **Additional Verified TronClass Tools (+5 MCP Tools -> 38 Total)**:
+  - `get_course_detail`, `list_course_instructors` (with `mobile_phone` redacted), `list_course_discussions`, `list_course_classrooms`, and `list_active_rollcalls`.
+- **Distribution & Release Engineering**:
+  - Added reproducible `uv.lock`, `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and `scripts/build_release.py` (sdist/wheel build, `SHA256SUMS.txt` verification, and clean-venv install test).
+  - Expanded GitHub Actions CI matrix to include `macos-latest` and isolated wheel build verification, plus `.github/workflows/release.yml` for tagged GitHub Releases (and optional Trusted Publisher PyPI release).
+  - Added `cityu-tronclass-mcp doctor` and `cityu-tronclass-mcp check-update` diagnostics commands (`diagnostics.py`).
+
+### Fixed & Hardened
+- **Vault Concurrency**: Added per-path `RLock`, unique `tempfile.mkstemp` writes, and locked cookie merging in `vault.py` / `http_client.py` to prevent concurrent Streamable HTTP write races.
+- **Cross-Platform Support**: Added macOS `.app` bundle & `~/Applications` resolution + POSIX `SIGKILL` escalation in `browser_login.py`, `XDG_CONFIG_HOME` / `XDG_DOWNLOAD_DIR` support on Linux, OpenSSL fallback in `config.py` if `truststore` fails in stripped containers, and direct `needs_browser_sso` detection in `urp_base.py`.
+- **Comprehensive Tests**: Added 6 test suites covering Library/Registry/TronClass parsers, multi-threaded vault writes, Streamable HTTP ASGI protocol auth, cross-platform paths, and URP edge cases.
+
 ## [0.3.0] - 2026-12-17
 
 ### Security & Hardening

@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cityu-tronclass-mcp"
-version = "0.3.0"
-description = "Open-source MCP server for City University of Macau (CityU Macau) TronClass, public academic calendars, and .ics schedule export."
+version = "0.4.0"
+description = "Open-source MCP server for City University of Macau (CityU Macau) TronClass, URP, Library, Registry, and .ics schedule export."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-keywords = ["mcp", "tronclass", "cityu-macau", "icalendar", "ics", "campus"]
+keywords = ["mcp", "tronclass", "cityu-macau", "urp", "library", "registry", "icalendar", "ics", "campus"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Education",
@@ -39,6 +39,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+  "build>=1.2",
   "pytest>=8,<10",
   "ruff>=0.12",
 ]

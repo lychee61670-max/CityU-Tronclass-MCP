@@ -17,12 +17,24 @@ from .auth import KeycloakCasAuth
 from .browser_login import login_via_browser
 from .calendar_public import fetch_calendar_index, read_calendar_pdf
 from .clients import SUPPORTED_CLIENTS, connect_client
+from .diagnostics import check_latest_release, run_doctor
 from .errors import AppError
 from .http_client import TronClassHttpClient
 from .http_server import HTTP_TOKEN_ENV, build_authenticated_http_app
 from .ics_export import build_sessions_ics, build_todos_ics, write_ics_file
+from .library_public import (
+    get_library_hours,
+    list_library_announcements,
+    read_library_announcement,
+    search_library_catalog,
+)
 from .materials import download_and_read_upload, list_course_files
 from .probe import run_probe
+from .registry_public import (
+    get_registry_notice_detail,
+    list_registry_forms,
+    list_registry_notices,
+)
 from .server import build_server
 from .setup_web import run_setup_server
 from .tronclass import TronClassClient
@@ -151,6 +163,38 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Write config file (supported for claude-desktop, cursor, codex)",
     )
+
+    lib_p = sub.add_parser("library", help="Query public CityU Macau Library catalog, hours, and notices")
+    lib_sub = lib_p.add_subparsers(dest="library_cmd", required=True)
+    lib_search = lib_sub.add_parser("search", help="Search Primo VE library catalog")
+    lib_search.add_argument("query", help="Search keywords")
+    lib_search.add_argument(
+        "--scope",
+        choices=["all", "books", "journals", "multimedia", "articles"],
+        default="all",
+    )
+    lib_search.add_argument("--limit", type=int, default=10)
+    lib_search.add_argument("--offset", type=int, default=0)
+    lib_sub.add_parser("hours", help="Show library opening hours across campuses")
+    lib_notices = lib_sub.add_parser("notices", help="List recent library announcements")
+    lib_notices.add_argument("--limit", type=int, default=10)
+    lib_notice = lib_sub.add_parser("notice", help="Read a specific library announcement")
+    lib_notice.add_argument("announcement_id", type=int)
+
+    reg_p = sub.add_parser("registry", help="Query public CityU Macau Registry notices and forms")
+    reg_sub = reg_p.add_subparsers(dest="registry_cmd", required=True)
+    reg_notices = reg_sub.add_parser("notices", help="List official Registry notices")
+    reg_notices.add_argument("--keyword", default="")
+    reg_notices.add_argument("--lang", choices=["zh", "en", "all"], default="zh")
+    reg_notices.add_argument("--page", type=int, default=1)
+    reg_notices.add_argument("--page-size", type=int, default=10)
+    reg_notice = reg_sub.add_parser("notice", help="Read a specific Registry notice")
+    reg_notice.add_argument("post_id", type=int)
+    reg_forms = reg_sub.add_parser("forms", help="List downloadable official Registry forms")
+    reg_forms.add_argument("--keyword", default="")
+
+    sub.add_parser("doctor", help="Inspect local environment, browser discovery, TLS, and client configs")
+    sub.add_parser("check-update", help="Check GitHub Releases for a newer version")
 
     return parser
 
@@ -367,6 +411,53 @@ def main(argv: list[str] | None = None) -> int:
         if command == "connect":
             res = connect_client(args.client, apply=args.apply)
             _print_json(res)
+            return 0
+
+        if command == "library":
+            if args.library_cmd == "search":
+                _print_json(
+                    search_library_catalog(
+                        args.query,
+                        scope=args.scope,
+                        limit=args.limit,
+                        offset=args.offset,
+                    )
+                )
+                return 0
+            if args.library_cmd == "hours":
+                _print_json(get_library_hours())
+                return 0
+            if args.library_cmd == "notices":
+                _print_json(list_library_announcements(limit=args.limit))
+                return 0
+            if args.library_cmd == "notice":
+                _print_json(read_library_announcement(args.announcement_id))
+                return 0
+
+        if command == "registry":
+            if args.registry_cmd == "notices":
+                _print_json(
+                    list_registry_notices(
+                        keyword=args.keyword,
+                        language=args.lang,
+                        page=args.page,
+                        page_size=args.page_size,
+                    )
+                )
+                return 0
+            if args.registry_cmd == "notice":
+                _print_json(get_registry_notice_detail(args.post_id))
+                return 0
+            if args.registry_cmd == "forms":
+                _print_json(list_registry_forms(keyword=args.keyword))
+                return 0
+
+        if command == "doctor":
+            _print_json(run_doctor(vault))
+            return 0
+
+        if command == "check-update":
+            _print_json(check_latest_release())
             return 0
 
     except AppError as exc:

@@ -4,7 +4,7 @@
 
 <h3>澳門城市大學校園教務與學習系統 MCP Server</h3>
 
-<p>把 <strong>TronClass</strong>、<strong>URP 教務系統</strong> 與 <strong>官方校曆</strong> 接入你的 AI 助手。<br/>查真實週課表、導出日曆 <code>.ics</code>、下載並閱讀課件、追蹤作業 DDL、查 GPA 與教師 Office Hours，一句對話搞定。</p>
+<p>把 <strong>TronClass</strong>、<strong>URP 教務系統</strong>、<strong>圖書館 Primo VE</strong>、<strong>教務處公告表格</strong> 與 <strong>官方校曆</strong> 接入你的 AI 助手。<br/>查真實週課表、導出日曆 <code>.ics</code>、搜館藏書目、讀課件、追蹤作業 DDL、查 GPA 與教師 Office Hours，一句對話搞定。</p>
 
 <p>
   <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/actions/workflows/ci.yml">
@@ -13,7 +13,7 @@
 </p>
 
 <p>
-  <code>v0.3.0</code> · <code>Python 3.11+</code> · <code>MCP 2.3</code> · <code>26 Tools</code> · <code>MIT License</code>
+  <code>v0.4.0</code> · <code>Python 3.11+</code> · <code>MCP 2.3</code> · <code>38 Tools</code> · <code>Docker</code> · <code>uv.lock</code> · <code>MIT License</code>
 </p>
 
 <p>
@@ -21,7 +21,7 @@
   <a href="#核心亮点">核心亮點</a> ·
   <a href="#安装与使用指南">安裝配置</a> ·
   <a href="#常用-cli-命令速查">CLI 速查</a> ·
-  <a href="#全部-26-个-mcp-工具清单">26 個工具清單</a> ·
+  <a href="#全部-38-个-mcp-工具清单">38 個工具清單</a> ·
   <a href="#常见问题faq">常見問題</a>
 </p>
 
@@ -41,18 +41,20 @@
    > 「列出我本學期所有未交作業和截止時間，順便生成一份 DDL 提醒 `.ics`。」
 4. **上課沒聽懂，讓 AI 直接幫你讀老師上傳的課件與講義**
    > 「看看我修的這幾門課有哪些最新上傳的 PDF / PPTX / DOCX，挑重點總結一下。」
-5. **規劃選課、查成績或找老師答疑**
+5. **去圖書館借書或查教務處申請表格**
+   > 「幫我搜一下城大圖書館有沒有講計量經濟學的實體書、索書號在哪層，順便把教務處的緩考申請表連結發給我。」
+6. **規劃選課、查成績或找老師答疑**
    > 「查一下我目前的學分和累計 GPA，順便幫我找下某位老師這週的 Office Hours（課外輔導時間）。」
 
 ---
 
 ## 核心亮点
 
-- **三套校園系統統一打通**：同時覆蓋 **TronClass**（課程、作業、公告、通知、課件）、**URP 教務系統**（真實週課表、成績與 GPA、選課清單、教師 Office Hours、培養方案、學費賬單）與 **官方網站校曆 PDF**（全日制與夜間四學制）。
-- **原生適配微軟 SSO + Authenticator 二次驗證**：提供 `login-browser` 一鍵彈出 Edge / Chrome 登入窗口，自動同步 `tronclass.cityu.edu.mo` 與 `urp.cityu.edu.mo` 的多域名會話 Cookie，無需手動 F12 抓包。
-- **智能 URP 課表解析與 `.ics` 日曆導出**：直接讀取 URP 週課表，自動合併相鄰節次、標註「補課」與「停課」、自動跳過停課時段並保留澳門公眾假期標題，生成標準 RFC 5545（`Asia/Macau` 時區）日曆文件。
-- **無 Cookie 直連流式讀課件**：`read_course_file` 會流式下載並快取課程文件（7 天本地 TTL 快取），支援 **PDF**、**PPTX（含表格與演講者備忘錄）**、**DOCX** 與純文本分頁提取，方便 AI 精讀大型講義。
-- **v0.3.0 安全邊界加固**：加密會話憑據不落地明文、遠程 HTTP 模式強制 Bearer Token（>=16 位字元）驗證、導出 `.ics` 鎖定在工作目錄且默認不覆蓋已有文件、回傳數據預設脫敏學號與真實姓名等 PII。
+- **五大校園系統統一打通**：同時覆蓋 **TronClass**（課程、大綱、討論區、課堂、點名狀態、作業、公告、課件）、**URP 教務系統**（真實週課表、成績與 GPA、選課清單、教師 Office Hours、培養方案、學費賬單）、**圖書館系統**（Primo VE 館藏/索書號檢索、各校區開放時間、閉館公告）、**教務處網站**（選科指引公告與官方申請表格下載）與 **官方校曆 PDF**（免登入查詢）。
+- **原生適配微軟 SSO + Authenticator 二次驗證**：提供 `login-browser` 一鍵彈出 Edge / Chrome 登入窗口（支持 Windows / macOS `.app` / Linux），自動同步 `tronclass.cityu.edu.mo` 與 `urp.cityu.edu.mo` 多域名 Cookie。
+- **智能 URP 課表解析與 `.ics` 日曆導出**：直接讀取 URP 週課表，自動合併相鄰節次、標註「補課」與「停課」、跳過停課時段並保留澳門公眾假期標題，生成標準 RFC 5545（`Asia/Macau` 時區）`.ics`。
+- **無 Cookie 直連流式讀課件**：`read_course_file` 流式下載並快取課程文件（7 天 TTL 快取），支援 **PDF**、**PPTX（含表格與演講者備忘錄）**、**DOCX** 與純文本分頁提取。
+- **開箱分發與跨平台企業級加固**：提供 `uv.lock` 鎖版、GitHub Releases `.whl` + `SHA256SUMS.txt`、Docker / `docker-compose.yml`、線程安全原子鎖會話庫、遠端 Streamable HTTP 強制 Bearer 鑑權，以及全自動環境診斷 `doctor`。
 
 ---
 
@@ -62,11 +64,11 @@
   Claude Desktop / Cursor / Codex / Cherry Studio / Custom MCP Client
                     │  stdio (default)  /  Streamable HTTP (Bearer)
                     ▼
-          CityU-Tronclass-MCP (v0.3.0 · 26 Tools · Read-Only + .ics)
-            ├── Public Calendar ───► cityu.edu.mo (Official PDFs, 7d TTL Cache)
-            ├── TronClass Portal ──► tronclass.cityu.edu.mo + tcmedia (PPTX/PDF/DOCX)
-            ├── URP Academic ──────► urp.cityu.edu.mo (Timetable / GPA / Office Hours)
-            └── Local Vault ───────► Fernet (AES-128-CBC + HMAC) + OS Keyring
+          CityU-Tronclass-MCP (v0.4.0 · 38 Tools · Read-Only + .ics)
+            ├── Public Campus ─────► cityu.edu.mo (Calendars) · lib.cityu.edu.mo · Primo VE · registry.cityu.edu.mo
+            ├── TronClass Portal ──► tronclass.cityu.edu.mo + tcmedia (PPTX/PDF/DOCX/Discussions/Rollcalls)
+            ├── URP Academic ──────► urp.cityu.edu.mo (Timetable / GPA / Office Hours / Study Map / Tuition)
+            └── Local Vault ───────► Thread-Safe Atomic Fernet + OS Keyring
 ```
 
 ---
@@ -77,26 +79,49 @@
 
 把倉庫中的 [`install-prompt.txt`](install-prompt.txt) 內容發給你的編程 Agent（如 Claude Code、Codex、Cursor Agent），它會自動完成環境檢查、倉庫克隆、虛擬環境安裝與客戶端配置。
 
-### 方式二：手動安裝（推薦 3 分鐘完成）
+### 方式二：從 GitHub Releases 下載安裝（無需自己編譯）
 
-**環境要求**：Python `>= 3.11`，本機已安裝 Microsoft Edge 或 Google Chrome（用於完成微軟統一身份認證）。
+前往 [GitHub Releases](https://github.com/lychee61670-max/CityU-Tronclass-MCP/releases) 下載最新的 `.whl` 文件與 `SHA256SUMS.txt` 校驗後直接安裝：
 
-**Windows (PowerShell)**：
+```bash
+pip install cityu_tronclass_mcp-0.4.0-py3-none-any.whl
+```
+
+### 方式三：源碼 / `uv` 安裝（推薦開發或鎖定依賴版本）
+
+**環境要求**：Python `>= 3.11`，本機已安裝 Microsoft Edge / Google Chrome / Chromium（用於完成微軟統一身份認證）。
+
+使用 `uv`（倉庫已附帶 [`uv.lock`](uv.lock) 鎖定依賴版本）：
+
+```bash
+git clone https://github.com/lychee61670-max/CityU-Tronclass-MCP.git
+cd CityU-Tronclass-MCP
+uv sync
+```
+
+或使用標準 `venv`（**Windows PowerShell** / **macOS & Linux**）：
 
 ```powershell
+# Windows (PowerShell)
 git clone https://github.com/lychee61670-max/CityU-Tronclass-MCP.git
 cd CityU-Tronclass-MCP
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
 ```
 
-**macOS / Linux**：
-
 ```bash
+# macOS / Linux
 git clone https://github.com/lychee61670-max/CityU-Tronclass-MCP.git
 cd CityU-Tronclass-MCP
 python3 -m venv .venv
 ./.venv/bin/python -m pip install -e .
+```
+
+### 方式四：Docker 部署（遠端 Streamable HTTP 服務）
+
+```bash
+export CITYU_TRONCLASS_MCP_HTTP_TOKEN="replace-with-at-least-16-chars-token"
+docker compose up -d --build
 ```
 
 安裝完成後，建議先把可執行文件路徑或簡稱記下來（Windows 爲 `.\.venv\Scripts\cityu-tronclass-mcp.exe`，macOS/Linux 爲 `./.venv/bin/cityu-tronclass-mcp`）。下面示例均以 `cityu-tronclass-mcp` 代指該命令。
@@ -183,30 +208,48 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 | | `cityu-tronclass-mcp tutoring --keyword "..."` | 查詢授課教師 Office Hours（加 `--all` 可搜全校教師） |
 | | `cityu-tronclass-mcp study-map` | 查看個人培養方案 / 學習地圖完成狀態 |
 | | `cityu-tronclass-mcp tuition` | 查看 URP 學費賬單與已上傳收據記錄（唯讀） |
+| **圖書館與教務處** | `cityu-tronclass-mcp library search "python" --scope books` | 免登入檢索圖書館 Primo VE 館藏與索書號（`all`/`books`/`journals`/`multimedia`/`articles`） |
+| | `cityu-tronclass-mcp library hours` | 查詢各校區圖書館與學習共享空間開放時間 |
+| | `cityu-tronclass-mcp library notices --limit 10` | 列出圖書館最新開閉館公告；`library notice <id>` 讀詳情 |
+| | `cityu-tronclass-mcp registry notices --lang zh` | 免登入列出教務處公告；`registry notice <id>` 讀正文 |
+| | `cityu-tronclass-mcp registry forms --keyword "緩考"` | 免登入篩選並取得教務處官方表格下載連結 |
 | **服務與診斷** | `cityu-tronclass-mcp connect <client> [--apply]` | 生成或寫入 MCP 客戶端配置 |
+| | `cityu-tronclass-mcp doctor` | 檢查 Python、數據目錄、TLS 證書、本機瀏覽器與客戶端配置 |
+| | `cityu-tronclass-mcp check-update` | 檢查 GitHub Releases 是否有新版本 |
 | | `cityu-tronclass-mcp apps` | 列出澳門城大應用中心（:8082）脫敏入口清單 |
 | | `cityu-tronclass-mcp probe --out probe-report-sanitized.json` | 導出脫敏後的介面結構探測報告，用於排查接口變動 |
 
 ---
 
-## 全部 26 个 MCP 工具清单
+## 全部 38 个 MCP 工具清单
 
 以下工具均已在 `server.py` 註冊，AI 客戶端連接後會自動識別所有參數與描述：
 
-### 系統與公共校曆（3 個）
+### 系統與免登入公共資源（10 個）
 
 | 工具名稱 | 權限 / 來源 | 功能說明 |
 | :--- | :--- | :--- |
 | `get_capabilities` | 本地檢查 | 檢查本地加密會話狀態、可用工具清單與登錄指引（不透傳本機絕對路徑） |
 | `list_academic_calendars` | 公開校網 | 列出澳門城大官方最新校曆 PDF 連結（含全日制 `regular` 與夜間 `evening_4_term`） |
 | `read_academic_calendar` | 公開校網 | 流式下載並提取官方校曆 PDF 文字（7 天本地 TTL 快取，支持強制刷新） |
+| `search_library_catalog` | 圖書館 Primo VE | 免登入檢索圖書、期刊、多媒體與電子文章，返回索書號與在架狀態 |
+| `get_library_hours` | 圖書館官網 | 免登入讀取氹仔、金龍、保怡等校區圖書館與共享空間開放時間 |
+| `list_library_announcements` | 圖書館官網 | 免登入列出圖書館假期閉館與考試週延長開館通知 |
+| `read_library_announcement` | 圖書館官網 | 免登入讀取指定圖書館公告正文與閉館日期表 |
+| `list_registry_notices` | 教務處官網 | 免登入查詢教務處通知公告（支持 `zh`/`en`/`all` 與關鍵字檢索） |
+| `get_registry_notice_detail` | 教務處官網 | 免登入讀取指定教務處公告正文與內部附件連結 |
+| `list_registry_forms` | 教務處官網 | 免登入列出緩考、成績覆核、休退學、在學證明等官方表格下載連結 |
 
-### TronClass 學習空間（13 個）
+### TronClass 學習空間（18 個）
 
 | 工具名稱 | 來源 | 功能說明 |
 | :--- | :--- | :--- |
 | `list_semesters` | TronClass | 獲取當前帳號關聯的全部學期列表 |
 | `list_courses` | TronClass | 查詢正在進行、已結課或全部課程列表，支持按學期篩選 |
+| `get_course_detail` | TronClass | 獲取指定課程的詳細元數據、開結課時間與課程大綱 |
+| `list_course_instructors` | TronClass | 查詢指定課程授課教師列表（自動脫敏手機號等 PII） |
+| `list_course_discussions` | TronClass | 列出指定課程討論區的話題版塊分類 |
+| `list_course_classrooms` | TronClass | 列出指定課程的線下課堂安排清單 |
 | `get_course_modules` | TronClass | 獲取指定課程的章節模塊與教學大綱結構 |
 | `list_course_materials` | TronClass | 獲取課程內的教學活動與學習資料明細 |
 | `list_course_files` | TronClass | 扁平化列出課程全部可下載附件（`upload_id`、大小、類型、是否允許下載） |
@@ -216,6 +259,7 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 | `get_assignment_detail` | TronClass | 獲取單個作業的詳細要求、附件與個人提交狀態 |
 | `list_announcements` | TronClass | 讀取全校（`course_id=0`）或單門課程的公告通知 |
 | `list_notifications` | TronClass | 讀取 TronClass 系統消息提醒 |
+| `list_active_rollcalls` | TronClass | 查詢當前帳號進行中的課堂點名 / 雷達簽到狀態 |
 | `list_course_grades` | TronClass | 讀取單門課程在 TronClass 內的測驗與平時成績 |
 | `list_course_exams` | TronClass | 讀取單門課程在 TronClass 內的考試安排列表 |
 
@@ -269,6 +313,7 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 pip install -e ".[dev]"
 ruff check .
 pytest -q
+python scripts/build_release.py --verify-checksums --verify-install
 ```
 
 相關文檔：

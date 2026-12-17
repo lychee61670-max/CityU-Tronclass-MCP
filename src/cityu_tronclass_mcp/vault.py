@@ -7,6 +7,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,6 +22,18 @@ from .config import APP_NAME, BASE_URL, AppPaths, resolve_paths
 from .errors import AppError
 
 KEYRING_ACCOUNT = "vault-key"
+_LOCKS_GUARD = threading.Lock()
+_VAULT_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _get_vault_lock(data_dir: Path) -> threading.RLock:
+    resolved = data_dir.resolve()
+    with _LOCKS_GUARD:
+        lock = _VAULT_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.RLock()
+            _VAULT_LOCKS[resolved] = lock
+        return lock
 
 
 def mask_account(value: str) -> str:
@@ -58,6 +73,7 @@ class SessionVault:
 
     def __init__(self, paths: AppPaths | None = None) -> None:
         self.paths = paths or resolve_paths()
+        self._lock = _get_vault_lock(self.paths.data_dir)
 
     @property
     def _meta_file(self) -> Path:
@@ -80,14 +96,24 @@ class SessionVault:
         except Exception:
             return ""
 
-    def _write_key_backend(self, backend: str) -> None:
+    def _atomic_write_bytes(self, target: Path, data: bytes) -> None:
         self.paths.data_dir.mkdir(parents=True, exist_ok=True)
         self._restrict_path_permissions(self.paths.data_dir)
-        self._meta_file.write_text(
-            json.dumps({"key_backend": backend}, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        self._restrict_path_permissions(self._meta_file)
+        fd, tmp_name = tempfile.mkstemp(prefix=".vault_", suffix=".tmp", dir=str(self.paths.data_dir))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            self._restrict_path_permissions(tmp_path)
+            os.replace(tmp_path, target)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _write_key_backend(self, backend: str) -> None:
+        payload = (json.dumps({"key_backend": backend}, ensure_ascii=False) + "\n").encode("utf-8")
+        self._atomic_write_bytes(self._meta_file, payload)
 
     def _load_or_create_key(self) -> bytes:
         pinned = self._read_key_backend()
@@ -150,10 +176,7 @@ class SessionVault:
                 return raw
 
         generated_bytes = Fernet.generate_key()
-        self.paths.data_dir.mkdir(parents=True, exist_ok=True)
-        self._restrict_path_permissions(self.paths.data_dir)
-        key_file.write_bytes(generated_bytes)
-        self._restrict_path_permissions(key_file)
+        self._atomic_write_bytes(key_file, generated_bytes)
         self._write_key_backend("fallback_file")
         return generated_bytes
 
@@ -210,49 +233,59 @@ class SessionVault:
             os.chmod(path, 0o700 if path.is_dir() else 0o600)
 
     def save(self, record: SessionRecord) -> None:
-        key = self._load_or_create_key()
-        fernet = Fernet(key)
-        encrypted = fernet.encrypt(record.model_dump_json().encode("utf-8"))
-        self.paths.data_dir.mkdir(parents=True, exist_ok=True)
-        self._restrict_path_permissions(self.paths.data_dir)
-        tmp_path = self.paths.data_dir / ".session.enc.tmp"
-        tmp_path.write_bytes(encrypted)
-        self._restrict_path_permissions(tmp_path)
-        os.replace(tmp_path, self.paths.session_file)
+        with self._lock:
+            key = self._load_or_create_key()
+            fernet = Fernet(key)
+            encrypted = fernet.encrypt(record.model_dump_json().encode("utf-8"))
+            self._atomic_write_bytes(self.paths.session_file, encrypted)
 
     def load(self) -> SessionRecord | None:
-        session_file = self.paths.session_file
-        if not session_file.exists():
-            return None
-        key = self._get_existing_key()
-        if not key:
-            raise AppError(
-                "vault_key_missing",
-                "找到本地會話檔案，但無法讀取加密金鑰。",
-                hint="請執行 `cityu-tronclass-mcp logout` 後重新登入。",
-            )
-        try:
-            decrypted = Fernet(key).decrypt(session_file.read_bytes())
-            return SessionRecord.model_validate_json(decrypted.decode("utf-8"))
-        except InvalidToken as exc:
-            raise AppError(
-                "vault_corrupted",
-                "本地加密會話已損壞或金鑰不匹配。",
-                hint="請執行 `cityu-tronclass-mcp logout` 清除會話後重新登入。",
-            ) from exc
+        with self._lock:
+            session_file = self.paths.session_file
+            if not session_file.exists():
+                return None
+            key = self._get_existing_key()
+            if not key:
+                raise AppError(
+                    "vault_key_missing",
+                    "找到本地會話檔案，但無法讀取加密金鑰。",
+                    hint="請執行 `cityu-tronclass-mcp logout` 後重新登入。",
+                )
+            try:
+                decrypted = Fernet(key).decrypt(session_file.read_bytes())
+                return SessionRecord.model_validate_json(decrypted.decode("utf-8"))
+            except InvalidToken as exc:
+                raise AppError(
+                    "vault_corrupted",
+                    "本地加密會話已損壞或金鑰不匹配。",
+                    hint="請執行 `cityu-tronclass-mcp logout` 清除會話後重新登入。",
+                ) from exc
+
+    def update_cookies(self, updater: Callable[[SessionRecord], SessionRecord | None]) -> bool:
+        """Atomically update persisted cookies under the vault lock."""
+        with self._lock:
+            current = self.load()
+            if current is None:
+                return False
+            updated = updater(current)
+            if updated is None:
+                return False
+            self.save(updated)
+            return True
 
     def clear(self) -> bool:
-        removed = False
-        for path in (self.paths.session_file, self.paths.fallback_key_file, self._meta_file):
-            if path.exists():
-                path.unlink()
-                removed = True
-        if not self._keyring_disabled():
-            with contextlib.suppress(Exception):
-                if keyring.get_password(APP_NAME, KEYRING_ACCOUNT) is not None:
-                    keyring.delete_password(APP_NAME, KEYRING_ACCOUNT)
+        with self._lock:
+            removed = False
+            for path in (self.paths.session_file, self.paths.fallback_key_file, self._meta_file):
+                if path.exists():
+                    path.unlink()
                     removed = True
-        return removed
+            if not self._keyring_disabled():
+                with contextlib.suppress(Exception):
+                    if keyring.get_password(APP_NAME, KEYRING_ACCOUNT) is not None:
+                        keyring.delete_password(APP_NAME, KEYRING_ACCOUNT)
+                        removed = True
+            return removed
 
     def status(self, *, include_local_path: bool = False) -> dict[str, Any]:
         backend = self._read_key_backend() or None

@@ -177,12 +177,8 @@ def stream_download_verified(
 
 def persist_cookie_jar_updates(vault: SessionVault, record: SessionRecord, jar: Any) -> None:
     """Merge refreshed allowlisted cookies from an httpx CookieJar back into SessionVault."""
-    merged: dict[tuple[str, str, str], StoredCookie] = {
-        (c.name, c.domain, c.path): c for c in record.cookies
-    }
     now = time.time()
-    changed = False
-
+    updates: list[StoredCookie] = []
     for cookie in jar:
         domain = (cookie.domain or "").lstrip(".").lower()
         if domain not in ALLOWED_AUTH_HOSTS:
@@ -192,21 +188,38 @@ def persist_cookie_jar_updates(vault: SessionVault, record: SessionRecord, jar: 
         exp = int(cookie.expires) if cookie.expires is not None else None
         if exp is not None and exp <= now:
             continue
-        key = (cookie.name, cookie.domain or TRONCLASS_HOST, cookie.path or "/")
-        existing = merged.get(key)
-        if existing is None or existing.value != cookie.value or existing.expires != exp:
-            merged[key] = StoredCookie(
+        updates.append(
+            StoredCookie(
                 name=cookie.name,
                 value=cookie.value,
-                domain=key[1],
-                path=key[2],
+                domain=cookie.domain or TRONCLASS_HOST,
+                path=cookie.path or "/",
                 expires=exp,
             )
-            changed = True
+        )
 
-    if changed:
-        updated = record.model_copy(update={"cookies": list(merged.values())})
-        vault.save(updated)
+    if not updates:
+        return
+
+    def _merge(latest: SessionRecord) -> SessionRecord | None:
+        merged: dict[tuple[str, str, str], StoredCookie] = {
+            (c.name, c.domain, c.path): c for c in latest.cookies
+        }
+        changed = False
+        for upd in updates:
+            key = (upd.name, upd.domain, upd.path)
+            existing = merged.get(key)
+            if existing is None or existing.value != upd.value or existing.expires != upd.expires:
+                merged[key] = upd
+                changed = True
+        if not changed:
+            return None
+        return latest.model_copy(update={"cookies": list(merged.values())})
+
+    if not vault.update_cookies(_merge):
+        merged_fallback = _merge(record)
+        if merged_fallback is not None and not vault.paths.session_file.exists():
+            vault.save(merged_fallback)
 
 
 def build_valid_cookies(record: SessionRecord) -> httpx.Cookies:

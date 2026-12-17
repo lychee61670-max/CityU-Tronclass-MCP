@@ -66,7 +66,9 @@ def _client_config_path(client: str) -> Path | None:
             return appdata / "Claude" / "claude_desktop_config.json"
         if sys.platform == "darwin":
             return home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
-        return home / ".config" / "Claude" / "claude_desktop_config.json"
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        cfg_root = Path(xdg_cfg).expanduser() if xdg_cfg else (home / ".config")
+        return cfg_root / "Claude" / "claude_desktop_config.json"
     if client == "cursor":
         return home / ".cursor" / "mcp.json"
     if client == "codex":

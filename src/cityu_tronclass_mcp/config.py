@@ -24,6 +24,21 @@ ALLOWED_MEDIA_HOSTS = frozenset({TRONCLASS_HOST, MEDIA_HOST})
 ACADEMIC_CALENDAR_INDEX_URL = "https://cityu.edu.mo/zh-hant/%e5%a4%a7%e5%ad%b8%e6%a0%a1%e6%9b%86/"
 ALLOWED_CALENDAR_HOSTS = frozenset({"cityu.edu.mo", "www.cityu.edu.mo", "cityu.mo", "www.cityu.mo"})
 
+PRIMO_HOST = "cityumo.primo.exlibrisgroup.com"
+PRIMO_VID = "853CUM_INST:cityu"
+LIBRARY_HOST = "lib.cityu.edu.mo"
+LIBRARY_HOURS_URL = "https://lib.cityu.edu.mo/services/openinghours1.html"
+LIBRARY_ANNOUNCEMENTS_URL = "https://lib.cityu.edu.mo/announcement.html"
+ALLOWED_LIBRARY_HOSTS = frozenset({PRIMO_HOST, LIBRARY_HOST})
+
+REGISTRY_HOST = "registry.cityu.edu.mo"
+REGISTRY_API_BASE = "https://registry.cityu.edu.mo/wp-json/wp/v2"
+REGISTRY_FORMS_URL = "https://registry.cityu.edu.mo/%e8%b3%87%e6%96%99-%e8%a1%a8%e6%a0%bc%e4%b8%8b%e8%bc%89/"
+ALLOWED_REGISTRY_HOSTS = frozenset({REGISTRY_HOST})
+
+GITHUB_REPO = "lychee61670-max/CityU-Tronclass-MCP"
+ALLOWED_UPDATE_HOSTS = frozenset({"api.github.com"})
+
 DEFAULT_TIMEZONE = "Asia/Macau"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -72,5 +87,8 @@ def resolve_paths() -> AppPaths:
 
 
 def build_ssl_context() -> ssl.SSLContext:
-    """Use the OS certificate store via truststore for university/intermediate CAs."""
-    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    """Use the OS certificate store via truststore, falling back to OpenSSL defaults."""
+    try:
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except (OSError, RuntimeError):
+        return ssl.create_default_context()

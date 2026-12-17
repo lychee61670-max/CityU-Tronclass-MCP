@@ -21,8 +21,19 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "get_capabilities",
         "list_academic_calendars",
         "read_academic_calendar",
+        "search_library_catalog",
+        "get_library_hours",
+        "list_library_announcements",
+        "read_library_announcement",
+        "list_registry_notices",
+        "get_registry_notice_detail",
+        "list_registry_forms",
         "list_semesters",
         "list_courses",
+        "get_course_detail",
+        "list_course_instructors",
+        "list_course_discussions",
+        "list_course_classrooms",
         "get_course_modules",
         "list_course_materials",
         "list_course_files",
@@ -32,6 +43,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "get_assignment_detail",
         "list_announcements",
         "list_notifications",
+        "list_active_rollcalls",
         "list_course_grades",
         "list_course_exams",
         "list_campus_apps",
@@ -45,8 +57,8 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "export_todos_to_ics",
         "export_timetable_to_ics",
     }
-    assert expected.issubset(by_name.keys())
-    assert len(by_name) == len(expected)
+    assert expected == set(by_name.keys())
+    assert len(by_name) == 38
 
     for export_tool in ("export_my_timetable_to_ics", "export_todos_to_ics", "export_timetable_to_ics"):
         ann = by_name[export_tool].annotations
@@ -61,10 +73,17 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
     assert res.structured_content["ok"] is False
     assert res.structured_content["error"]["code"] == "not_authenticated"
 
-    # get_capabilities must not leak local filesystem paths
+    # get_capabilities must list all 38 tools cleanly and must not leak local filesystem paths
     cap = asyncio.run(server.call_tool("get_capabilities", {}))
     assert cap.is_error is False
-    assert "session_file" not in (cap.structured_content or {}).get("auth", {})
+    cap_data = cap.structured_content or {}
+    assert "session_file" not in cap_data.get("auth", {})
+    enumerated = (
+        {"get_capabilities"}
+        | set(cap_data.get("public_tools", []))
+        | set(cap_data.get("authenticated_tools", []))
+    )
+    assert enumerated == expected
 
 
 def test_connect_client_preserves_existing_servers_and_codex_toml(tmp_path: Path) -> None:

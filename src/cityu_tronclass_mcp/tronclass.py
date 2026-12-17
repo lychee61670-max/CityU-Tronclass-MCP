@@ -401,3 +401,59 @@ class TronClassClient:
             "count": len(exams),
             "exams": _scrub_sensitive_fields(exams),
         }
+
+    def list_course_instructors(self, course_id: int) -> dict[str, Any]:
+        data, source_url = self.http.get_json(f"/api/courses/{course_id}/instructors")
+        payload = _ensure_dict(data, "授課教師")
+        instructors = payload.get("instructors")
+        if not isinstance(instructors, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 授課教師缺少 instructors 陣列。")
+        return {
+            "ok": True,
+            "source_url": source_url,
+            "fetched_at": _now_iso(),
+            "count": len(instructors),
+            "instructors": _scrub_sensitive_fields(instructors),
+        }
+
+    def list_course_discussions(self, course_id: int) -> dict[str, Any]:
+        data, source_url = self.http.get_json(f"/api/courses/{course_id}/topic-categories")
+        payload = _ensure_dict(data, "課程討論區")
+        categories = payload.get("topic_categories")
+        if not isinstance(categories, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 討論區缺少 topic_categories 陣列。")
+        return {
+            "ok": True,
+            "source_url": source_url,
+            "fetched_at": _now_iso(),
+            "count": len(categories),
+            "topic_categories": _scrub_sensitive_fields(categories),
+        }
+
+    def list_course_classrooms(self, course_id: int) -> dict[str, Any]:
+        data, source_url = self.http.get_json(f"/api/courses/{course_id}/classroom-list")
+        payload = _ensure_dict(data, "課程線下課堂")
+        classrooms = payload.get("classrooms")
+        if not isinstance(classrooms, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 課堂列表缺少 classrooms 陣列。")
+        return {
+            "ok": True,
+            "source_url": source_url,
+            "fetched_at": _now_iso(),
+            "count": len(classrooms),
+            "classrooms": _scrub_sensitive_fields(classrooms),
+        }
+
+    def list_active_rollcalls(self) -> dict[str, Any]:
+        data, source_url = self.http.get_json("/api/radar/rollcalls")
+        payload = _ensure_dict(data, "進行中點名")
+        rollcalls = payload.get("rollcalls")
+        if not isinstance(rollcalls, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 點名列表缺少 rollcalls 陣列。")
+        return {
+            "ok": True,
+            "source_url": source_url,
+            "fetched_at": _now_iso(),
+            "count": len(rollcalls),
+            "rollcalls": _scrub_sensitive_fields(rollcalls),
+        }

@@ -37,10 +37,14 @@ logger = logging.getLogger(__name__)
 
 
 def find_system_browser(override: str = "") -> Path:
-    """Locate Microsoft Edge or Google Chrome on the user's machine."""
+    """Locate Microsoft Edge, Google Chrome, Chromium, or Brave on the user's machine."""
     explicit = (override or os.environ.get("CITYU_TRONCLASS_MCP_BROWSER", "")).strip()
     if explicit:
         path = Path(explicit).expanduser()
+        if sys.platform == "darwin" and path.is_dir() and path.suffix == ".app":
+            bundled = path / "Contents" / "MacOS" / path.stem
+            if bundled.is_file():
+                return bundled
         if path.is_file():
             return path
         raise AppError("browser_not_found", f"指定的瀏覽器路徑不存在：{explicit}")
@@ -62,14 +66,24 @@ def find_system_browser(override: str = "") -> Path:
                 ]
             )
     elif sys.platform == "darwin":
-        candidates.extend(
-            [
-                Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
-                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-            ]
-        )
+        for app_dir in (Path("/Applications"), Path.home() / "Applications"):
+            candidates.extend(
+                [
+                    app_dir / "Microsoft Edge.app" / "Contents" / "MacOS" / "Microsoft Edge",
+                    app_dir / "Google Chrome.app" / "Contents" / "MacOS" / "Google Chrome",
+                    app_dir / "Chromium.app" / "Contents" / "MacOS" / "Chromium",
+                    app_dir / "Brave Browser.app" / "Contents" / "MacOS" / "Brave Browser",
+                ]
+            )
     else:
-        for exe in ("microsoft-edge", "microsoft-edge-stable", "google-chrome", "chromium", "chromium-browser"):
+        for exe in (
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+            "brave-browser",
+        ):
             found = shutil.which(exe)
             if found:
                 candidates.append(Path(found))
@@ -202,9 +216,12 @@ def _terminate_browser_tree(proc: subprocess.Popen[bytes] | None) -> None:
                 timeout=8,
             )
     else:
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
             proc.wait(timeout=3)
+        if proc.poll() is None and hasattr(signal, "SIGKILL"):
+            with contextlib.suppress(OSError):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     if proc.poll() is None:
         with contextlib.suppress(OSError):
             proc.kill()

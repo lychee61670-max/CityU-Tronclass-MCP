@@ -11,6 +11,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 from . import __version__
+from . import library_public as _library
+from . import registry_public as _registry
 from .calendar_public import fetch_calendar_index, read_calendar_pdf
 from .config import DEFAULT_TIMEZONE, AppPaths, resolve_paths
 from .errors import AppError
@@ -116,11 +118,22 @@ def build_server(
             "public_tools": [
                 "list_academic_calendars",
                 "read_academic_calendar",
+                "search_library_catalog",
+                "get_library_hours",
+                "list_library_announcements",
+                "read_library_announcement",
+                "list_registry_notices",
+                "get_registry_notice_detail",
+                "list_registry_forms",
                 "export_timetable_to_ics",
             ],
             "authenticated_tools": [
                 "list_semesters",
                 "list_courses",
+                "get_course_detail",
+                "list_course_instructors",
+                "list_course_discussions",
+                "list_course_classrooms",
                 "get_course_modules",
                 "list_course_materials",
                 "list_course_files",
@@ -130,6 +143,7 @@ def build_server(
                 "get_assignment_detail",
                 "list_announcements",
                 "list_notifications",
+                "list_active_rollcalls",
                 "list_course_grades",
                 "list_course_exams",
                 "list_campus_apps",
@@ -248,6 +262,76 @@ def build_server(
     def list_course_exams(course_id: int) -> dict[str, Any]:
         """查詢指定課程在 TronClass 內的考試清單（需先登入）。"""
         return tc.list_course_exams(course_id)
+
+    @tool(read=True, world=True)
+    def get_course_detail(course_id: int) -> dict[str, Any]:
+        """查詢指定 TronClass 課程的詳細資訊與課程大綱（需先登入）。"""
+        return tc.get_course(course_id)
+
+    @tool(read=True, world=True)
+    def list_course_instructors(course_id: int) -> dict[str, Any]:
+        """查詢指定 TronClass 課程的授課教師清單（自動脫敏手機等 PII，需先登入）。"""
+        return tc.list_course_instructors(course_id)
+
+    @tool(read=True, world=True)
+    def list_course_discussions(course_id: int) -> dict[str, Any]:
+        """列出指定 TronClass 課程的討論區版塊分類（需先登入）。"""
+        return tc.list_course_discussions(course_id)
+
+    @tool(read=True, world=True)
+    def list_course_classrooms(course_id: int) -> dict[str, Any]:
+        """列出指定 TronClass 課程的線下課堂清單（需先登入）。"""
+        return tc.list_course_classrooms(course_id)
+
+    @tool(read=True, world=True)
+    def list_active_rollcalls() -> dict[str, Any]:
+        """查看 TronClass 目前進行中的雷達點名／簽到活動（需先登入）。"""
+        return tc.list_active_rollcalls()
+
+    @tool(read=True, world=True)
+    def search_library_catalog(
+        query: str,
+        scope: str = "all",
+        limit: int = 10,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """免登入搜尋澳門城市大學圖書館（Primo VE）館藏、圖書索書號、期刊與電子資源。scope 可選 all / books / journals / multimedia / articles。"""
+        return _library.search_library_catalog(query, scope=scope, limit=limit, offset=offset)
+
+    @tool(read=True, world=True)
+    def get_library_hours() -> dict[str, Any]:
+        """免登入查詢澳門城市大學各校區圖書館與學習共享空間開放時間。"""
+        return _library.get_library_hours()
+
+    @tool(read=True, world=True)
+    def list_library_announcements(limit: int = 10) -> dict[str, Any]:
+        """免登入列出澳門城市大學圖書館最新通知公告（含公眾假期閉館與考試週延長開館）。"""
+        return _library.list_library_announcements(limit=limit)
+
+    @tool(read=True, world=True)
+    def read_library_announcement(announcement_id: int) -> dict[str, Any]:
+        """免登入讀取指定編號的圖書館通知公告正文與閉館日期表。"""
+        return _library.read_library_announcement(announcement_id)
+
+    @tool(read=True, world=True)
+    def list_registry_notices(
+        keyword: str = "",
+        language: str = "zh",
+        page: int = 1,
+        page_size: int = 10,
+    ) -> dict[str, Any]:
+        """免登入查詢澳門城市大學教務處（Registry）最新公告，如選科指引、電子證書通知等。language 可選 zh / en / all。"""
+        return _registry.list_registry_notices(keyword=keyword, language=language, page=page, page_size=page_size)
+
+    @tool(read=True, world=True)
+    def get_registry_notice_detail(post_id: int) -> dict[str, Any]:
+        """免登入讀取教務處指定公告的正文內容與附件連結。"""
+        return _registry.get_registry_notice_detail(post_id)
+
+    @tool(read=True, world=True)
+    def list_registry_forms(keyword: str = "") -> dict[str, Any]:
+        """免登入列出澳門城市大學教務處官方申請表格（如緩考、成績覆核、休學、在學證明申請表等）。"""
+        return _registry.list_registry_forms(keyword=keyword)
 
     @tool(read=True, world=True)
     def list_campus_apps() -> dict[str, Any]:

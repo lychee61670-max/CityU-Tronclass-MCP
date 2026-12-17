@@ -329,6 +329,9 @@ def build_sessions_ics(
 def get_allowed_export_roots() -> list[Path]:
     """Return resolved directory subtrees where MCP .ics exports are permitted."""
     roots: list[Path] = [Path.cwd().resolve(), (Path.home() / "Downloads").resolve()]
+    xdg_dl = os.environ.get("XDG_DOWNLOAD_DIR", "").strip()
+    if xdg_dl:
+        roots.append(Path(xdg_dl).expanduser().resolve())
     extra = os.environ.get("CITYU_TRONCLASS_MCP_EXPORT_DIR", "").strip()
     if extra:
         roots.append(Path(extra).expanduser().resolve())
