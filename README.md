@@ -220,7 +220,7 @@ cityu-tronclass-mcp read-file <upload_id>
 
 ---
 
-## 🛠 Development & Acknowledgments
+## 🛠 Development & Docs
 
 ```powershell
 pip install -e ".[dev]"
@@ -228,7 +228,6 @@ pytest -q
 ruff check .
 ```
 
-- 靈感啟發自 [0error0warning/stu-mcp](https://github.com/0error0warning/stu-mcp)
 - 相關文件：[SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [skills/cityu-tronclass/SKILL.md](skills/cityu-tronclass/SKILL.md)
 
 <div align="center">
