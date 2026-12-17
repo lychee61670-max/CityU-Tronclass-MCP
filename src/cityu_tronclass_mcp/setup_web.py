@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import secrets
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
 from .auth import KeycloakCasAuth
 from .browser_login import login_via_browser
@@ -17,6 +18,38 @@ from .errors import AppError
 from .http_client import TronClassHttpClient
 from .tronclass import TronClassClient
 from .vault import SessionVault
+
+logger = logging.getLogger(__name__)
+
+
+def _validate_local_headers(
+    host_header: str,
+    origin_header: str,
+    *,
+    expected_port: int,
+    require_origin_match: bool = False,
+) -> bool:
+    """Validate Host and Origin headers to mitigate DNS rebinding and cross-site POSTs."""
+    host = host_header.strip().lower()
+    allowed_hosts = {
+        f"127.0.0.1:{expected_port}",
+        f"localhost:{expected_port}",
+        "127.0.0.1",
+        "localhost",
+    }
+    if host not in allowed_hosts:
+        return False
+
+    origin = origin_header.strip().lower()
+    if origin:
+        parsed = urlparse(origin)
+        if parsed.scheme != "http" or (parsed.hostname or "") not in {"127.0.0.1", "localhost"}:
+            return False
+        if parsed.port is not None and parsed.port != expected_port:
+            return False
+    elif require_origin_match:
+        return True
+    return True
 
 
 def _render_page(*, csrf_token: str, status: dict[str, Any]) -> str:
@@ -90,7 +123,7 @@ def _render_page(*, csrf_token: str, status: dict[str, Any]) -> str:
       </div>
       <div class="row">
         <button type="button" class="secondary" onclick="verifySession()">測試目前會話</button>
-        <button type="button" class="danger" onclick="logoutSession()">清除本地會話</button>
+        <button type="button" class="danger" onclick="logoutSession()">清除本地會話與金鑰</button>
       </div>
       <div id="global-msg" class="msg"></div>
     </div>
@@ -196,7 +229,7 @@ def _render_page(*, csrf_token: str, status: dict[str, Any]) -> str:
     }}
     async function logoutSession() {{
       const res = await postForm("/api/logout", {{}});
-      showMsg("global-msg", res.ok, "已清除本地加密會話。");
+      showMsg("global-msg", res.ok, "已清除本地加密會話與金鑰。");
       if (res.status) refreshMeta(res.status);
     }}
   </script>
@@ -230,10 +263,21 @@ def run_setup_server(
             self.wfile.write(raw)
 
         def do_GET(self) -> None:  # noqa: N802
+            expected_port = int(self.server.server_address[1])
+            if not _validate_local_headers(
+                self.headers.get("Host", ""),
+                self.headers.get("Origin", ""),
+                expected_port=expected_port,
+            ):
+                self.send_error(HTTPStatus.FORBIDDEN, "Disallowed Host or Origin")
+                return
             if self.path != "/":
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
-            body = _render_page(csrf_token=csrf_token, status=session_vault.status()).encode("utf-8")
+            body = _render_page(
+                csrf_token=csrf_token,
+                status=session_vault.status(include_local_path=False),
+            ).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -242,13 +286,32 @@ def run_setup_server(
             self.wfile.write(body)
 
         def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length") or "0")
+            expected_port = int(self.server.server_address[1])
+            if not _validate_local_headers(
+                self.headers.get("Host", ""),
+                self.headers.get("Origin", ""),
+                expected_port=expected_port,
+                require_origin_match=True,
+            ):
+                self._send_json({"ok": False, "error": {"message": "Disallowed Host or Origin"}}, code=403)
+                return
+
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._send_json({"ok": False, "error": {"message": "Invalid Content-Length"}}, code=400)
+                return
+            if length < 0:
+                self._send_json({"ok": False, "error": {"message": "Invalid Content-Length"}}, code=400)
+                return
             if length > 65536:
                 self._send_json({"ok": False, "error": {"message": "Request too large"}}, code=413)
                 return
+
             raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
             form = {k: v[0] for k, v in parse_qs(raw_body, keep_blank_values=True).items()}
-            if form.get("csrf_token") != csrf_token:
+            if not secrets.compare_digest(form.get("csrf_token", ""), csrf_token):
                 self._send_json({"ok": False, "error": {"message": "CSRF token 無效，請重新整理頁面。"}}, code=403)
                 return
 
@@ -256,17 +319,17 @@ def run_setup_server(
                 if self.path == "/api/login-browser":
                     record = login_via_browser()
                     session_vault.save(record)
-                    self._send_json({"ok": True, "status": session_vault.status()})
+                    self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
                     return
                 if self.path == "/api/login":
                     record = cas_auth.login_with_password(form.get("username", ""), form.get("password", ""))
                     session_vault.save(record)
-                    self._send_json({"ok": True, "status": session_vault.status()})
+                    self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
                     return
                 if self.path == "/api/import-cookie":
                     record = cas_auth.import_cookie_header(form.get("cookie_header", ""), verify=True)
                     session_vault.save(record)
-                    self._send_json({"ok": True, "status": session_vault.status()})
+                    self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
                     return
                 if self.path == "/api/verify":
                     client = TronClassClient(TronClassHttpClient(session_vault))
@@ -275,17 +338,30 @@ def run_setup_server(
                         {
                             "ok": True,
                             "semester_count": semesters["count"],
-                            "status": session_vault.status(),
+                            "status": session_vault.status(include_local_path=False),
                         }
                     )
                     return
                 if self.path == "/api/logout":
                     session_vault.clear()
-                    self._send_json({"ok": True, "status": session_vault.status()})
+                    self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
                     return
                 self._send_json({"ok": False, "error": {"message": "Unknown endpoint"}}, code=404)
             except AppError as exc:
-                self._send_json({**exc.to_result(), "status": session_vault.status()}, code=400)
+                self._send_json(
+                    {**exc.to_result(), "status": session_vault.status(include_local_path=False)},
+                    code=400,
+                )
+            except Exception as exc:
+                logger.warning("Setup endpoint %s failed unexpectedly: %s", self.path, type(exc).__name__)
+                self._send_json(
+                    {
+                        "ok": False,
+                        "error": {"code": "internal_error", "message": "操作失敗，請查看終端日誌或重試。"},
+                        "status": session_vault.status(include_local_path=False),
+                    },
+                    code=500,
+                )
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     actual_port = server.server_address[1]

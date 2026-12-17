@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
 from .errors import AppError
 
 SUPPORTED_CLIENTS = ("claude-desktop", "cursor", "codex", "cherry-studio", "generic")
+AUTO_APPLY_CLIENTS = frozenset({"claude-desktop", "cursor", "codex"})
+CODEX_SECTION_RE = re.compile(
+    r"(?ms)^\[mcp_servers\.cityu-tronclass\]\s*\n.*?(?=^\[|\Z)"
+)
 
 
 def _resolve_server_command() -> tuple[str, list[str]]:
@@ -21,7 +27,7 @@ def _resolve_server_command() -> tuple[str, list[str]]:
     return sys.executable, ["-m", "cityu_tronclass_mcp", "serve"]
 
 
-def build_client_snippet(client: str, *, use_uvx: bool = False) -> dict[str, Any]:
+def build_client_snippet(client: str) -> dict[str, Any]:
     """Return an MCP configuration snippet tailored to the given client."""
     if client not in SUPPORTED_CLIENTS:
         raise AppError(
@@ -30,16 +36,17 @@ def build_client_snippet(client: str, *, use_uvx: bool = False) -> dict[str, Any
             details={"supported_clients": list(SUPPORTED_CLIENTS)},
         )
 
-    if use_uvx:
-        command = "uvx"
-        args = ["cityu-tronclass-mcp", "serve"]
-    else:
-        command, args = _resolve_server_command()
-
+    command, args = _resolve_server_command()
     entry = {
         "command": command,
         "args": args,
     }
+    # JSON string literals are valid TOML basic strings and safely escape Windows backslashes.
+    codex_toml = (
+        "[mcp_servers.cityu-tronclass]\n"
+        f"command = {json.dumps(command)}\n"
+        f"args = {json.dumps(args)}\n"
+    )
     return {
         "client": client,
         "config": {
@@ -47,11 +54,7 @@ def build_client_snippet(client: str, *, use_uvx: bool = False) -> dict[str, Any
                 "cityu-tronclass": entry,
             }
         },
-        "codex_toml": (
-            "[mcp_servers.cityu-tronclass]\n"
-            f'command = "{command}"\n'
-            f"args = {json.dumps(args)}\n"
-        ),
+        "codex_toml": codex_toml,
     }
 
 
@@ -66,23 +69,52 @@ def _client_config_path(client: str) -> Path | None:
         return home / ".config" / "Claude" / "claude_desktop_config.json"
     if client == "cursor":
         return home / ".cursor" / "mcp.json"
+    if client == "codex":
+        return home / ".codex" / "config.toml"
     return None
+
+
+def _apply_codex_toml(target: Path, section_toml: str) -> None:
+    existing_text = target.read_text(encoding="utf-8") if target.exists() else ""
+    if existing_text.strip():
+        try:
+            tomllib.loads(existing_text)
+        except tomllib.TOMLDecodeError as exc:
+            raise AppError(
+                "invalid_client_config",
+                f"現有 Codex 設定檔不是合法的 TOML：{target}",
+            ) from exc
+
+    if CODEX_SECTION_RE.search(existing_text):
+        updated = CODEX_SECTION_RE.sub(section_toml + "\n", existing_text, count=1)
+    else:
+        sep = "\n\n" if existing_text.strip() else ""
+        updated = f"{existing_text.rstrip()}{sep}{section_toml}"
+
+    try:
+        tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise AppError("invalid_client_config", f"產生的 Codex TOML 驗證失敗：{exc}") from exc
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(updated, encoding="utf-8")
 
 
 def connect_client(
     client: str,
     *,
     apply: bool = False,
-    use_uvx: bool = False,
     config_path_override: Path | None = None,
 ) -> dict[str, Any]:
-    """Preview or safely merge CityU-Tronclass-MCP into a JSON client config."""
-    snippet = build_client_snippet(client, use_uvx=use_uvx)
+    """Preview or safely merge CityU-Tronclass-MCP into a client config."""
+    snippet = build_client_snippet(client)
     target = config_path_override or _client_config_path(client)
+    supports_apply = client in AUTO_APPLY_CLIENTS
 
     result: dict[str, Any] = {
         "ok": True,
         "client": client,
+        "supports_apply": supports_apply,
         "applied": False,
         "target_path": str(target) if target else None,
         "snippet": snippet["config"],
@@ -93,12 +125,17 @@ def connect_client(
     if not apply:
         return result
 
-    if target is None:
+    if not supports_apply or target is None:
         raise AppError(
             "manual_apply_required",
-            f"`{client}` 目前僅支援輸出設定片段，請手動貼入客戶端設定。",
-            details={"snippet": snippet["config"], "codex_toml": snippet.get("codex_toml", "")},
+            f"`{client}` 僅支援預覽設定片段，不支援 `--apply` 自動寫入，請手動複製 snippet 貼入客戶端設定。",
+            details={"snippet": snippet["config"]},
         )
+
+    if client == "codex":
+        _apply_codex_toml(target, snippet["codex_toml"])
+        result["applied"] = True
+        return result
 
     existing: dict[str, Any] = {}
     if target.exists():

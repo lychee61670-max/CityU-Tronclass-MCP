@@ -14,7 +14,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/lychee61670-max/CityU-Tronclass-MCP/ci.yml?branch=main&style=flat-square&color=27272a&labelColor=09090b&label=build)](https://github.com/lychee61670-max/CityU-Tronclass-MCP/actions/workflows/ci.yml)
 
-`v0.2.0` · `Python 3.11+` · `MCP 2.3` · `26 Tools` · `MIT`
+`v0.3.0` · `Python 3.11+` · `MCP 2.3` · `26 Tools` · `MIT`
 
 </div>
 
@@ -85,10 +85,11 @@ pip install -e .
 cityu-tronclass-mcp login-browser
 ```
 
-寫入 AI 客戶端設定（預覽或安全合併，保留其他已有 MCP）：
+寫入 AI 客戶端設定（`claude-desktop` / `cursor` / `codex` 支援 `--apply` 自動合併；`cherry-studio` / `generic` 輸出預覽片段）：
 
 ```powershell
-cityu-tronclass-mcp connect claude-desktop --apply   # 另支援 cursor / codex / cherry-studio / generic
+cityu-tronclass-mcp connect claude-desktop --apply   # 另支援 cursor / codex
+cityu-tronclass-mcp connect cherry-studio            # 預覽 JSON 設定片段
 ```
 
 <details>
@@ -143,9 +144,9 @@ cityu-tronclass-mcp read-file <upload_id>                         # 提取課件
 | `search_teacher_tutoring` | URP | 修課教師或全校教師 Office Hours |
 | `get_study_map` | URP | 個人培養方案狀態 |
 | `get_tuition_bills` | URP | 唯讀查詢繳費帳單與收據狀態 |
-| `export_my_timetable_to_ics` | Calendar | 一鍵導出整學期 URP 課表為 `.ics` |
-| `export_todos_to_ics` | Calendar | 一鍵導出作業 DDL 為 `.ics` |
-| `export_timetable_to_ics` | Calendar | 通用週課表展開導出為 `.ics` |
+| `export_my_timetable_to_ics` | Calendar | 一鍵導出整學期 URP 課表為 `.ics`（僅限工作目錄／下載目錄） |
+| `export_todos_to_ics` | Calendar | 一鍵導出作業 DDL 為 `.ics`（僅限工作目錄／下載目錄） |
+| `export_timetable_to_ics` | Calendar | 通用週課表展開導出為 `.ics`（僅限工作目錄／下載目錄） |
 
 </details>
 

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import os
+import tempfile
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
@@ -267,6 +270,7 @@ def build_sessions_ics(
 
     created_events = 0
     skipped_cancelled = 0
+    skipped_invalid_time = 0
     for item in sessions:
         if item.is_cancelled and not include_cancelled:
             skipped_cancelled += 1
@@ -275,6 +279,7 @@ def build_sessions_ics(
         start_t = _parse_hhmm(item.start_time)
         end_t = _parse_hhmm(item.end_time)
         if end_t <= start_t:
+            skipped_invalid_time += 1
             continue
 
         dt_start = datetime.combine(class_date, start_t, tzinfo=tz)
@@ -315,15 +320,87 @@ def build_sessions_ics(
         "sessions_input_count": len(sessions),
         "events_created": created_events,
         "skipped_cancelled_count": skipped_cancelled,
+        "skipped_invalid_time_count": skipped_invalid_time,
         "reminder_minutes": reminder_minutes,
     }
     return ics_text, summary_info
 
 
+def get_allowed_export_roots() -> list[Path]:
+    """Return resolved directory subtrees where MCP .ics exports are permitted."""
+    roots: list[Path] = [Path.cwd().resolve(), (Path.home() / "Downloads").resolve()]
+    extra = os.environ.get("CITYU_TRONCLASS_MCP_EXPORT_DIR", "").strip()
+    if extra:
+        roots.append(Path(extra).expanduser().resolve())
+    unique: list[Path] = []
+    for root in roots:
+        if root not in unique:
+            unique.append(root)
+    return unique
+
+
+def resolve_safe_ics_output_path(
+    output_path: str,
+    *,
+    allow_overwrite: bool = False,
+    allowed_roots: list[Path] | None = None,
+) -> tuple[Path, Path]:
+    """Validate an MCP .ics output path against allowed roots, suffix, and overwrite policy."""
+    raw = output_path.strip()
+    if not raw:
+        raise AppError("invalid_output_path", "輸出路徑不可為空。")
+
+    candidate = Path(raw).expanduser()
+    if candidate.suffix.lower() != ".ics":
+        raise AppError(
+            "invalid_output_path",
+            "匯出檔案副檔名必須為 `.ics`。",
+            hint="請提供以 `.ics` 結尾的檔名或路徑。",
+        )
+
+    roots = [r.resolve() for r in (allowed_roots or get_allowed_export_roots())]
+    base = roots[0] if not candidate.is_absolute() else None
+    resolved = (base / candidate).resolve() if base is not None else candidate.resolve()
+
+    matched_root: Path | None = None
+    for root in roots:
+        if resolved == root or resolved.is_relative_to(root):
+            matched_root = root
+            break
+
+    if matched_root is None:
+        raise AppError(
+            "disallowed_output_path",
+            f"拒絕寫入允許目錄以外的路徑：{resolved}",
+            hint="MCP 匯出僅允許寫入目前工作目錄、~/Downloads 或 CITYU_TRONCLASS_MCP_EXPORT_DIR 之下。",
+        )
+
+    if resolved.exists():
+        if resolved.is_dir():
+            raise AppError("invalid_output_path", f"目標路徑是資料夾而非檔案：{resolved}")
+        if not allow_overwrite:
+            raise AppError(
+                "file_exists",
+                f"目標檔案已存在：{resolved}",
+                hint="若確認要覆蓋既有檔案，請顯式傳入 overwrite=true。",
+            )
+
+    return resolved, matched_root
+
+
 def write_ics_file(ics_text: str, output_path: Path) -> Path:
-    """Write .ics content preserving CRLF line endings."""
+    """Atomically write .ics content preserving CRLF line endings."""
     resolved = output_path.expanduser().resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    with resolved.open("w", encoding="utf-8", newline="") as fh:
-        fh.write(ics_text)
-    return resolved
+    fd, tmp_name = tempfile.mkstemp(prefix=".ics_", suffix=".tmp", dir=str(resolved.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="") as fh:
+            fh.write(ics_text)
+        os.replace(tmp_path, resolved)
+        return resolved
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise

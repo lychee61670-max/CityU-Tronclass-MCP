@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import uvicorn
+
 from . import __version__
 from .auth import KeycloakCasAuth
 from .browser_login import login_via_browser
@@ -17,6 +19,7 @@ from .calendar_public import fetch_calendar_index, read_calendar_pdf
 from .clients import SUPPORTED_CLIENTS, connect_client
 from .errors import AppError
 from .http_client import TronClassHttpClient
+from .http_server import HTTP_TOKEN_ENV, build_authenticated_http_app
 from .ics_export import build_sessions_ics, build_todos_ics, write_ics_file
 from .materials import download_and_read_upload, list_course_files
 from .probe import run_probe
@@ -43,30 +46,40 @@ def _print_json(data: Any) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cityu-tronclass-mcp",
-        description="CityU Macau TronClass & Academic Calendar MCP Server",
+        description="CityU Macau TronClass & Academic Calendar MCP Server (defaults to stdio serve)",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
 
-    serve_p = sub.add_parser("serve", help="Run the MCP server")
+    serve_p = sub.add_parser("serve", help="Run the MCP server (default when no subcommand is given)")
     serve_p.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
     serve_p.add_argument("--host", default="127.0.0.1")
     serve_p.add_argument("--port", type=int, default=8765)
+    serve_p.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help=f"Allow non-loopback HTTP bind (requires {HTTP_TOKEN_ENV} >= 16 chars)",
+    )
 
     setup_p = sub.add_parser("setup", help="Open local private setup page in browser")
     setup_p.add_argument("--port", type=int, default=0)
     setup_p.add_argument("--no-browser", action="store_true")
 
-    login_p = sub.add_parser("login", help="Log in via Keycloak CAS or browser Cookie import")
-    login_p.add_argument("--username", default="", help="Student ID / username")
+    login_p = sub.add_parser("login", help="Import browser Cookie or legacy Keycloak CAS password login")
+    login_p.add_argument("--username", default="", help="Student ID / username (legacy Keycloak only)")
     login_p.add_argument("--cookie-stdin", action="store_true", help="Read Cookie header from stdin")
+    login_p.add_argument(
+        "--legacy-password",
+        action="store_true",
+        help="Acknowledge legacy Keycloak password login (CityU students should prefer `login-browser`)",
+    )
 
     lb_p = sub.add_parser("login-browser", help="Launch local Edge/Chrome for Microsoft SSO + Authenticator login")
     lb_p.add_argument("--timeout", type=int, default=180, help="Timeout in seconds (default 180)")
     lb_p.add_argument("--browser-path", default="", help="Custom Edge/Chrome executable path")
     lb_p.add_argument("--no-urp", action="store_true", help="Skip URP SSO cookie warm-up")
 
-    sub.add_parser("logout", help="Clear encrypted local session")
+    sub.add_parser("logout", help="Clear encrypted local session and encryption keys")
 
     status_p = sub.add_parser("status", help="Show local authentication status")
     status_p.add_argument("--verify", action="store_true", help="Verify saved session against TronClass")
@@ -83,6 +96,7 @@ def _build_parser() -> argparse.ArgumentParser:
     cal_read.add_argument("--year", default="", help="Academic year, e.g. 2026-2027")
     cal_read.add_argument("--track", choices=["regular", "evening_4_term"], default="regular")
     cal_read.add_argument("--max-pages", type=int, default=6)
+    cal_read.add_argument("--refresh", action="store_true", help="Bypass local PDF cache")
 
     todos_p = sub.add_parser("export-todos-ics", help="Export TronClass todos to an .ics file")
     todos_p.add_argument("--out", default="cityu-todos.ics", help="Output .ics path")
@@ -109,6 +123,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rf_p.add_argument("--name", default="", help="Optional filename hint with extension")
     rf_p.add_argument("--offset", type=int, default=0, help="Character offset")
     rf_p.add_argument("--max-chars", type=int, default=6000, help="Max characters to return")
+    rf_p.add_argument("--refresh", action="store_true", help="Bypass local file cache")
 
     sub.add_parser("grades", help="Fetch URP academic records & GPA")
     sub.add_parser("course-list", help="Fetch URP enrolled course selection list")
@@ -126,10 +141,16 @@ def _build_parser() -> argparse.ArgumentParser:
     tui_p.add_argument("--year", default="", help="Academic year, e.g. 2026")
     tui_p.add_argument("--semester", default="", help="Semester: 1 or 2")
 
-    conn_p = sub.add_parser("connect", help="Generate or apply MCP client configuration")
+    conn_p = sub.add_parser(
+        "connect",
+        help="Generate or apply MCP client configuration (`--apply` supports claude-desktop, cursor, codex)",
+    )
     conn_p.add_argument("client", choices=list(SUPPORTED_CLIENTS))
-    conn_p.add_argument("--apply", action="store_true", help="Write configuration to client config file")
-    conn_p.add_argument("--uvx", action="store_true", help="Use `uvx cityu-tronclass-mcp serve`")
+    conn_p.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write config file (supported for claude-desktop, cursor, codex)",
+    )
 
     return parser
 
@@ -138,20 +159,27 @@ def main(argv: list[str] | None = None) -> int:
     _configure_utf8_stdio()
     parser = _build_parser()
     args = parser.parse_args(argv)
+    command = args.command or "serve"
 
     vault = SessionVault()
     auth = KeycloakCasAuth()
 
     try:
-        if args.command == "serve":
+        if command == "serve":
             server = build_server(vault=vault)
-            if args.transport == "streamable-http":
-                server.run(transport="streamable-http", host=args.host, port=args.port)
+            transport = getattr(args, "transport", "stdio")
+            if transport == "streamable-http":
+                app = build_authenticated_http_app(
+                    server,
+                    host=args.host,
+                    allow_remote=args.allow_remote,
+                )
+                uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
             else:
                 server.run(transport="stdio")
             return 0
 
-        if args.command == "setup":
+        if command == "setup":
             run_setup_server(
                 vault=vault,
                 auth=auth,
@@ -160,35 +188,45 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        if args.command == "login":
+        if command == "login":
             if args.cookie_stdin:
                 cookie_header = sys.stdin.read()
                 record = auth.import_cookie_header(cookie_header, verify=True)
             else:
+                if not args.legacy_password:
+                    print(
+                        "提示：澳門城市大學目前已全面使用「微軟 SSO + Authenticator」。"
+                        "建議改用 `cityu-tronclass-mcp login-browser`。",
+                        file=sys.stderr,
+                    )
+                    confirm = input("仍要嘗試舊版 Keycloak 帳號密碼登入嗎？[y/N]：").strip().lower()
+                    if confirm not in {"y", "yes"}:
+                        print("已取消；請改執行 `cityu-tronclass-mcp login-browser`。")
+                        return 1
                 username = args.username.strip() or input("學號 / 帳號：").strip()
                 password = getpass.getpass("密碼（僅用於本次驗證，不會儲存）：")
                 record = auth.login_with_password(username, password)
             vault.save(record)
-            _print_json({"ok": True, "status": vault.status()})
+            _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 
-        if args.command == "login-browser":
+        if command == "login-browser":
             record = login_via_browser(
                 timeout_seconds=args.timeout,
                 browser_path=args.browser_path,
                 include_urp_sso=not args.no_urp,
             )
             vault.save(record)
-            _print_json({"ok": True, "status": vault.status()})
+            _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 
-        if args.command == "logout":
+        if command == "logout":
             cleared = vault.clear()
-            _print_json({"ok": True, "cleared": cleared, "status": vault.status()})
+            _print_json({"ok": True, "cleared": cleared, "status": vault.status(include_local_path=True)})
             return 0
 
-        if args.command == "status":
-            status = vault.status()
+        if command == "status":
+            status = vault.status(include_local_path=True)
             if args.verify and status.get("logged_in"):
                 tc = TronClassClient(TronClassHttpClient(vault))
                 semesters = tc.list_semesters()
@@ -197,19 +235,19 @@ def main(argv: list[str] | None = None) -> int:
             _print_json({"ok": True, **status})
             return 0
 
-        if args.command == "apps":
+        if command == "apps":
             tc = TronClassClient(TronClassHttpClient(vault))
             _print_json(tc.list_campus_apps())
             return 0
 
-        if args.command == "probe":
+        if command == "probe":
             report = run_probe(TronClassHttpClient(vault))
             out_path = Path(args.out).expanduser().resolve()
             out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             print(f"已輸出脫敏探針報告：{out_path}")
             return 0
 
-        if args.command == "calendar":
+        if command == "calendar":
             if args.calendar_cmd == "list":
                 _print_json(fetch_calendar_index())
                 return 0
@@ -219,11 +257,12 @@ def main(argv: list[str] | None = None) -> int:
                         academic_year=args.year,
                         track=args.track,
                         max_pages=args.max_pages,
+                        refresh=args.refresh,
                     )
                 )
                 return 0
 
-        if args.command == "export-todos-ics":
+        if command == "export-todos-ics":
             tc = TronClassClient(TronClassHttpClient(vault))
             todos_resp = tc.list_todos()
             ics_text, summary = build_todos_ics(
@@ -234,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
             _print_json({"ok": True, "output_path": str(saved), "summary": summary})
             return 0
 
-        if args.command == "timetable":
+        if command == "timetable":
             urp = UrpTimetableClient(vault)
             _print_json(
                 urp.fetch_semester_timetable(
@@ -246,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        if args.command == "export-timetable-ics":
+        if command == "export-timetable-ics":
             urp = UrpTimetableClient(vault)
             res = urp.fetch_semester_timetable(
                 academic_year=args.year,
@@ -274,12 +313,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        if args.command == "files":
+        if command == "files":
             tc = TronClassClient(TronClassHttpClient(vault))
             _print_json(list_course_files(tc, args.course_id))
             return 0
 
-        if args.command == "read-file":
+        if command == "read-file":
             _print_json(
                 download_and_read_upload(
                     vault,
@@ -287,19 +326,20 @@ def main(argv: list[str] | None = None) -> int:
                     filename=args.name,
                     offset=args.offset,
                     max_chars=args.max_chars,
+                    refresh=args.refresh,
                 )
             )
             return 0
 
-        if args.command == "grades":
+        if command == "grades":
             _print_json(UrpServicesClient(vault).get_academic_records())
             return 0
 
-        if args.command == "course-list":
+        if command == "course-list":
             _print_json(UrpServicesClient(vault).get_course_selection_list())
             return 0
 
-        if args.command == "tutoring":
+        if command == "tutoring":
             _print_json(
                 UrpServicesClient(vault).search_teacher_tutoring(
                     keyword=args.keyword,
@@ -311,11 +351,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        if args.command == "study-map":
+        if command == "study-map":
             _print_json(UrpServicesClient(vault).get_study_map())
             return 0
 
-        if args.command == "tuition":
+        if command == "tuition":
             _print_json(
                 UrpServicesClient(vault).get_tuition_bills(
                     academic_year=args.year,
@@ -324,8 +364,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        if args.command == "connect":
-            res = connect_client(args.client, apply=args.apply, use_uvx=args.uvx)
+        if command == "connect":
+            res = connect_client(args.client, apply=args.apply)
             _print_json(res)
             return 0
 

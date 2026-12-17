@@ -1,9 +1,14 @@
-"""Rate-limited HTTPS client with strict cookie host allowlist."""
+"""Rate-limited HTTPS client with strict host allowlists, cookie refresh, and streaming downloads."""
 
 from __future__ import annotations
 
+import contextlib
+import os
+import tempfile
 import threading
 import time
+from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -18,11 +23,11 @@ from .config import (
     build_ssl_context,
 )
 from .errors import AppError
-from .vault import SessionRecord, SessionVault
+from .vault import SessionRecord, SessionVault, StoredCookie
 
 
 class RateLimiter:
-    """Thread-safe minimum-interval rate limiter."""
+    """Thread-safe minimum-interval rate limiter that sleeps outside the lock."""
 
     def __init__(self, rpm: int = 30) -> None:
         self._min_interval = 60.0 / max(1, rpm)
@@ -32,11 +37,10 @@ class RateLimiter:
     def wait(self) -> None:
         with self._lock:
             now = time.monotonic()
-            delay = self._next_allowed - now
-            if delay > 0:
-                time.sleep(delay)
-                now = time.monotonic()
-            self._next_allowed = now + self._min_interval
+            delay = max(0.0, self._next_allowed - now)
+            self._next_allowed = max(now, self._next_allowed) + self._min_interval
+        if delay > 0:
+            time.sleep(delay)
 
 
 def _not_authenticated_error(reason: str = "") -> AppError:
@@ -46,8 +50,179 @@ def _not_authenticated_error(reason: str = "") -> AppError:
     return AppError(
         "not_authenticated",
         msg,
-        hint="請在本地執行 `cityu-tronclass-mcp setup` 或 `cityu-tronclass-mcp login` 完成登入。",
+        hint="請在本機執行 `cityu-tronclass-mcp login-browser` 或 `cityu-tronclass-mcp setup` 完成登入。",
     )
+
+
+def ensure_allowed_url(
+    url: str,
+    *,
+    allowed_hosts: Iterable[str],
+    allow_8082_for_tronclass: bool = False,
+    error_code: str = "disallowed_host",
+) -> None:
+    """Verify URL uses HTTPS and targets only allowlisted hosts and ports."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    allowed = {h.lower() for h in allowed_hosts}
+    valid_port = port in (None, 443) or (allow_8082_for_tronclass and host == TRONCLASS_HOST and port == 8082)
+    if parsed.scheme != "https" or host not in allowed or not valid_port:
+        raise AppError(
+            error_code,
+            f"拒絕向未授權網域發起請求：{host or url}",
+            hint="僅允許連線至已授權的澳門城市大學網域。",
+        )
+
+
+def stream_download_verified(
+    url: str,
+    dest_path: Path,
+    *,
+    allowed_hosts: Iterable[str],
+    max_bytes: int,
+    cookies: httpx.Cookies | None = None,
+    timeout: float = 30.0,
+    max_hops: int = 6,
+    transport: httpx.BaseTransport | None = None,
+    allow_8082_for_tronclass: bool = False,
+    host_error_code: str = "disallowed_host",
+    size_error_code: str = "file_too_large",
+    fetch_error_code: str = "download_failed",
+) -> tuple[Path, dict[str, str], str]:
+    """Stream a file to disk safely, checking every redirect hop and aborting on size overflow."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    current_url = url
+    ensure_allowed_url(
+        current_url,
+        allowed_hosts=allowed_hosts,
+        allow_8082_for_tronclass=allow_8082_for_tronclass,
+        error_code=host_error_code,
+    )
+
+    client_kwargs: dict[str, Any] = {
+        "headers": {"User-Agent": DEFAULT_USER_AGENT},
+        "verify": build_ssl_context(),
+        "timeout": timeout,
+        "follow_redirects": False,
+    }
+    if cookies is not None:
+        client_kwargs["cookies"] = cookies
+    if transport is not None:
+        client_kwargs["transport"] = transport
+
+    with httpx.Client(**client_kwargs) as client:
+        for _ in range(max_hops):
+            ensure_allowed_url(
+                current_url,
+                allowed_hosts=allowed_hosts,
+                allow_8082_for_tronclass=allow_8082_for_tronclass,
+                error_code=host_error_code,
+            )
+            fd, tmp_name = tempfile.mkstemp(prefix=".dl_", suffix=".part", dir=str(dest_path.parent))
+            os.close(fd)
+            part_path = Path(tmp_name)
+            try:
+                with client.stream("GET", current_url) as resp:
+                    if 300 <= resp.status_code < 400:
+                        part_path.unlink(missing_ok=True)
+                        location = resp.headers.get("location", "")
+                        if not location:
+                            raise AppError(fetch_error_code, "下載重導向缺少目標位址。")
+                        current_url = urljoin(current_url, location)
+                        ensure_allowed_url(
+                            current_url,
+                            allowed_hosts=allowed_hosts,
+                            allow_8082_for_tronclass=allow_8082_for_tronclass,
+                            error_code=host_error_code,
+                        )
+                        continue
+
+                    if resp.status_code >= 400:
+                        raise AppError(fetch_error_code, f"下載失敗（HTTP {resp.status_code}）。")
+
+                    content_len = resp.headers.get("content-length")
+                    if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+                        raise AppError(size_error_code, f"檔案大小超過 {max_bytes // (1024 * 1024)} MB 上限。")
+
+                    total = 0
+                    with part_path.open("wb") as fh:
+                        for chunk in resp.iter_bytes(chunk_size=65536):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise AppError(
+                                    size_error_code,
+                                    f"檔案大小超過 {max_bytes // (1024 * 1024)} MB 上限。",
+                                )
+                            fh.write(chunk)
+
+                    headers_lower = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+                    final_url = str(resp.url)
+
+                os.replace(part_path, dest_path)
+                return dest_path, headers_lower, final_url
+            except httpx.HTTPError as exc:
+                with contextlib.suppress(OSError):
+                    part_path.unlink(missing_ok=True)
+                raise AppError(fetch_error_code, f"下載請求失敗：{type(exc).__name__}") from exc
+            except Exception:
+                with contextlib.suppress(OSError):
+                    part_path.unlink(missing_ok=True)
+                raise
+
+    raise AppError("too_many_redirects", "下載重導向次數過多。")
+
+
+def persist_cookie_jar_updates(vault: SessionVault, record: SessionRecord, jar: Any) -> None:
+    """Merge refreshed allowlisted cookies from an httpx CookieJar back into SessionVault."""
+    merged: dict[tuple[str, str, str], StoredCookie] = {
+        (c.name, c.domain, c.path): c for c in record.cookies
+    }
+    now = time.time()
+    changed = False
+
+    for cookie in jar:
+        domain = (cookie.domain or "").lstrip(".").lower()
+        if domain not in ALLOWED_AUTH_HOSTS:
+            continue
+        if not cookie.name or not cookie.value:
+            continue
+        exp = int(cookie.expires) if cookie.expires is not None else None
+        if exp is not None and exp <= now:
+            continue
+        key = (cookie.name, cookie.domain or TRONCLASS_HOST, cookie.path or "/")
+        existing = merged.get(key)
+        if existing is None or existing.value != cookie.value or existing.expires != exp:
+            merged[key] = StoredCookie(
+                name=cookie.name,
+                value=cookie.value,
+                domain=key[1],
+                path=key[2],
+                expires=exp,
+            )
+            changed = True
+
+    if changed:
+        updated = record.model_copy(update={"cookies": list(merged.values())})
+        vault.save(updated)
+
+
+def build_valid_cookies(record: SessionRecord) -> httpx.Cookies:
+    """Build an httpx.Cookies jar skipping expired or disallowed cookies."""
+    now = time.time()
+    jar = httpx.Cookies()
+    for cookie in record.cookies:
+        if not cookie.name or not cookie.value:
+            continue
+        if cookie.expires is not None and cookie.expires <= now:
+            continue
+        domain = cookie.domain.lstrip(".").lower()
+        if domain not in ALLOWED_AUTH_HOSTS:
+            continue
+        jar.set(cookie.name, cookie.value, domain=cookie.domain, path=cookie.path or "/")
+    return jar
 
 
 class TronClassHttpClient:
@@ -68,17 +243,6 @@ class TronClassHttpClient:
         self.timeout = timeout
         self._transport = transport
 
-    def _build_cookies(self, record: SessionRecord) -> httpx.Cookies:
-        jar = httpx.Cookies()
-        for cookie in record.cookies:
-            if not cookie.name or not cookie.value:
-                continue
-            domain = cookie.domain.lstrip(".")
-            if domain not in ALLOWED_AUTH_HOSTS:
-                continue
-            jar.set(cookie.name, cookie.value, domain=cookie.domain, path=cookie.path or "/")
-        return jar
-
     def _resolve_url(self, path_or_url: str) -> str:
         if path_or_url.startswith(("http://", "https://")):
             return path_or_url
@@ -86,16 +250,12 @@ class TronClassHttpClient:
 
     @staticmethod
     def _ensure_allowed_host(url: str) -> None:
-        parsed = urlparse(url)
-        host = (parsed.hostname or "").lower()
-        port = parsed.port
-        valid_port = port in (None, 443) or (host == TRONCLASS_HOST and port == 8082)
-        if parsed.scheme != "https" or host not in ALLOWED_AUTH_HOSTS or not valid_port:
-            raise AppError(
-                "disallowed_host",
-                f"拒絕向未授權網域發送 TronClass 會話憑據：{host or url}",
-                hint="僅允許向 tronclass.cityu.edu.mo（含 :8082）、tcidentity.cityu.edu.mo 與 urp.cityu.edu.mo 傳送登入會話。",
-            )
+        ensure_allowed_url(
+            url,
+            allowed_hosts=ALLOWED_AUTH_HOSTS,
+            allow_8082_for_tronclass=True,
+            error_code="disallowed_host",
+        )
 
     def _load_session(self) -> SessionRecord:
         record = self.vault.load()
@@ -114,7 +274,7 @@ class TronClassHttpClient:
         max_hops: int = 8,
     ) -> httpx.Response:
         record = self._load_session()
-        cookies = self._build_cookies(record)
+        cookies = build_valid_cookies(record)
         current_url = self._resolve_url(path_or_url)
         self._ensure_allowed_host(current_url)
 
@@ -143,6 +303,7 @@ class TronClassHttpClient:
 
                 if 300 <= response.status_code < 400:
                     if not follow_redirects:
+                        persist_cookie_jar_updates(self.vault, record, client.cookies.jar)
                         return response
                     location = response.headers.get("location", "")
                     if not location:
@@ -157,6 +318,7 @@ class TronClassHttpClient:
                 if response.status_code in {401, 403}:
                     raise _not_authenticated_error(f"HTTP {response.status_code}")
 
+                persist_cookie_jar_updates(self.vault, record, client.cookies.jar)
                 return response
 
         raise AppError("too_many_redirects", "TronClass 重導向次數過多。")

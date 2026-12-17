@@ -13,10 +13,49 @@ from .errors import AppError
 from .http_client import TronClassHttpClient
 
 LOAD_APPS_UID_RE = re.compile(r"loadApps\([^,]+,\s*[^,]+,\s*['\"]([^'\"]+)['\"]")
+SENSITIVE_RESPONSE_TOKENS = (
+    "password",
+    "secret",
+    "token",
+    "cookie",
+    "email",
+    "phone",
+    "mobile",
+    "id_card",
+    "identity_no",
+)
 
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _ensure_dict(data: Any, context: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise AppError(
+            "unexpected_upstream_schema",
+            f"TronClass {context} 回傳非預期的資料結構（{type(data).__name__}）。",
+        )
+    return data
+
+
+def _scrub_sensitive_fields(obj: Any, *, depth: int = 8) -> Any:
+    """Redact unexpected PII/credential keys in upstream TronClass JSON payloads."""
+    if depth <= 0:
+        return obj
+    if isinstance(obj, list):
+        return [_scrub_sensitive_fields(item, depth=depth - 1) for item in obj]
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            key_str = str(k)
+            lowered = key_str.lower()
+            if any(tok in lowered for tok in SENSITIVE_RESPONSE_TOKENS):
+                cleaned[key_str] = "<redacted>" if v not in (None, "") else v
+            else:
+                cleaned[key_str] = _scrub_sensitive_fields(v, depth=depth - 1)
+        return cleaned
+    return obj
 
 
 class TronClassClient:
@@ -43,24 +82,30 @@ class TronClassClient:
 
     def list_semesters(self) -> dict[str, Any]:
         data, source_url = self.http.get_json("/api/my-semesters")
-        semesters = data.get("semesters", []) if isinstance(data, dict) else []
+        payload = _ensure_dict(data, "學期列表")
+        semesters = payload.get("semesters")
+        if not isinstance(semesters, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 學期列表缺少 semesters 陣列。")
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(semesters),
-            "semesters": semesters,
+            "semesters": _scrub_sensitive_fields(semesters),
         }
 
     def list_academic_years(self) -> dict[str, Any]:
         data, source_url = self.http.get_json("/api/my-academic-years")
-        years = data.get("academic_years", []) if isinstance(data, dict) else []
+        payload = _ensure_dict(data, "學年列表")
+        years = payload.get("academic_years")
+        if not isinstance(years, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 學年列表缺少 academic_years 陣列。")
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(years),
-            "academic_years": years,
+            "academic_years": _scrub_sensitive_fields(years),
         }
 
     def list_courses(
@@ -76,13 +121,16 @@ class TronClassClient:
             conditions["semester_id"] = semester_id
         params = {"conditions": json.dumps(conditions, ensure_ascii=False)} if conditions else None
         data, source_url = self.http.get_json("/api/my-courses", params=params)
-        courses = data.get("courses", []) if isinstance(data, dict) else []
+        payload = _ensure_dict(data, "課程列表")
+        courses = payload.get("courses")
+        if not isinstance(courses, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 課程列表缺少 courses 陣列。")
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(courses),
-            "courses": courses,
+            "courses": _scrub_sensitive_fields(courses),
         }
 
     def get_course(self, course_id: int) -> dict[str, Any]:
@@ -91,18 +139,21 @@ class TronClassClient:
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
-            "course": data,
+            "course": _scrub_sensitive_fields(_ensure_dict(data, "課程詳情")),
         }
 
     def get_course_modules(self, course_id: int) -> dict[str, Any]:
         data, source_url = self.http.get_json(f"/api/courses/{course_id}/modules")
-        modules = data.get("modules", []) if isinstance(data, dict) else []
+        payload = _ensure_dict(data, "課程章節")
+        modules = payload.get("modules")
+        if not isinstance(modules, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 課程章節缺少 modules 陣列。")
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(modules),
-            "modules": modules,
+            "modules": _scrub_sensitive_fields(modules),
         }
 
     def list_course_materials(self, course_id: int) -> dict[str, Any]:
@@ -110,24 +161,30 @@ class TronClassClient:
             f"/api/courses/{course_id}/activities",
             params={"sub_course_id": 0},
         )
-        activities = data.get("activities", []) if isinstance(data, dict) else []
+        payload = _ensure_dict(data, "課程活動")
+        activities = payload.get("activities")
+        if not isinstance(activities, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 課程活動缺少 activities 陣列。")
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(activities),
-            "activities": activities,
+            "activities": _scrub_sensitive_fields(activities),
         }
 
     def list_todos(self) -> dict[str, Any]:
         data, source_url = self.http.get_json("/api/todos")
-        todo_list = data.get("todo_list", []) if isinstance(data, dict) else []
+        payload = _ensure_dict(data, "待辦事項")
+        todo_list = payload.get("todo_list")
+        if not isinstance(todo_list, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 待辦事項缺少 todo_list 陣列。")
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(todo_list),
-            "todos": todo_list,
+            "todos": _scrub_sensitive_fields(todo_list),
         }
 
     def list_course_assignments(
@@ -141,14 +198,17 @@ class TronClassClient:
             f"/api/courses/{course_id}/homework-activities",
             params={"page": max(1, page), "page_size": max(1, min(page_size, 100))},
         )
-        items = data.get("homework_activities", []) if isinstance(data, dict) else []
+        payload = _ensure_dict(data, "課程作業")
+        items = payload.get("homework_activities")
+        if not isinstance(items, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 課程作業缺少 homework_activities 陣列。")
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(items),
-            "homework_activities": items,
-            "meta": {k: v for k, v in data.items() if k != "homework_activities"} if isinstance(data, dict) else {},
+            "homework_activities": _scrub_sensitive_fields(items),
+            "meta": {k: v for k, v in payload.items() if k != "homework_activities"},
         }
 
     def get_assignment_detail(self, course_id: int, activity_id: int) -> dict[str, Any]:
@@ -164,7 +224,7 @@ class TronClassClient:
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
-            "assignment": data,
+            "assignment": _scrub_sensitive_fields(_ensure_dict(data, "作業詳情")),
         }
 
     def list_announcements(
@@ -187,24 +247,30 @@ class TronClassClient:
                 "/api/org-bulletin/bulletins",
                 params={"page": safe_page, "page_size": safe_size, "conditions": "{}"},
             )
-        bulletins = data.get("bulletins", []) if isinstance(data, dict) else []
+        payload = _ensure_dict(data, "公告列表")
+        bulletins = payload.get("bulletins")
+        if not isinstance(bulletins, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 公告列表缺少 bulletins 陣列。")
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(bulletins),
-            "bulletins": bulletins,
+            "bulletins": _scrub_sensitive_fields(bulletins),
         }
 
     def list_notifications(self) -> dict[str, Any]:
         data, source_url = self.http.get_json("/api/alert/messages")
-        messages = data.get("data", data.get("messages", [])) if isinstance(data, dict) else []
+        payload = _ensure_dict(data, "系統通知")
+        messages = payload.get("data", payload.get("messages"))
+        if not isinstance(messages, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 系統通知缺少通知陣列。")
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(messages),
-            "messages": messages,
+            "messages": _scrub_sensitive_fields(messages),
         }
 
     def get_student_uid(self) -> str:
@@ -319,16 +385,19 @@ class TronClassClient:
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
-            "grades": data,
+            "grades": _scrub_sensitive_fields(_ensure_dict(data, "課程成績")),
         }
 
     def list_course_exams(self, course_id: int) -> dict[str, Any]:
         data, source_url = self.http.get_json(f"/api/courses/{course_id}/exam-list")
-        exams = data.get("exams", []) if isinstance(data, dict) else []
+        payload = _ensure_dict(data, "考試列表")
+        exams = payload.get("exams")
+        if not isinstance(exams, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 考試列表缺少 exams 陣列。")
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(exams),
-            "exams": exams,
+            "exams": _scrub_sensitive_fields(exams),
         }

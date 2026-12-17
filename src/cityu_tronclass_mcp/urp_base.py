@@ -1,0 +1,120 @@
+"""Shared base HTTP session & CAS SSO navigation for URP portal modules."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from urllib.parse import urljoin
+
+import httpx
+
+from .config import ALLOWED_AUTH_HOSTS, DEFAULT_USER_AGENT, IDENTITY_HOST, URP_HOST, build_ssl_context
+from .errors import AppError
+from .http_client import (
+    RateLimiter,
+    TronClassHttpClient,
+    build_valid_cookies,
+    ensure_allowed_url,
+    persist_cookie_jar_updates,
+)
+from .tronclass import TronClassClient
+from .vault import SessionRecord, SessionVault
+
+JS_REDIRECT_RE = re.compile(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]")
+
+
+class UrpBaseClient:
+    """Shared CAS + JS redirect follower, rate limiter, and cookie-refresh base for URP."""
+
+    def __init__(
+        self,
+        vault: SessionVault | None = None,
+        *,
+        timeout: float = 20.0,
+        rpm: int = 60,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.vault = vault or SessionVault()
+        self.timeout = timeout
+        self.rate_limiter = RateLimiter(rpm=rpm)
+        self._transport = transport
+
+    @staticmethod
+    def _ensure_allowed_host(url: str) -> None:
+        ensure_allowed_url(
+            url,
+            allowed_hosts=ALLOWED_AUTH_HOSTS,
+            allow_8082_for_tronclass=True,
+            error_code="disallowed_host",
+        )
+
+    def _load_record(self) -> SessionRecord:
+        record = self.vault.load()
+        if record is None or not record.cookies:
+            raise AppError(
+                "not_authenticated",
+                "尚未登入 CityU TronClass。",
+                hint="請執行 `cityu-tronclass-mcp login-browser` 完成登入。",
+            )
+        return record
+
+    @contextmanager
+    def _session_client(self) -> Iterator[httpx.Client]:
+        record = self._load_record()
+        jar = build_valid_cookies(record)
+        kwargs: dict[str, object] = {
+            "cookies": jar,
+            "headers": {"User-Agent": DEFAULT_USER_AGENT},
+            "verify": build_ssl_context(),
+            "timeout": self.timeout,
+            "follow_redirects": False,
+        }
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        with httpx.Client(**kwargs) as client:  # type: ignore[arg-type]
+            try:
+                yield client
+            finally:
+                persist_cookie_jar_updates(self.vault, record, client.cookies.jar)
+
+    def _follow_urp_url(self, client: httpx.Client, url: str, *, max_hops: int = 12) -> httpx.Response:
+        current = url
+        for _ in range(max_hops):
+            self._ensure_allowed_host(current)
+            self.rate_limiter.wait()
+            try:
+                resp = client.get(current)
+            except httpx.HTTPError as exc:
+                raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
+
+            if 300 <= resp.status_code < 400:
+                loc = resp.headers.get("location", "")
+                if not loc:
+                    break
+                current = urljoin(current, loc)
+                continue
+
+            if (resp.url.host or "").lower() == URP_HOST and len(resp.text) < 2000:
+                js_redir = JS_REDIRECT_RE.search(resp.text)
+                if js_redir:
+                    current = urljoin(str(resp.url), js_redir.group(1))
+                    continue
+
+            if (resp.url.host or "").lower() == IDENTITY_HOST:
+                raise AppError(
+                    "needs_browser_sso",
+                    "需要完整的統一身份認證瀏覽器會話才能讀取 URP 教務資料。",
+                    hint="請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 登入一次。",
+                )
+            if resp.status_code >= 400:
+                raise AppError("urp_fetch_failed", f"讀取 URP 頁面失敗（HTTP {resp.status_code}）。")
+            return resp
+        raise AppError("too_many_redirects", "開啟 URP 頁面時重導向次數過多。")
+
+    def _open_campus_app(self, client: httpx.Client, keywords: tuple[str, ...]) -> httpx.Response:
+        tc = TronClassClient(TronClassHttpClient(self.vault, rpm=60, transport=self._transport))
+        app_url = tc.find_campus_app_url(keywords)
+        if not app_url:
+            raise AppError("urp_app_not_found", f"在 TronClass 應用中心找不到對應入口：{keywords[0]}")
+        return self._follow_urp_url(client, app_url)

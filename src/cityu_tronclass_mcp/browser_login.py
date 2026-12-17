@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -13,6 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import websocket
@@ -29,6 +32,8 @@ from .config import (
 from .errors import AppError
 from .tronclass import LOAD_APPS_UID_RE
 from .vault import SessionRecord, StoredCookie, mask_account
+
+logger = logging.getLogger(__name__)
 
 
 def find_system_browser(override: str = "") -> Path:
@@ -156,8 +161,21 @@ def _cdp_navigate(ws_url: str, url: str) -> None:
     _cdp_call(ws_url, "Page.navigate", {"url": url}, msg_id=3)
 
 
+def _cdp_close_browser(ws_url: str) -> None:
+    with contextlib.suppress(Exception):
+        _cdp_call(ws_url, "Browser.close", {}, msg_id=4)
+
+
 def _list_cdp_pages(port: int) -> list[dict[str, Any]]:
     with httpx.Client(trust_env=False, timeout=3.0) as client:
+        ver_resp = client.get(f"http://127.0.0.1:{port}/json/version")
+        if ver_resp.status_code != 200:
+            return []
+        ver_data = ver_resp.json()
+        ua = str(ver_data.get("User-Agent") or "")
+        if "Chrome" not in ua and "Edg" not in ua:
+            return []
+
         resp = client.get(f"http://127.0.0.1:{port}/json/list")
         if resp.status_code != 200:
             return []
@@ -165,6 +183,45 @@ def _list_cdp_pages(port: int) -> list[dict[str, Any]]:
         if not isinstance(data, list):
             return []
         return [item for item in data if isinstance(item, dict) and item.get("type") == "page"]
+
+
+def _is_expected_auth_or_app_page(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ALLOWED_AUTH_HOSTS or host.endswith(".microsoftonline.com") or host.endswith(".msauth.net")
+
+
+def _terminate_browser_tree(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None:
+        return
+    if sys.platform == "win32":
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                check=False,
+                capture_output=True,
+                timeout=8,
+            )
+    else:
+        with contextlib.suppress(OSError):
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            proc.wait(timeout=3)
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+            proc.wait(timeout=3)
+
+
+def _cleanup_temp_dir(tmp_dir: str) -> None:
+    path = Path(tmp_dir)
+    for _ in range(5):
+        if not path.exists():
+            return
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return
+        time.sleep(0.3)
+    if path.exists():
+        logger.warning("Temporary browser profile directory still exists after cleanup retries: %s", path)
 
 
 def _verify_and_find_timetable_url(cookies: list[StoredCookie]) -> tuple[str, str | None]:
@@ -229,6 +286,7 @@ def login_via_browser(
     port = _pick_free_port()
     tmp_dir = tempfile.mkdtemp(prefix="cityu-mcp-browser-")
     proc: subprocess.Popen[bytes] | None = None
+    target_ws = ""
 
     try:
         cmd = [
@@ -240,10 +298,16 @@ def login_via_browser(
             "--new-window",
             LOGIN_URL,
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if sys.platform != "win32":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
 
         deadline = time.monotonic() + max(30, timeout_seconds)
-        target_ws = ""
+        saw_expected_tab = False
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 raise AppError("browser_closed", "瀏覽器在完成登入前已關閉。")
@@ -255,7 +319,9 @@ def login_via_browser(
             for page in pages:
                 url = str(page.get("url") or "")
                 ws_url = str(page.get("webSocketDebuggerUrl") or "")
-                if url.startswith(f"{BASE_URL}/user/") and ws_url:
+                if _is_expected_auth_or_app_page(url):
+                    saw_expected_tab = True
+                if saw_expected_tab and url.startswith(f"{BASE_URL}/user/") and ws_url:
                     target_ws = ws_url
                     break
             if target_ws:
@@ -293,11 +359,7 @@ def login_via_browser(
             base_url=BASE_URL,
         )
     finally:
-        if proc is not None and proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.terminate()
-                proc.wait(timeout=3)
-            if proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    proc.kill()
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if target_ws:
+            _cdp_close_browser(target_ws)
+        _terminate_browser_tree(proc)
+        _cleanup_temp_dir(tmp_dir)

@@ -6,22 +6,12 @@ import json
 import re
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urljoin, urlparse
 
-import httpx
 from bs4 import BeautifulSoup
 
-from .config import (
-    ALLOWED_AUTH_HOSTS,
-    DEFAULT_USER_AGENT,
-    IDENTITY_HOST,
-    TRONCLASS_HOST,
-    URP_HOST,
-    build_ssl_context,
-)
+from .config import URP_HOST
 from .errors import AppError
-from .http_client import TronClassHttpClient
-from .tronclass import TronClassClient
+from .urp_base import UrpBaseClient
 from .urp_timetable import extract_aspnet_form_state, normalize_academic_year, normalize_semester_code
 from .vault import SessionVault
 
@@ -283,80 +273,22 @@ def extract_sir_schedule_bootstrap(html: str) -> dict[str, Any]:
     }
 
 
-class UrpServicesClient:
+class UrpServicesClient(UrpBaseClient):
     """Read-only client for CityU Macau URP student portal services."""
 
-    def __init__(self, vault: SessionVault | None = None, *, timeout: float = 20.0) -> None:
-        self.vault = vault or SessionVault()
-        self.timeout = timeout
-
-    @staticmethod
-    def _ensure_allowed_host(url: str) -> None:
-        parsed = urlparse(url)
-        host = (parsed.hostname or "").lower()
-        port = parsed.port
-        valid_port = port in (None, 443) or (host == TRONCLASS_HOST and port == 8082)
-        if parsed.scheme != "https" or host not in ALLOWED_AUTH_HOSTS or not valid_port:
-            raise AppError("disallowed_host", f"拒絕連線至未授權網域：{host or url}")
-
-    def _build_cookies(self) -> httpx.Cookies:
-        record = self.vault.load()
-        if record is None or not record.cookies:
-            raise AppError(
-                "not_authenticated",
-                "尚未登入 CityU TronClass。",
-                hint="請執行 `cityu-tronclass-mcp login-browser` 完成登入。",
-            )
-        jar = httpx.Cookies()
-        for c in record.cookies:
-            if c.name and c.value and c.domain.lstrip(".").lower() in ALLOWED_AUTH_HOSTS:
-                jar.set(c.name, c.value, domain=c.domain, path=c.path or "/")
-        return jar
-
-    def _open_app(self, client: httpx.Client, keywords: tuple[str, ...]) -> httpx.Response:
-        tc = TronClassClient(TronClassHttpClient(self.vault, rpm=60))
-        app_url = tc.find_campus_app_url(keywords)
-        if not app_url:
-            raise AppError("urp_app_not_found", f"在應用中心找不到對應入口：{keywords[0]}")
-
-        current = app_url
-        for _ in range(12):
-            self._ensure_allowed_host(current)
-            resp = client.get(current)
-            if 300 <= resp.status_code < 400:
-                loc = resp.headers.get("location", "")
-                if not loc:
-                    break
-                current = urljoin(current, loc)
-                continue
-            if (resp.url.host or "").lower() == URP_HOST and len(resp.text) < 2000:
-                js_redir = re.search(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]", resp.text)
-                if js_redir:
-                    current = urljoin(str(resp.url), js_redir.group(1))
-                    continue
-            if (resp.url.host or "").lower() == IDENTITY_HOST:
-                raise AppError(
-                    "needs_browser_sso",
-                    "需要完整的統一身份認證瀏覽器會話才能讀取 URP 教務資料。",
-                    hint="請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 登入一次。",
-                )
-            if resp.status_code >= 400:
-                raise AppError("urp_fetch_failed", f"讀取 URP 頁面失敗（HTTP {resp.status_code}）。")
-            return resp
-        raise AppError("too_many_redirects", "開啟 URP 頁面時重導向次數過多。")
-
-    def _make_client(self) -> httpx.Client:
-        return httpx.Client(
-            cookies=self._build_cookies(),
-            headers={"User-Agent": DEFAULT_USER_AGENT},
-            verify=build_ssl_context(),
-            timeout=self.timeout,
-            follow_redirects=False,
-        )
+    def __init__(
+        self,
+        vault: SessionVault | None = None,
+        *,
+        timeout: float = 20.0,
+        rpm: int = 60,
+        transport: Any = None,
+    ) -> None:
+        super().__init__(vault, timeout=timeout, rpm=rpm, transport=transport)
 
     def get_academic_records(self) -> dict[str, Any]:
-        with self._make_client() as client:
-            resp = self._open_app(client, ("歷年成績", "academic record"))
+        with self._session_client() as client:
+            resp = self._open_campus_app(client, ("歷年成績", "academic record"))
         parsed = parse_academic_records_html(resp.text)
         return {
             "ok": True,
@@ -366,8 +298,8 @@ class UrpServicesClient:
         }
 
     def get_course_selection_list(self) -> dict[str, Any]:
-        with self._make_client() as client:
-            resp = self._open_app(client, ("選科小表", "course list"))
+        with self._session_client() as client:
+            resp = self._open_campus_app(client, ("選科小表", "course list"))
         parsed = parse_course_selection_html(resp.text)
         return {
             "ok": True,
@@ -377,8 +309,8 @@ class UrpServicesClient:
         }
 
     def get_study_map(self) -> dict[str, Any]:
-        with self._make_client() as client:
-            resp = self._open_app(client, ("個人培養方案", "personal training"))
+        with self._session_client() as client:
+            resp = self._open_campus_app(client, ("個人培養方案", "personal training"))
         parsed = parse_study_map_html(resp.text)
         return {
             "ok": True,
@@ -392,8 +324,8 @@ class UrpServicesClient:
         sem_norm = normalize_semester_code(semester)
         target_sem = "10" if sem_norm == "10:10" else ("20" if sem_norm == "10:20" else "")
 
-        with self._make_client() as client:
-            resp = self._open_app(client, ("繳費專區", "tuition"))
+        with self._session_client() as client:
+            resp = self._open_campus_app(client, ("繳費專區", "tuition"))
             soup = BeautifulSoup(resp.text, "html.parser")
             form_data = extract_aspnet_form_state(soup)
             if target_year:
@@ -403,6 +335,7 @@ class UrpServicesClient:
             form_data["ctl00$ContentPlaceHolder1$btnQry"] = "查詢"
             query_url = str(resp.url)
             self._ensure_allowed_host(query_url)
+            self.rate_limiter.wait()
             post_resp = client.post(query_url, data=form_data)
             if post_resp.status_code >= 400:
                 raise AppError("urp_fetch_failed", f"查詢繳費專區失敗（HTTP {post_resp.status_code}）。")
@@ -427,8 +360,8 @@ class UrpServicesClient:
         if scope not in {"my_teachers", "all_teachers"}:
             raise AppError("invalid_scope", "scope 僅支援 `my_teachers` 或 `all_teachers`。")
 
-        with self._make_client() as client:
-            page_resp = self._open_app(client, ("教師輔導時間查詢", "tutoring"))
+        with self._session_client() as client:
+            page_resp = self._open_campus_app(client, ("教師輔導時間查詢", "tutoring"))
             boot = extract_sir_schedule_bootstrap(page_resp.text)
             week_days = boot["week_days"]
             default_mon = week_days[0].get("Date", "") if week_days else ""
@@ -443,6 +376,7 @@ class UrpServicesClient:
             )
             api_url = f"https://{URP_HOST}{endpoint}"
             self._ensure_allowed_host(api_url)
+            self.rate_limiter.wait()
             params = {
                 "ramdom": "0.5",
                 "semeYear": seme_year,

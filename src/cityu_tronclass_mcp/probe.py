@@ -61,7 +61,9 @@ def sanitize_structure(data: Any, *, max_depth: int = 6) -> Any:
     if isinstance(data, str):
         if URL_RE.match(data):
             parsed = urlparse(data)
-            return f"<url host={parsed.hostname or ''} path={parsed.path or '/'}>"
+            safe_path = re.sub(r"/users/[^/]+", "/users/{uid}", parsed.path or "/")
+            safe_path = re.sub(r"/StudentClassList/[^/]+", "/StudentClassList/{uid}", safe_path)
+            return f"<url host={parsed.hostname or ''} path={safe_path}>"
         if ISO_DT_RE.match(data):
             return "<iso_datetime>"
         return "<str>"

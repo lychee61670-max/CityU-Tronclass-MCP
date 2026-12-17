@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,9 +23,11 @@ from .config import (
     resolve_paths,
 )
 from .errors import AppError
+from .http_client import ensure_allowed_url, stream_download_verified
 
 YEAR_PATTERN = re.compile(r"(20\d{2})\s*[-–/]\s*(20\d{2})")
 MAX_PDF_BYTES = 15 * 1024 * 1024
+DEFAULT_CALENDAR_CACHE_TTL_SECONDS = 7 * 86400
 
 
 class AcademicCalendarEntry(BaseModel):
@@ -67,7 +70,7 @@ def parse_calendar_index_html(
             continue
         abs_url = urljoin(source_page_url, href)
         parsed = urlparse(abs_url)
-        if parsed.scheme not in {"http", "https"}:
+        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_CALENDAR_HOSTS:
             continue
         if abs_url in seen_urls:
             continue
@@ -92,16 +95,38 @@ def parse_calendar_index_html(
     return entries
 
 
-def _make_public_client(transport: httpx.BaseTransport | None = None) -> httpx.Client:
+def _fetch_verified_html(url: str, *, transport: httpx.BaseTransport | None = None) -> tuple[str, str]:
+    ensure_allowed_url(url, allowed_hosts=ALLOWED_CALENDAR_HOSTS, error_code="disallowed_calendar_host")
     kwargs: dict[str, Any] = {
         "headers": {"User-Agent": DEFAULT_USER_AGENT},
         "timeout": 20.0,
-        "follow_redirects": True,
+        "follow_redirects": False,
         "verify": build_ssl_context(),
     }
     if transport is not None:
         kwargs["transport"] = transport
-    return httpx.Client(**kwargs)
+
+    current = url
+    with httpx.Client(**kwargs) as client:
+        for _ in range(6):
+            ensure_allowed_url(current, allowed_hosts=ALLOWED_CALENDAR_HOSTS, error_code="disallowed_calendar_host")
+            try:
+                resp = client.get(current)
+            except httpx.HTTPError as exc:
+                raise AppError(
+                    "calendar_fetch_failed",
+                    f"無法讀取澳門城市大學校曆頁面：{type(exc).__name__}",
+                ) from exc
+            if 300 <= resp.status_code < 400:
+                loc = resp.headers.get("location", "")
+                if not loc:
+                    break
+                current = urljoin(current, loc)
+                continue
+            if resp.status_code >= 400:
+                raise AppError("calendar_fetch_failed", f"校曆頁面回傳 HTTP {resp.status_code}")
+            return resp.text, str(resp.url)
+    raise AppError("too_many_redirects", "校曆頁面重導向次數過多。")
 
 
 def fetch_calendar_index(
@@ -110,29 +135,15 @@ def fetch_calendar_index(
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
     """Fetch and parse CityU Macau's public academic calendar index page."""
-    with _make_public_client(transport=transport) as client:
-        try:
-            resp = client.get(index_url)
-        except httpx.HTTPError as exc:
-            raise AppError(
-                "calendar_fetch_failed",
-                f"無法讀取澳門城市大學校曆頁面：{type(exc).__name__}",
-            ) from exc
-
-        if resp.status_code >= 400:
-            raise AppError(
-                "calendar_fetch_failed",
-                f"校曆頁面回傳 HTTP {resp.status_code}",
-            )
-
-        calendars = parse_calendar_index_html(resp.text, source_page_url=str(resp.url))
-        return {
-            "ok": True,
-            "source_url": str(resp.url),
-            "fetched_at": datetime.now(UTC).isoformat(),
-            "count": len(calendars),
-            "calendars": [entry.model_dump() for entry in calendars],
-        }
+    html, final_url = _fetch_verified_html(index_url, transport=transport)
+    calendars = parse_calendar_index_html(html, source_page_url=final_url)
+    return {
+        "ok": True,
+        "source_url": final_url,
+        "fetched_at": datetime.now(UTC).isoformat(),
+        "count": len(calendars),
+        "calendars": [entry.model_dump() for entry in calendars],
+    }
 
 
 def _select_calendar(
@@ -168,49 +179,41 @@ def read_calendar_pdf(
     academic_year: str = "",
     track: str = "regular",
     max_pages: int = 6,
+    refresh: bool = False,
+    cache_ttl_seconds: int = DEFAULT_CALENDAR_CACHE_TTL_SECONDS,
     index_url: str = ACADEMIC_CALENDAR_INDEX_URL,
     cache_dir: Path | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Download (with local cache) and extract text from a CityU Macau academic calendar PDF."""
+    """Download (with local TTL cache and streaming host verification) and extract calendar PDF text."""
     index_result = fetch_calendar_index(index_url=index_url, transport=transport)
     entries = [AcademicCalendarEntry.model_validate(item) for item in index_result["calendars"]]
     selected = _select_calendar(entries, academic_year=academic_year, track=track)
-
-    parsed_pdf_url = urlparse(selected.pdf_url)
-    host = (parsed_pdf_url.hostname or "").lower()
-    if host not in ALLOWED_CALENDAR_HOSTS:
-        raise AppError(
-            "disallowed_calendar_host",
-            f"拒絕下載非官方校曆網域的檔案：{host}",
-        )
 
     target_cache_dir = cache_dir or resolve_paths().calendar_cache_dir
     target_cache_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(selected.pdf_url.encode("utf-8")).hexdigest()[:16]
     pdf_path = target_cache_dir / f"{digest}.pdf"
 
-    from_cache = pdf_path.exists() and pdf_path.stat().st_size > 0
-    if not from_cache:
-        with _make_public_client(transport=transport) as client:
-            try:
-                resp = client.get(selected.pdf_url)
-            except httpx.HTTPError as exc:
-                raise AppError(
-                    "calendar_pdf_fetch_failed",
-                    f"無法下載校曆 PDF：{type(exc).__name__}",
-                ) from exc
-            if resp.status_code >= 400:
-                raise AppError(
-                    "calendar_pdf_fetch_failed",
-                    f"下載校曆 PDF 回傳 HTTP {resp.status_code}",
-                )
-            if len(resp.content) > MAX_PDF_BYTES:
-                raise AppError(
-                    "calendar_pdf_too_large",
-                    "校曆 PDF 檔案超過 15 MB 上限。",
-                )
-            pdf_path.write_bytes(resp.content)
+    is_fresh = (
+        not refresh
+        and pdf_path.exists()
+        and pdf_path.stat().st_size > 0
+        and (time.time() - pdf_path.stat().st_mtime) < max(0, cache_ttl_seconds)
+    )
+    from_cache = is_fresh
+    if not is_fresh:
+        stream_download_verified(
+            selected.pdf_url,
+            pdf_path,
+            allowed_hosts=ALLOWED_CALENDAR_HOSTS,
+            max_bytes=MAX_PDF_BYTES,
+            timeout=25.0,
+            transport=transport,
+            host_error_code="disallowed_calendar_host",
+            size_error_code="calendar_pdf_too_large",
+            fetch_error_code="calendar_pdf_fetch_failed",
+        )
 
     try:
         reader = PdfReader(str(pdf_path))

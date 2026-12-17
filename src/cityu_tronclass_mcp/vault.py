@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -51,10 +54,14 @@ class SessionRecord(BaseModel):
 
 
 class SessionVault:
-    """Manage Fernet-encrypted session persistence."""
+    """Manage Fernet-encrypted session persistence with pinned key backend."""
 
     def __init__(self, paths: AppPaths | None = None) -> None:
         self.paths = paths or resolve_paths()
+
+    @property
+    def _meta_file(self) -> Path:
+        return self.paths.data_dir / "vault.meta.json"
 
     def _keyring_disabled(self) -> bool:
         return os.environ.get("CITYU_TRONCLASS_MCP_DISABLE_KEYRING", "").strip().lower() in {
@@ -63,16 +70,74 @@ class SessionVault:
             "yes",
         }
 
+    def _read_key_backend(self) -> str:
+        if not self._meta_file.exists():
+            return ""
+        try:
+            payload = json.loads(self._meta_file.read_text(encoding="utf-8"))
+            backend = str(payload.get("key_backend") or "")
+            return backend if backend in {"keyring", "fallback_file"} else ""
+        except Exception:
+            return ""
+
+    def _write_key_backend(self, backend: str) -> None:
+        self.paths.data_dir.mkdir(parents=True, exist_ok=True)
+        self._restrict_path_permissions(self.paths.data_dir)
+        self._meta_file.write_text(
+            json.dumps({"key_backend": backend}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        self._restrict_path_permissions(self._meta_file)
+
     def _load_or_create_key(self) -> bytes:
+        pinned = self._read_key_backend()
+
+        if pinned == "keyring":
+            if self._keyring_disabled():
+                raise AppError(
+                    "vault_keyring_unavailable",
+                    "此會話由系統憑證庫（keyring）保護，但目前環境停用了 keyring。",
+                    hint="請啟用系統憑證庫，或執行 `cityu-tronclass-mcp logout` 清除後重新登入。",
+                )
+            try:
+                existing = keyring.get_password(APP_NAME, KEYRING_ACCOUNT)
+                if existing:
+                    return existing.encode("utf-8")
+            except Exception as exc:
+                raise AppError(
+                    "vault_keyring_unavailable",
+                    "無法讀取系統憑證庫中的加密金鑰，已拒絕切換備用金鑰以避免覆蓋。",
+                    hint="請確認系統憑證庫可用，或執行 `cityu-tronclass-mcp logout` 後重新登入。",
+                ) from exc
+            raise AppError(
+                "vault_keyring_unavailable",
+                "系統憑證庫找不到對應的加密金鑰。",
+                hint="請執行 `cityu-tronclass-mcp logout` 後重新登入。",
+            )
+
+        if pinned == "fallback_file":
+            key_file = self.paths.fallback_key_file
+            if key_file.exists():
+                raw = key_file.read_bytes().strip()
+                if raw:
+                    return raw
+            raise AppError(
+                "vault_key_missing",
+                "找不到本地加密金鑰檔案。",
+                hint="請執行 `cityu-tronclass-mcp logout` 後重新登入。",
+            )
+
         if not self._keyring_disabled():
             try:
                 existing = keyring.get_password(APP_NAME, KEYRING_ACCOUNT)
                 if existing:
+                    self._write_key_backend("keyring")
                     return existing.encode("utf-8")
                 generated = Fernet.generate_key().decode("utf-8")
                 keyring.set_password(APP_NAME, KEYRING_ACCOUNT, generated)
                 verified = keyring.get_password(APP_NAME, KEYRING_ACCOUNT)
                 if verified:
+                    self._write_key_backend("keyring")
                     return verified.encode("utf-8")
             except Exception:
                 pass
@@ -81,22 +146,40 @@ class SessionVault:
         if key_file.exists():
             raw = key_file.read_bytes().strip()
             if raw:
+                self._write_key_backend("fallback_file")
                 return raw
 
         generated_bytes = Fernet.generate_key()
         self.paths.data_dir.mkdir(parents=True, exist_ok=True)
+        self._restrict_path_permissions(self.paths.data_dir)
         key_file.write_bytes(generated_bytes)
-        self._restrict_file_permissions(key_file)
+        self._restrict_path_permissions(key_file)
+        self._write_key_backend("fallback_file")
         return generated_bytes
 
     def _get_existing_key(self) -> bytes | None:
-        if not self._keyring_disabled():
+        pinned = self._read_key_backend()
+
+        if pinned == "keyring" or (not pinned and not self._keyring_disabled()):
+            if self._keyring_disabled() and pinned == "keyring":
+                raise AppError(
+                    "vault_keyring_unavailable",
+                    "此會話由系統憑證庫（keyring）保護，但目前環境停用了 keyring。",
+                    hint="請執行 `cityu-tronclass-mcp logout` 後重新登入。",
+                )
             try:
                 existing = keyring.get_password(APP_NAME, KEYRING_ACCOUNT)
                 if existing:
                     return existing.encode("utf-8")
-            except Exception:
-                pass
+            except Exception as exc:
+                if pinned == "keyring":
+                    raise AppError(
+                        "vault_keyring_unavailable",
+                        "無法存取系統憑證庫中的加密金鑰。",
+                        hint="請確認系統憑證庫狀態，或執行 `cityu-tronclass-mcp logout` 後重新登入。",
+                    ) from exc
+            if pinned == "keyring":
+                return None
 
         key_file = self.paths.fallback_key_file
         if key_file.exists():
@@ -106,17 +189,36 @@ class SessionVault:
         return None
 
     @staticmethod
-    def _restrict_file_permissions(path: Path) -> None:
+    def _restrict_path_permissions(path: Path) -> None:
+        if sys.platform == "win32":
+            username = os.environ.get("USERNAME", "").strip()
+            if not username:
+                with contextlib.suppress(OSError):
+                    username = os.getlogin()
+            domain = os.environ.get("USERDOMAIN", "").strip()
+            principal = f"{domain}\\{username}" if (domain and username and "\\" not in username) else username
+            if principal:
+                perm = f"{principal}:(OI)(CI)(F)" if path.is_dir() else f"{principal}:(F)"
+                with contextlib.suppress(OSError):
+                    subprocess.run(
+                        ["icacls", str(path), "/inheritance:r", "/grant:r", perm],
+                        check=False,
+                        capture_output=True,
+                    )
+            return
         with contextlib.suppress(OSError):
-            os.chmod(path, 0o600)
+            os.chmod(path, 0o700 if path.is_dir() else 0o600)
 
     def save(self, record: SessionRecord) -> None:
         key = self._load_or_create_key()
         fernet = Fernet(key)
         encrypted = fernet.encrypt(record.model_dump_json().encode("utf-8"))
         self.paths.data_dir.mkdir(parents=True, exist_ok=True)
-        self.paths.session_file.write_bytes(encrypted)
-        self._restrict_file_permissions(self.paths.session_file)
+        self._restrict_path_permissions(self.paths.data_dir)
+        tmp_path = self.paths.data_dir / ".session.enc.tmp"
+        tmp_path.write_bytes(encrypted)
+        self._restrict_path_permissions(tmp_path)
+        os.replace(tmp_path, self.paths.session_file)
 
     def load(self) -> SessionRecord | None:
         session_file = self.paths.session_file
@@ -141,47 +243,43 @@ class SessionVault:
 
     def clear(self) -> bool:
         removed = False
-        if self.paths.session_file.exists():
-            self.paths.session_file.unlink()
-            removed = True
+        for path in (self.paths.session_file, self.paths.fallback_key_file, self._meta_file):
+            if path.exists():
+                path.unlink()
+                removed = True
+        if not self._keyring_disabled():
+            with contextlib.suppress(Exception):
+                if keyring.get_password(APP_NAME, KEYRING_ACCOUNT) is not None:
+                    keyring.delete_password(APP_NAME, KEYRING_ACCOUNT)
+                    removed = True
         return removed
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, include_local_path: bool = False) -> dict[str, Any]:
+        backend = self._read_key_backend() or None
+        base: dict[str, Any] = {
+            "logged_in": False,
+            "auth_method": None,
+            "account_hint": "",
+            "saved_at": None,
+            "cookie_count": 0,
+            "key_backend": backend,
+        }
+        if include_local_path:
+            base["session_file"] = str(self.paths.session_file)
+
         if not self.paths.session_file.exists():
-            return {
-                "logged_in": False,
-                "auth_method": None,
-                "account_hint": "",
-                "saved_at": None,
-                "cookie_count": 0,
-                "session_file": str(self.paths.session_file),
-            }
+            return base
         try:
             record = self.load()
         except AppError as exc:
-            return {
-                "logged_in": False,
-                "auth_method": None,
-                "account_hint": "",
-                "saved_at": None,
-                "cookie_count": 0,
-                "session_file": str(self.paths.session_file),
-                "error": exc.to_result()["error"],
-            }
+            return {**base, "error": exc.to_result()["error"]}
         if record is None:
-            return {
-                "logged_in": False,
-                "auth_method": None,
-                "account_hint": "",
-                "saved_at": None,
-                "cookie_count": 0,
-                "session_file": str(self.paths.session_file),
-            }
+            return base
         return {
+            **base,
             "logged_in": bool(record.cookies),
             "auth_method": record.auth_method,
             "account_hint": record.account_hint,
             "saved_at": record.saved_at,
             "cookie_count": len(record.cookies),
-            "session_file": str(self.paths.session_file),
         }

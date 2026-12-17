@@ -3,26 +3,16 @@
 from __future__ import annotations
 
 import re
-import time
 from datetime import UTC, date, datetime
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
-import httpx
 from bs4 import BeautifulSoup, Tag
 from pydantic import BaseModel
 
-from .config import (
-    ALLOWED_AUTH_HOSTS,
-    DEFAULT_USER_AGENT,
-    IDENTITY_HOST,
-    TRONCLASS_HOST,
-    URP_HOST,
-    build_ssl_context,
-)
+from .config import URP_HOST
 from .errors import AppError
-from .http_client import TronClassHttpClient
-from .tronclass import TronClassClient
+from .urp_base import UrpBaseClient
 from .vault import SessionVault
 
 WEEK_POSTBACK_RE = re.compile(r"__doPostBack\(\s*'([^']+)'\s*,\s*'([^']*)'\s*\)")
@@ -169,6 +159,14 @@ def _extract_cell_blocks(cell: Tag) -> list[list[str]]:
     return blocks
 
 
+def _safe_int(value: Any, default: int = 1) -> int:
+    try:
+        parsed = int(value)
+        return max(1, parsed)
+    except (TypeError, ValueError):
+        return default
+
+
 def parse_weekly_schedule_table(
     soup: BeautifulSoup,
     *,
@@ -225,8 +223,8 @@ def parse_weekly_schedule_table(
             if col_cursor >= num_days:
                 break
 
-            rowspan = max(1, int(cell.get("rowspan") or 1))
-            colspan = max(1, int(cell.get("colspan") or 1))
+            rowspan = _safe_int(cell.get("rowspan"), 1)
+            colspan = _safe_int(cell.get("colspan"), 1)
             for dr in range(rowspan):
                 for dc in range(colspan):
                     rr, cc = r_idx + dr, col_cursor + dc
@@ -321,70 +319,35 @@ def merge_adjacent_sessions(
     return merged
 
 
-class UrpTimetableClient:
+def _rendered_schedule_first_date(soup: BeautifulSoup) -> str:
+    table = soup.select_one("#ContentPlaceHolder1_ucScheduleInAWeek_tabSchedule")
+    if table is None:
+        return ""
+    rows = table.find_all("tr")
+    if not rows:
+        return ""
+    cells = rows[0].find_all(["th", "td"])
+    if len(cells) < 2:
+        return ""
+    return _parse_ddmmyyyy(" ".join(cells[1].get_text(" ", strip=True).split()))
+
+
+class UrpTimetableClient(UrpBaseClient):
     """Read-only client for CityU Macau URP `OuterStudWeeklySchedule.aspx`."""
 
-    def __init__(self, vault: SessionVault | None = None, *, timeout: float = 20.0) -> None:
-        self.vault = vault or SessionVault()
-        self.timeout = timeout
+    def __init__(
+        self,
+        vault: SessionVault | None = None,
+        *,
+        timeout: float = 20.0,
+        rpm: int = 60,
+        transport: Any = None,
+    ) -> None:
+        super().__init__(vault, timeout=timeout, rpm=rpm, transport=transport)
 
-    @staticmethod
-    def _ensure_allowed_host(url: str) -> None:
-        parsed = urlparse(url)
-        host = (parsed.hostname or "").lower()
-        port = parsed.port
-        valid_port = port in (None, 443) or (host == TRONCLASS_HOST and port == 8082)
-        if parsed.scheme != "https" or host not in ALLOWED_AUTH_HOSTS or not valid_port:
-            raise AppError("disallowed_host", f"拒絕連線至未授權網域：{host or url}")
-
-    def _build_cookies(self) -> httpx.Cookies:
-        record = self.vault.load()
-        if record is None or not record.cookies:
-            raise AppError(
-                "not_authenticated",
-                "尚未登入 CityU TronClass。",
-                hint="請執行 `cityu-tronclass-mcp login-browser` 完成登入。",
-            )
-        jar = httpx.Cookies()
-        for c in record.cookies:
-            if c.name and c.value and c.domain.lstrip(".").lower() in ALLOWED_AUTH_HOSTS:
-                jar.set(c.name, c.value, domain=c.domain, path=c.path or "/")
-        return jar
-
-    def _follow_get(self, client: httpx.Client, url: str, *, max_hops: int = 12) -> httpx.Response:
-        current = url
-        for _ in range(max_hops):
-            self._ensure_allowed_host(current)
-            resp = client.get(current)
-            if 300 <= resp.status_code < 400:
-                loc = resp.headers.get("location", "")
-                if not loc:
-                    break
-                current = urljoin(current, loc)
-                continue
-            if (resp.url.host or "").lower() == URP_HOST and len(resp.text) < 2000:
-                js_redir = re.search(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]", resp.text)
-                if js_redir:
-                    current = urljoin(str(resp.url), js_redir.group(1))
-                    continue
-            return resp
-        raise AppError("too_many_redirects", "開啟 URP 課表頁面時重導向次數過多。")
-
-    def _open_schedule_page(self, client: httpx.Client) -> tuple[BeautifulSoup, str]:
-        tc = TronClassClient(TronClassHttpClient(self.vault, rpm=60))
-        timetable_url = tc.find_campus_app_url(("課表", "课表", "teaching timetable", "timetable"))
-        if not timetable_url:
-            raise AppError("timetable_entry_not_found", "在 TronClass 應用中心找不到課表入口。")
-
-        resp = self._follow_get(client, timetable_url)
-        final_host = (resp.url.host or "").lower()
-        if final_host == IDENTITY_HOST:
-            raise AppError(
-                "needs_browser_sso",
-                "需要完整的統一身份認證瀏覽器會話才能讀取 URP 課表。",
-                hint="請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 登入一次。",
-            )
-        if final_host != URP_HOST or resp.status_code != 200:
+    def _open_schedule_page(self, client: Any) -> tuple[BeautifulSoup, str]:
+        resp = self._open_campus_app(client, ("課表", "课表", "teaching timetable", "timetable"))
+        if (resp.url.host or "").lower() != URP_HOST or resp.status_code != 200:
             raise AppError(
                 "urp_fetch_failed",
                 f"無法開啟 URP 課表頁面（HTTP {resp.status_code}）。",
@@ -393,7 +356,7 @@ class UrpTimetableClient:
 
     def _postback(
         self,
-        client: httpx.Client,
+        client: Any,
         page_url: str,
         soup: BeautifulSoup,
         *,
@@ -402,12 +365,15 @@ class UrpTimetableClient:
         overrides: dict[str, str] | None = None,
     ) -> BeautifulSoup:
         self._ensure_allowed_host(page_url)
+        self.rate_limiter.wait()
         data = extract_aspnet_form_state(soup)
         if overrides:
             data.update(overrides)
         data["__EVENTTARGET"] = event_target
         data["__EVENTARGUMENT"] = event_argument
         resp = client.post(page_url, data=data)
+        if 300 <= resp.status_code < 400 and resp.headers.get("location"):
+            resp = self._follow_urp_url(client, urljoin(page_url, resp.headers["location"]))
         if resp.status_code >= 400:
             raise AppError("urp_postback_failed", f"切換 URP 課表週次或學期失敗（HTTP {resp.status_code}）。")
         return BeautifulSoup(resp.text, "html.parser")
@@ -423,15 +389,8 @@ class UrpTimetableClient:
         """Fetch official URP schedule sessions for a semester or single week (without student PII)."""
         target_year = normalize_academic_year(academic_year)
         target_sem = normalize_semester_code(semester)
-        jar = self._build_cookies()
 
-        with httpx.Client(
-            cookies=jar,
-            headers={"User-Agent": DEFAULT_USER_AGENT},
-            verify=build_ssl_context(),
-            timeout=self.timeout,
-            follow_redirects=False,
-        ) as client:
+        with self._session_client() as client:
             soup, page_url = self._open_schedule_page(client)
 
             cur_year_opt = soup.select_one("#ContentPlaceHolder1_ddlOpenSemeYear option[selected]")
@@ -478,12 +437,8 @@ class UrpTimetableClient:
 
             all_sessions: list[TimetableSession] = []
             holidays_map: dict[str, str] = {}
-            for idx, wk in enumerate(selected_weeks):
-                if idx > 0 or week_number > 0:
-                    time.sleep(0.08)
-                    soup = self._postback(client, page_url, soup, event_target=wk.event_target)
-                else:
-                    # Ensure Week 1 matches the currently rendered grid if page defaulted to current week
+            for wk in selected_weeks:
+                if _rendered_schedule_first_date(soup) != wk.start_date:
                     soup = self._postback(client, page_url, soup, event_target=wk.event_target)
                 wk_sessions, wk_holidays = parse_weekly_schedule_table(soup, week_label=wk.week_label)
                 all_sessions.extend(wk_sessions)
