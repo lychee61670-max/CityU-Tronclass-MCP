@@ -1,6 +1,6 @@
 ---
 name: cityu-tronclass
-description: Use when helping a City University of Macau (CityU Macau) student query TronClass courses, discussions, classrooms, rollcalls, read courseware files (PDF/PPTX/DOCX), check URP timetables, grades/GPA, course selection, teacher office hours, tuition bills, search the CityU Library (Primo VE, hours, notices), search CityU Registry notices and forms, read official academic calendars, or export timetables and deadlines to .ics calendar files.
+description: Use when helping a City University of Macau (CityU Macau) student query TronClass courses, discussions, classrooms, rollcalls, locate and download downloadable courseware through one-time links, check URP timetables, grades/GPA, course selection, teacher office hours, tuition bills, search the CityU Library (Primo VE, hours, notices), search CityU Registry notices and forms, read official academic calendars, or export timetables and deadlines to .ics calendar files.
 ---
 
 # CityU-Tronclass-MCP Agent Guide
@@ -20,10 +20,11 @@ description: Use when helping a City University of Macau (CityU Macau) student q
 1. Call `list_todos()` to inspect upcoming assignments/quizzes and verify due times.
 2. Call `export_todos_to_ics(output_path="cityu-todos.ics", reminder_minutes=60)` to produce a deadline `.ics` file.
 
-## 4. Reading Courseware Slides & Documents
+## 4. Locating & Downloading Courseware for the Working Agent
 1. Call `list_courses(status="ongoing")` (or `all`) to find `course_id`.
-2. Call `list_course_files(course_id)` to see downloadable PDF / PPTX / DOCX / TXT attachments and their `upload_id` and `name`.
-3. Call `read_course_file(upload_id, course_id=course_id, filename=..., offset=0, max_chars=12000)`. Always pass `course_id` when known so `allow_download=false` restrictions are respected. If `has_more` is `true`, continue with `offset=next_offset`.
+2. Call `list_course_files(course_id)` to get each attachment's module/activity location, `upload_id`, `name`, `course_url`, and `allow_download`.
+3. If `downloadable` is `true`, call `get_course_file_download_link(upload_id=..., course_id=...)` and let the working Agent download the returned `download_url` with its own HTTP tool. The URL itself is a 120-second capability credential and works once; no CityU cookies or main MCP Bearer token are needed.
+4. If `allow_download` is `false`, do not request a download link or attempt another route. Report the course/module/activity location and tell the user the instructor disabled downloading.
 
 ## 5. Academic Records, Course List, Office Hours & Tuition
 - `get_academic_records()`: semester-by-semester grades, credits, and official/computed cumulative GPA.

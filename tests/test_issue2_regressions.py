@@ -53,7 +53,6 @@ def _seed_session(vault: SessionVault, *, with_urp: bool = True) -> None:
 
 
 def test_issue2_1_concurrent_materials_and_fresh_download_preservation(isolated_env: Path) -> None:
-    materials.reset_upload_policy_cache()
     vault = SessionVault(config.resolve_paths())
     _seed_session(vault)
 
@@ -63,6 +62,25 @@ def test_issue2_1_concurrent_materials_and_fresh_download_preservation(isolated_
     fresh_dl.write_bytes(b"in-flight")
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/courses/50/activities":
+            return httpx.Response(
+                200,
+                json={
+                    "activities": [
+                        {
+                            "id": 1,
+                            "title": "Slides",
+                            "uploads": [
+                                {"id": 101, "name": "doc_101.txt", "allow_download": True},
+                                {"id": 102, "name": "doc_102.txt", "allow_download": True},
+                                {"id": 103, "name": "doc_103.txt", "allow_download": True},
+                            ],
+                        }
+                    ]
+                },
+            )
+        if not request.url.path.startswith("/api/uploads/"):
+            return httpx.Response(404)
         uid = request.url.path.split("/")[3]
         time.sleep(0.02)
         return httpx.Response(
@@ -79,6 +97,7 @@ def test_issue2_1_concurrent_materials_and_fresh_download_preservation(isolated_
         res = materials.download_and_read_upload(
             vault,
             uid,
+            course_id=50,
             refresh=force_refresh,
             http_client=client,
         )
@@ -190,7 +209,6 @@ def test_issue2_3_timetable_default_current_week_and_semester_pagination(isolate
 
 
 def test_issue2_4_allow_download_compliance(isolated_env: Path) -> None:
-    materials.reset_upload_policy_cache()
     vault = SessionVault(config.resolve_paths())
     _seed_session(vault)
 
@@ -213,6 +231,19 @@ def test_issue2_4_allow_download_compliance(isolated_env: Path) -> None:
                     ]
                 },
             )
+        if request.url.path == "/api/courses/51/activities":
+            return httpx.Response(
+                200,
+                json={
+                    "activities": [
+                        {
+                            "id": 2,
+                            "title": "Other course",
+                            "uploads": [{"id": 999, "name": "other.txt", "allow_download": True}],
+                        }
+                    ]
+                },
+            )
         if request.url.path.startswith("/api/uploads/"):
             return httpx.Response(200, content=b"ok text", headers={"Content-Disposition": 'filename="open.txt"'})
         return httpx.Response(404)
@@ -223,6 +254,14 @@ def test_issue2_4_allow_download_compliance(isolated_env: Path) -> None:
     with pytest.raises(AppError) as denied:
         materials.download_and_read_upload(vault, 201, course_id=50, http_client=http_cli, tronclass=tc)
     assert denied.value.code == "download_not_allowed"
+
+    with pytest.raises(AppError) as missing_course:
+        materials.download_and_read_upload(vault, 201, course_id=0, http_client=http_cli, tronclass=tc)
+    assert missing_course.value.code == "course_id_required"
+
+    with pytest.raises(AppError) as wrong_course:
+        materials.download_and_read_upload(vault, 201, course_id=51, http_client=http_cli, tronclass=tc)
+    assert wrong_course.value.code == "upload_not_found_in_course"
 
     ok1 = materials.download_and_read_upload(vault, 202, course_id=50, http_client=http_cli, tronclass=tc)
     assert ok1["text"] == "ok text"
@@ -237,6 +276,10 @@ def test_issue2_5_and_6_cdp_tab_guard_and_setup_web_headers(isolated_env: Path) 
 
     html = setup_web._render_page(csrf_token="c", status={"logged_in": False}, csp_nonce="n123")
     assert '<script nonce="n123">' in html
+    assert "onclick=" not in html
+    assert "onsubmit=" not in html
+    assert 'id="cookie-form" method="post" action="/api/import-cookie"' in html
+    assert 'id="password-form" method="post" action="/api/login"' in html
 
 
 def test_issue2_7_and_8_tronclass_html_strip_and_exact_pii_rules(isolated_env: Path) -> None:
@@ -275,15 +318,42 @@ def test_issue2_7_and_8_tronclass_html_strip_and_exact_pii_rules(isolated_env: P
     assert item["access_token"] == "<redacted>"
 
 
-def test_issue2_9_non_loopback_plaintext_warning(
+def test_issue2_9_non_loopback_requires_tls_or_explicit_plaintext_opt_in(
     isolated_env: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     srv = server.build_server(paths=config.resolve_paths(), vault=SessionVault(config.resolve_paths()))
+    with pytest.raises(AppError) as tls_exc:
+        http_server.build_authenticated_http_app(
+            srv,
+            host="0.0.0.0",
+            allow_remote=True,
+            auth_token="remote-secret-token-1234",
+            has_tls=False,
+            trust_proxy=False,
+        )
+    assert tls_exc.value.code == "tls_required"
+
     http_server.build_authenticated_http_app(
-        srv, host="0.0.0.0", allow_remote=True, auth_token="remote-secret-token-1234", has_tls=False, trust_proxy=False
+        srv,
+        host="0.0.0.0",
+        allow_remote=True,
+        auth_token="remote-secret-token-1234",
+        has_tls=False,
+        trust_proxy=False,
+        allow_insecure_http=True,
     )
     assert "WARNING" in capsys.readouterr().err
+
+    http_server.build_authenticated_http_app(
+        srv,
+        host="0.0.0.0",
+        allow_remote=True,
+        auth_token="remote-secret-token-1234",
+        has_tls=False,
+        trust_proxy=True,
+    )
+    assert capsys.readouterr().err == ""
 
     http_server.build_authenticated_http_app(
         srv, host="0.0.0.0", allow_remote=True, auth_token="remote-secret-token-1234", has_tls=True
@@ -313,7 +383,7 @@ def test_issue2_10_and_11_ssl_cache_vault_mtime_cache_and_single_acl(
         monkeypatch.setattr(
             vault_mod.subprocess,
             "run",
-            lambda cmd, **_kw: icacls_calls.append(cmd),
+            lambda cmd, **_kw: (icacls_calls.append(cmd), type("R", (), {"returncode": 0})())[1],
         )
         _seed_session(vault)
         _seed_session(vault)

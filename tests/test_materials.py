@@ -62,6 +62,22 @@ def test_download_and_read_upload_cookieless_redirect_and_host_guard(isolated_en
     )
 
     def tc_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/courses/50/activities":
+            return httpx.Response(
+                200,
+                json={
+                    "activities": [
+                        {
+                            "id": 1,
+                            "title": "Handouts",
+                            "uploads": [
+                                {"id": 10, "name": "handout.txt", "allow_download": True},
+                                {"id": 99, "name": "evil.txt", "allow_download": True},
+                            ],
+                        }
+                    ]
+                },
+            )
         if request.url.path == "/api/uploads/10/blob":
             return httpx.Response(302, headers={"Location": "https://tcmedia.cityu.edu.mo/signed/handout.txt"})
         if request.url.path == "/api/uploads/99/blob":
@@ -82,6 +98,7 @@ def test_download_and_read_upload_cookieless_redirect_and_host_guard(isolated_en
     res1 = download_and_read_upload(
         vault,
         10,
+        course_id=50,
         offset=0,
         max_chars=10,
         http_client=http_client,
@@ -93,12 +110,26 @@ def test_download_and_read_upload_cookieless_redirect_and_host_guard(isolated_en
     assert res1["has_more"] is True
     assert res1["next_offset"] == 10
 
-    # Second read uses local cache without touching network
-    res2 = download_and_read_upload(vault, 10, offset=10, max_chars=10)
+    # Second read re-checks the current allow_download policy but reuses the cached blob/text.
+    res2 = download_and_read_upload(
+        vault,
+        10,
+        course_id=50,
+        offset=10,
+        max_chars=10,
+        http_client=http_client,
+        media_transport=media_transport,
+    )
     assert res2["from_cache"] is True
     assert res2["text"] == "0123456789"
     assert res2["has_more"] is False
 
     with pytest.raises(AppError) as exc_info:
-        download_and_read_upload(vault, 99, http_client=http_client, media_transport=media_transport)
+        download_and_read_upload(
+            vault,
+            99,
+            course_id=50,
+            http_client=http_client,
+            media_transport=media_transport,
+        )
     assert exc_info.value.code == "disallowed_media_host"

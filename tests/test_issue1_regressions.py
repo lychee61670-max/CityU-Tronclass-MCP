@@ -282,14 +282,36 @@ def test_issue5_fallback_file_security_note_and_issue6_cache_purge(isolated_env:
     )
 
     # Reading another upload purges expired entry & orphan
+    def issue5_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/courses/50/activities":
+            return httpx.Response(
+                200,
+                json={
+                    "activities": [
+                        {
+                            "id": 1,
+                            "title": "Files",
+                            "uploads": [{"id": 88, "name": "new.txt", "allow_download": True}],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/uploads/88/blob":
+            return httpx.Response(200, content=b"fresh", headers={"Content-Disposition": 'filename="new.txt"'})
+        return httpx.Response(404)
+
     http_ok = TronClassHttpClient(
         vault,
         rpm=600,
-        transport=httpx.MockTransport(
-            lambda _r: httpx.Response(200, content=b"fresh", headers={"Content-Disposition": 'filename="new.txt"'})
-        ),
+        transport=httpx.MockTransport(issue5_handler),
     )
-    res = download_and_read_upload(vault, 88, cache_ttl_seconds=3600, http_client=http_ok)
+    res = download_and_read_upload(
+        vault,
+        88,
+        course_id=50,
+        cache_ttl_seconds=3600,
+        http_client=http_ok,
+    )
     assert res["text"] == "fresh"
     assert not orphan.exists()
     assert not stale_bin.exists()
@@ -405,13 +427,24 @@ def test_issue11_browser_login_resilient_permissions_and_cdp_suppress_origin(
         def close(self):
             pass
 
+    class DummySocket:
+        def close(self):
+            pass
+
     def fake_create_conn(_url, **kwargs):
         seen_kwargs.update(kwargs)
         return DummyWs()
 
+    monkeypatch.setattr(
+        browser_login.socket,
+        "create_connection",
+        lambda _addr, timeout=10: DummySocket(),
+    )
     monkeypatch.setattr(browser_login.websocket, "create_connection", fake_create_conn)
     browser_login._cdp_call("ws://127.0.0.1:9222/devtools/page/1", "Storage.getCookies")
     assert seen_kwargs.get("suppress_origin") is True
+    assert "socket" in seen_kwargs
+    assert "http_proxy_host" not in seen_kwargs
 
     # Mock httpx.Client inside _verify_and_find_timetable_url where permissions returns HTML
     class FakeResp:
@@ -462,6 +495,23 @@ def test_issue12_materials_login_redirect_403_disambiguation_and_direct_oversize
     )
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/courses/50/activities":
+            return httpx.Response(
+                200,
+                json={
+                    "activities": [
+                        {
+                            "id": 1,
+                            "title": "Files",
+                            "uploads": [
+                                {"id": 1, "name": "one.txt", "allow_download": True},
+                                {"id": 2, "name": "two.txt", "allow_download": True},
+                                {"id": 3, "name": "three.txt", "allow_download": True},
+                            ],
+                        }
+                    ]
+                },
+            )
         if request.url.path == "/api/uploads/1/blob":
             return httpx.Response(302, headers={"Location": "https://tcidentity.cityu.edu.mo/auth/login"})
         if request.url.path == "/api/uploads/2/blob":
@@ -476,15 +526,15 @@ def test_issue12_materials_login_redirect_403_disambiguation_and_direct_oversize
     http = TronClassHttpClient(vault, rpm=600, transport=httpx.MockTransport(handler))
 
     with pytest.raises(AppError) as redir_exc:
-        download_and_read_upload(vault, 1, http_client=http)
+        download_and_read_upload(vault, 1, course_id=50, http_client=http)
     assert redir_exc.value.code == "not_authenticated"
 
     with pytest.raises(AppError) as forb_exc:
-        download_and_read_upload(vault, 2, http_client=http)
+        download_and_read_upload(vault, 2, course_id=50, http_client=http)
     assert forb_exc.value.code == "forbidden"
 
     with pytest.raises(AppError) as big_exc:
-        download_and_read_upload(vault, 3, http_client=http)
+        download_and_read_upload(vault, 3, course_id=50, http_client=http)
     assert big_exc.value.code == "file_too_large"
     assert not (resolve_paths().materials_cache_dir / "upload_3.download").exists()
 
@@ -505,6 +555,19 @@ def test_issue14_app_center_uid_and_extracted_text_caching(
 
     def tc_handler(request: httpx.Request) -> httpx.Response:
         nonlocal user_index_hits, perm_hits
+        if request.url.path == "/api/courses/50/activities":
+            return httpx.Response(
+                200,
+                json={
+                    "activities": [
+                        {
+                            "id": 1,
+                            "title": "Files",
+                            "uploads": [{"id": 55, "name": "doc.txt", "allow_download": True}],
+                        }
+                    ]
+                },
+            )
         if request.url.path == "/user/index":
             user_index_hits += 1
             return httpx.Response(200, text="loadApps(1, 2, 'UID999')")
@@ -541,8 +604,8 @@ def test_issue14_app_center_uid_and_extracted_text_caching(
         return orig_extract(p, filename=filename)
 
     monkeypatch.setattr(mat_mod, "extract_document_text", counted_extract)
-    r1 = download_and_read_upload(vault, 55, offset=0, max_chars=5, http_client=http)
-    r2 = download_and_read_upload(vault, 55, offset=5, max_chars=5, http_client=http)
+    r1 = download_and_read_upload(vault, 55, course_id=50, offset=0, max_chars=5, http_client=http)
+    r2 = download_and_read_upload(vault, 55, course_id=50, offset=5, max_chars=5, http_client=http)
     assert r1["text"] == "Hello"
     assert r2["from_cache"] is True
     assert r2["text"] == " worl"

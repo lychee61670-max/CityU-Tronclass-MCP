@@ -122,8 +122,8 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
         <div>儲存時間：<strong id="saved_at">{saved_at}</strong></div>
       </div>
       <div class="row">
-        <button type="button" class="secondary" onclick="verifySession()">測試目前會話</button>
-        <button type="button" class="danger" onclick="logoutSession()">清除本地會話與金鑰</button>
+        <button id="verify-btn" type="button" class="secondary">測試目前會話</button>
+        <button id="logout-btn" type="button" class="danger">清除本地會話與金鑰</button>
       </div>
       <div id="global-msg" class="msg"></div>
     </div>
@@ -132,7 +132,7 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
       <h2>方式一（推薦）：一鍵瀏覽器登入（微軟 SSO + Authenticator）</h2>
       <p>點擊下方按鈕會在本機彈出一個臨時 Edge / Chrome 視窗並開啟學校登入頁；請在該視窗點擊「統一身份認證登入」完成微軟帳號與手機 Authenticator 驗證。登入成功後視窗會自動關閉，並加密儲存會話。</p>
       <div class="row">
-        <button id="browser-btn" type="button" onclick="startBrowserLogin()">啟動瀏覽器完成微軟 SSO 登入</button>
+        <button id="browser-btn" type="button">啟動瀏覽器完成微軟 SSO 登入</button>
       </div>
       <div id="browser-msg" class="msg"></div>
     </div>
@@ -140,7 +140,7 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
     <div class="card">
       <h2>方式二：瀏覽器 Cookie 手動匯入</h2>
       <p>若你已在 Edge / Chrome 登入 <code>tronclass.cityu.edu.mo</code>，可按 F12 打開 Network，複製任一 <code>/api/</code> 請求標頭中的 <code>Cookie</code> 值貼到下方。</p>
-      <form onsubmit="submitCookie(event)">
+      <form id="cookie-form" method="post" action="/api/import-cookie">
         <label for="cookie_header">瀏覽器 Cookie 字串</label>
         <textarea id="cookie_header" name="cookie_header" placeholder="session=...; ..." required></textarea>
         <div class="row"><button type="submit">驗證並儲存 Cookie</button></div>
@@ -154,7 +154,7 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
         <div class="notice" style="margin-top: 12px;">
           澳門城市大學學生目前全面使用「微軟統一身份認證 + Authenticator」。若你的帳號已遷移至微軟 SSO，請勿在此反覆輸入密碼，以免觸發短期「帳戶已停用」鎖定。
         </div>
-        <form onsubmit="submitPassword(event)">
+        <form id="password-form" method="post" action="/api/login">
           <label for="username">學號 / 帳號</label>
           <input id="username" name="username" autocomplete="username" required />
           <label for="password">密碼</label>
@@ -232,6 +232,11 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
       showMsg("global-msg", res.ok, "已清除本地加密會話與金鑰。");
       if (res.status) refreshMeta(res.status);
     }}
+    document.getElementById("verify-btn").addEventListener("click", verifySession);
+    document.getElementById("logout-btn").addEventListener("click", logoutSession);
+    document.getElementById("browser-btn").addEventListener("click", startBrowserLogin);
+    document.getElementById("cookie-form").addEventListener("submit", submitCookie);
+    document.getElementById("password-form").addEventListener("submit", submitPassword);
   </script>
 </body>
 </html>"""

@@ -39,8 +39,8 @@
 - **五大校園系統統一打通**：同時覆蓋 **TronClass**（課程、大綱、討論區、課堂、點名狀態、作業、公告、課件）、**URP 教務系統**（真實週課表、成績與 GPA、選課清單、教師 Office Hours、培養方案、學費賬單）、**圖書館系統**（Primo VE 館藏/索書號檢索、各校區開放時間、閉館公告）、**教務處網站**（選科指引公告與官方申請表格下載）與 **官方校曆 PDF**（免登入查詢）。
 - **原生適配微軟 SSO + Authenticator 二次驗證**：提供 `login-browser` 一鍵彈出 Edge / Chrome 登入窗口（支持 Windows / macOS `.app` / Linux），自動同步 `tronclass.cityu.edu.mo` 與 `urp.cityu.edu.mo` 多域名 Cookie。
 - **智能 URP 課表解析與 `.ics` 日曆導出**：直接讀取 URP 週課表，自動合併相鄰節次、標註「補課」與「停課」、跳過停課時段並保留澳門公眾假期標題，生成標準 RFC 5545（`Asia/Macau` 時區）`.ics`。
-- **無 Cookie 直連流式讀課件**：`read_course_file` 流式下載並快取課程文件（7 天 TTL 快取），支援 **PDF**、**PPTX（含表格與演講者備忘錄）**、**DOCX** 與純文本分頁提取。
-- **跨平台與 v0.6.0 安全/性能強化**：每課件原子文件鎖（避免並發互刪臨時檔）、`get_my_timetable` 預設僅抓本週大幅提速並支持整學期分頁、`allow_download=false` 合規檢查、公告/作業 HTML 轉純文字並脫敏學生姓名、429/5xx 退避重試與全站共享限速、以及可移植口令加密包 `export-session` / `import-session`（支援 Docker 無瀏覽器部署使用全部 URP 工具）。
+- **Agent 自主下載課件入口**：`list_course_files` 回傳章節／活動位置、`course_url` 與 `allow_download`；`get_course_file_download_link` 每次建立 120 秒有效、只能使用一次的下載連結，由工作 Agent 自行用 HTTP 下載。學校 Cookie 不會交給 Agent，MCP 不再自動解析 Word／PPT／PDF。
+- **跨平台與安全/性能強化**：配置頁 CSP 與 POST 表單相容、CDP 連線強制直連回環地址並忽略 `HTTP_PROXY`、遠端 HTTP 預設要求 TLS／HTTPS 反向代理、公開範例 Token 會被拒絕、課件下載必須帶 `course_id` 並在簽發及使用連結時重新校驗 `allow_download`、429/5xx 退避重試與全站共享限速，以及可移植口令加密包 `export-session` / `import-session`。
 
 ---
 
@@ -108,15 +108,15 @@ python3 -m venv .venv
 容器內無法直接彈出微軟 SSO 瀏覽器，請先在本機完成 `login-browser`，再用口令加密打包會話匯入容器（同時建議設置 `CITYU_TRONCLASS_MCP_VAULT_KEY` 注入加密金鑰）：
 
 ```bash
-export CITYU_TRONCLASS_MCP_HTTP_TOKEN="replace-with-at-least-16-chars-token"
-export CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE="your-transfer-passphrase"
+export CITYU_TRONCLASS_MCP_HTTP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 docker compose up -d --build
 
 # 在宿主机執行一次 login-browser 後，將雙端加密會話導入容器（含 TronClass + URP）
 cityu-tronclass-mcp export-session | docker exec -i -e CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE cityu-tronclass-mcp cityu-tronclass-mcp import-session --in -
 ```
 
-> 安全提示：`docker-compose.yml` 預設僅映射 `127.0.0.1:8765`；若對外網暴露且未配置 HTTPS 反向代理（`--trust-proxy`）或 `--ssl-certfile`，服務會在 stderr 印出明文傳輸警告。
+> 安全提示：`docker-compose.yml` 預設僅映射 `127.0.0.1:8765`，所以映像內以 `--insecure-http` 運行是僅限本機端口映射的明示例外。若直接對外網暴露，請移除 `--insecure-http`，改用 `--ssl-certfile` / `--ssl-keyfile` 或 `--trust-proxy` 放在 HTTPS 反向代理後；非本機明文啟動會被預設拒絕。遠端 Agent 下載課件時另需設定 `CITYU_TRONCLASS_MCP_PUBLIC_URL=https://你的域名`。
 
 安裝完成後，建議先把可執行文件路徑或簡稱記下來（Windows 爲 `.\.venv\Scripts\cityu-tronclass-mcp.exe`，macOS/Linux 爲 `./.venv/bin/cityu-tronclass-mcp`）。下面示例均以 `cityu-tronclass-mcp` 代指該命令。
 
@@ -163,13 +163,16 @@ cityu-tronclass-mcp connect generic
 
 #### 第三步（可選）：啟動 Streamable HTTP 模式
 
-如果你需要從遠端機器或瀏覽器端工具連接本服務，可以啟動 Streamable HTTP 傳輸。**從 `v0.5.0` 起，即使僅監聽本機 `127.0.0.1`，預設也會自動生成一次性 Bearer Token 並輸出到 stderr**（如明確不需要驗證可加 `--no-auth`）；綁定非本機位址時**必須**顯式傳入 `--allow-remote` 且設置不少於 16 個字元的 `CITYU_TRONCLASS_MCP_HTTP_TOKEN`，並強烈建議置於 HTTPS 反向代理之後或傳入 `--ssl-certfile` / `--ssl-keyfile`：
+如果你需要從遠端機器或瀏覽器端工具連接本服務，可以啟動 Streamable HTTP 傳輸。即使僅監聽本機 `127.0.0.1`，預設也會自動生成一次性 Bearer Token 並輸出到 stderr（如明確不需要驗證可加 `--no-auth`）。綁定非本機位址時，必須同時提供 `--allow-remote`、高熵 `CITYU_TRONCLASS_MCP_HTTP_TOKEN`，以及 TLS（`--ssl-certfile` / `--ssl-keyfile`）或明確聲明前置 HTTPS 反向代理的 `--trust-proxy`；否則服務拒絕啟動。只有你明確接受明文傳輸風險時才加 `--insecure-http`。
 
 ```powershell
 # Windows PowerShell 遠端模式示例
-$env:CITYU_TRONCLASS_MCP_HTTP_TOKEN = "your-random-token-at-least-16-chars"
-cityu-tronclass-mcp serve --transport streamable-http --host 0.0.0.0 --port 8765 --allow-remote --ssl-certfile cert.pem --ssl-keyfile key.pem
+$env:CITYU_TRONCLASS_MCP_HTTP_TOKEN = (python -c "import secrets; print(secrets.token_urlsafe(32))")
+$env:CITYU_TRONCLASS_MCP_PUBLIC_URL = "https://mcp.example.com"
+cityu-tronclass-mcp serve --transport streamable-http --host 0.0.0.0 --port 8765 --allow-remote --trust-proxy --public-url $env:CITYU_TRONCLASS_MCP_PUBLIC_URL
 ```
+
+本機 stdio 模式首次要求下載課件時，MCP 會自動啟動只綁定 `127.0.0.1` 的臨時下載入口；Streamable HTTP 模式則使用 `--public-url` / `CITYU_TRONCLASS_MCP_PUBLIC_URL` 對應站點的 `/downloads/<一次性口令>`。該網址本身是 120 秒、一次性的下載憑證，Agent 直接 GET 即可，不需要把主 MCP Bearer Token 交給它。
 
 僅本機調試（無需 `--allow-remote`，會自動印出本機 Bearer Token）：
 
@@ -199,7 +202,7 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 | | `cityu-tronclass-mcp export-timetable-ics --out cityu-timetable.ics` | 導出整學期 URP 真實課表 `.ics`（默認合併 15 分鐘間隔與 15 分鐘前提醒） |
 | | `cityu-tronclass-mcp export-todos-ics --out cityu-todos.ics` | 將 TronClass 所有未完成作業 DDL 導出為 `.ics` |
 | **學習與教務** | `cityu-tronclass-mcp files <course_id>` | 列出某門課在 TronClass 上的全部可下載附件與 `upload_id` |
-| | `cityu-tronclass-mcp read-file <upload_id>` | 流式下載並分頁讀取 PDF / PPTX / DOCX / TXT 內容 |
+| | `cityu-tronclass-mcp read-file <upload_id> --course-id <course_id>` | CLI 專用的課件文字提取（需明確指定所屬課程以校驗 `allow_download`） |
 | | `cityu-tronclass-mcp grades` | 匯總 URP 歷年每學期成績、學分與 GPA |
 | | `cityu-tronclass-mcp course-list` | 查看 URP 選課清單、學分、授課教師與教室 |
 | | `cityu-tronclass-mcp tutoring --keyword "..."` | 查詢授課教師 Office Hours（加 `--all` 可搜全校教師） |
@@ -249,8 +252,8 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 | `list_course_classrooms` | TronClass | 列出指定課程的線下課堂安排清單 |
 | `get_course_modules` | TronClass | 獲取指定課程的章節模塊與教學大綱結構 |
 | `list_course_materials` | TronClass | 獲取課程內的教學活動與學習資料明細 |
-| `list_course_files` | TronClass | 扁平化列出課程全部可下載附件（`upload_id`、大小、類型、是否允許下載） |
-| `read_course_file` | `tcmedia` | 無 Cookie 流式下載並分頁提取 PDF / PPTX / DOCX / TXT（傳入 `course_id` 時自動校驗 `allow_download`） |
+| `list_course_files` | TronClass | 列出課程附件的章節／活動位置、`course_url`、`upload_id`、大小與 `allow_download` |
+| `get_course_file_download_link` | TronClass / `tcmedia` | 校驗課程歸屬及 `allow_download` 後，簽發 120 秒、一次性的 Agent 下載連結；Agent 自行用 HTTP 下載文件，不接觸學校 Cookie |
 | `list_todos` | TronClass | 匯總跨課程的待辦任務與作業截止時間（DDL） |
 | `list_course_assignments` | TronClass | 獲取指定課程的作業列表（分頁查詢） |
 | `get_assignment_detail` | TronClass | 獲取單個作業的詳細要求、附件與個人提交狀態 |

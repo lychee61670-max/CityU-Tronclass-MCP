@@ -2,6 +2,14 @@
 
 All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
+## [Unreleased]
+
+### Security, Agent Downloads & CI Fixes
+- **Setup page CSP fix**: Replaced inline `onclick`/`onsubmit` attributes (blocked by the nonce-only CSP) with nonce-script `addEventListener` bindings and explicit POST form actions; prevents passwords/cookies from falling back to GET URLs and browser history.
+- **Agent-controlled courseware downloads**: Replaced MCP `read_course_file` with `list_course_files` location metadata and `get_course_file_download_link`, which enforces `course_id` ownership and `allow_download`, returns a 120-second single-use capability URL, and lets the working Agent download via HTTP for both stdio (loopback helper) and Streamable HTTP (configured public URL).
+- **Hardening**: CDP WebSocket now bypasses `HTTP_PROXY` via a pre-connected loopback socket; non-loopback HTTP fails closed without TLS/`--trust-proxy` unless `--insecure-http` is explicit; public placeholder Bearer tokens are rejected; Windows/POSIX vault permission failures now abort instead of being silently cached; CLI Office/PDF parsing gained archive/page/character limits.
+- **CI**: The hosted `macos-verify` job caused 15-minute runner-acquisition cancellations on push. macOS verification is now opt-in via `workflow_dispatch`, while normal CI remains fully blocking on Linux/Windows test and wheel-build jobs.
+
 ## [0.6.0] - 2026-12-17
 
 ### Fixed, Hardened & Improved (Issue #2 & CI)

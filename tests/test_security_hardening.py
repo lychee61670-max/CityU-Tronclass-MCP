@@ -209,6 +209,23 @@ def test_material_cache_ttl_and_metadata_sidecar(isolated_env: Path) -> None:
     calls = 0
 
     def tc_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/courses/50/activities":
+            return httpx.Response(
+                200,
+                json={
+                    "activities": [
+                        {
+                            "id": 1,
+                            "title": "Files",
+                            "uploads": [{"id": 7, "name": "note.txt", "allow_download": True}],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/courses/50/modules":
+            return httpx.Response(404)
+        if request.url.path != "/api/uploads/7/blob":
+            return httpx.Response(404)
         nonlocal calls
         calls += 1
         return httpx.Response(
@@ -218,12 +235,12 @@ def test_material_cache_ttl_and_metadata_sidecar(isolated_env: Path) -> None:
         )
 
     http_client = TronClassHttpClient(vault, rpm=600, transport=httpx.MockTransport(tc_handler))
-    r1 = download_and_read_upload(vault, 7, http_client=http_client)
+    r1 = download_and_read_upload(vault, 7, course_id=50, http_client=http_client)
     assert r1["from_cache"] is False
     assert r1["text"] == "content-1"
 
     # Expired TTL triggers refresh download
-    r2 = download_and_read_upload(vault, 7, cache_ttl_seconds=0, http_client=http_client)
+    r2 = download_and_read_upload(vault, 7, course_id=50, cache_ttl_seconds=0, http_client=http_client)
     assert r2["from_cache"] is False
     assert r2["text"] == "content-2"
     meta = json.loads((resolve_paths().materials_cache_dir / "upload_7.meta.json").read_text(encoding="utf-8"))

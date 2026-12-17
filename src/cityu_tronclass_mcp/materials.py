@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import threading
 import time
+import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -34,13 +35,17 @@ from .vault import SessionVault, _cross_process_lock
 MAX_MATERIAL_BYTES = 25 * 1024 * 1024
 DEFAULT_MATERIAL_CACHE_TTL_SECONDS = 7 * 86400
 ORPHAN_DOWNLOAD_MAX_AGE_SECONDS = 600
+MAX_PDF_PAGES = 300
+MAX_PPTX_SLIDES = 300
+MAX_EXTRACTED_CHARS = 600_000
+MAX_ARCHIVE_ENTRIES = 2000
+MAX_ARCHIVE_ENTRY_BYTES = 40 * 1024 * 1024
+MAX_ARCHIVE_UNCOMPRESSED_BYTES = 80 * 1024 * 1024
 TEXT_EXTENSIONS = frozenset({".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm", ".py", ".sql", ".js", ".ts"})
 CD_FILENAME_RE = re.compile(r"""filename\*?=(?:UTF-8''|"?)([^";]+)""", re.IGNORECASE)
 
 _UPLOAD_LOCKS_GUARD = threading.Lock()
 _UPLOAD_LOCKS: dict[tuple[Path, int], threading.Lock] = {}
-_POLICY_LOCK = threading.Lock()
-_UPLOAD_DOWNLOAD_POLICY: dict[int, bool | None] = {}
 
 
 def _get_upload_lock(target_dir: Path, upload_id: int) -> threading.Lock:
@@ -51,12 +56,6 @@ def _get_upload_lock(target_dir: Path, upload_id: int) -> threading.Lock:
             lock = threading.Lock()
             _UPLOAD_LOCKS[key] = lock
         return lock
-
-
-def reset_upload_policy_cache() -> None:
-    """Clear cached `upload_id -> allow_download` policy map (for tests)."""
-    with _POLICY_LOCK:
-        _UPLOAD_DOWNLOAD_POLICY.clear()
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
@@ -79,6 +78,39 @@ def _safe_filename(name: str, fallback: str) -> str:
     return cleaned or fallback
 
 
+def _truncate_text(text: str) -> tuple[str, bool]:
+    if len(text) <= MAX_EXTRACTED_CHARS:
+        return text, False
+    return text[:MAX_EXTRACTED_CHARS], True
+
+
+def _validate_office_archive(file_path: Path) -> None:
+    """Reject ZIP-based Office files that would expand to unsafe memory sizes."""
+    try:
+        with zipfile.ZipFile(file_path) as archive:
+            infos = archive.infolist()
+            if len(infos) > MAX_ARCHIVE_ENTRIES:
+                raise AppError(
+                    "document_too_complex",
+                    f"文件包含過多內部檔案（超過 {MAX_ARCHIVE_ENTRIES} 個），已拒絕解析。",
+                )
+            total_uncompressed = 0
+            for info in infos:
+                total_uncompressed += max(0, int(info.file_size))
+                if info.file_size > MAX_ARCHIVE_ENTRY_BYTES:
+                    raise AppError(
+                        "document_too_complex",
+                        "文件內單一部件解壓後過大，已拒絕解析。",
+                    )
+                if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                    raise AppError(
+                        "document_too_complex",
+                        "文件解壓後總大小超過安全上限，已拒絕解析。",
+                    )
+    except zipfile.BadZipFile as exc:
+        raise AppError("document_parse_failed", "Office 文件壓縮結構損壞。") from exc
+
+
 def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dict[str, Any]]:
     """Extract readable text from PDF, PPTX, DOCX, or plain-text files."""
     ext = Path(filename or file_path.name).suffix.lower()
@@ -86,13 +118,29 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
     if ext == ".pdf":
         reader = PdfReader(str(file_path))
         total_pages = len(reader.pages)
+        if total_pages > MAX_PDF_PAGES:
+            raise AppError(
+                "document_too_complex",
+                f"PDF 頁數超過 {MAX_PDF_PAGES} 頁安全上限，已拒絕解析。",
+            )
         chunks: list[str] = []
         non_ws = 0
+        total_chars = 0
+        truncated = False
         for idx, page in enumerate(reader.pages, start=1):
             text = (page.extract_text() or "").strip()
             non_ws += len("".join(text.split()))
             if text:
-                chunks.append(f"--- Page {idx} ---\n{text}")
+                block = f"--- Page {idx} ---\n{text}"
+                if total_chars + len(block) > MAX_EXTRACTED_CHARS:
+                    remaining = MAX_EXTRACTED_CHARS - total_chars
+                    if remaining > 0:
+                        chunks.append(block[:remaining])
+                        total_chars += remaining
+                    truncated = True
+                    break
+                chunks.append(block)
+                total_chars += len(block)
         full_text = "\n\n".join(chunks)
         needs_visual = non_ws < 40
         meta: dict[str, Any] = {
@@ -100,14 +148,24 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
             "format": "pdf",
             "total_pages": total_pages,
             "needs_visual_review": needs_visual,
+            "truncated": truncated,
         }
         if needs_visual:
             meta["note"] = "此 PDF 提取出的純文字極少，可能為掃描圖片或向量簡報。"
         return full_text, meta
 
     if ext == ".pptx":
+        _validate_office_archive(file_path)
         prs = Presentation(str(file_path))
+        total_slides = len(prs.slides)
+        if total_slides > MAX_PPTX_SLIDES:
+            raise AppError(
+                "document_too_complex",
+                f"簡報頁數超過 {MAX_PPTX_SLIDES} 頁安全上限，已拒絕解析。",
+            )
         slides_text: list[str] = []
+        total_chars = 0
+        truncated = False
         for idx, slide in enumerate(prs.slides, start=1):
             lines: list[str] = []
             for shape in slide.shapes:
@@ -126,30 +184,58 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
                 if notes_frame and notes_frame.text.strip():
                     lines.append(f"[講者備忘] {' '.join(notes_frame.text.split())}")
             if lines:
-                slides_text.append(f"--- Slide {idx} ---\n" + "\n".join(lines))
+                block = f"--- Slide {idx} ---\n" + "\n".join(lines)
+                if total_chars + len(block) > MAX_EXTRACTED_CHARS:
+                    remaining = MAX_EXTRACTED_CHARS - total_chars
+                    if remaining > 0:
+                        slides_text.append(block[:remaining])
+                    truncated = True
+                    break
+                slides_text.append(block)
+                total_chars += len(block)
         return "\n\n".join(slides_text), {
             "supported_text": True,
             "format": "pptx",
-            "total_slides": len(prs.slides),
+            "total_slides": total_slides,
+            "truncated": truncated,
         }
 
     if ext == ".docx":
+        _validate_office_archive(file_path)
         document = docx.Document(str(file_path))
         parts: list[str] = []
+        total_chars = 0
+        truncated = False
         for para in document.paragraphs:
             txt = " ".join(para.text.split())
             if txt:
                 parts.append(txt)
-        for table in document.tables:
-            for row in table.rows:
-                cells = [" ".join(cell.text.split()) for cell in row.cells]
-                if any(cells):
-                    parts.append(" | ".join(cells))
-        return "\n".join(parts), {
+                total_chars += len(txt) + 1
+                if total_chars >= MAX_EXTRACTED_CHARS:
+                    truncated = True
+                    break
+        if not truncated:
+            for table in document.tables:
+                for row in table.rows:
+                    cells = [" ".join(cell.text.split()) for cell in row.cells]
+                    if any(cells):
+                        line = " | ".join(cells)
+                        parts.append(line)
+                        total_chars += len(line) + 1
+                        if total_chars >= MAX_EXTRACTED_CHARS:
+                            truncated = True
+                            break
+                    if truncated:
+                        break
+                if truncated:
+                    break
+        text, cut_again = _truncate_text("\n".join(parts))
+        return text, {
             "supported_text": True,
             "format": "docx",
             "paragraph_count": len(document.paragraphs),
             "table_count": len(document.tables),
+            "truncated": truncated or cut_again,
         }
 
     if ext in TEXT_EXTENSIONS:
@@ -161,7 +247,8 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
                 break
             except UnicodeDecodeError:
                 continue
-        return decoded, {"supported_text": True, "format": ext.lstrip(".")}
+        decoded, truncated = _truncate_text(decoded)
+        return decoded, {"supported_text": True, "format": ext.lstrip("."), "truncated": truncated}
 
     return "", {
         "supported_text": False,
@@ -170,9 +257,61 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
     }
 
 
+def _index_course_modules(tc: TronClassClient, course_id: int) -> dict[str, str]:
+    try:
+        data = tc.get_course_modules(course_id)
+    except AppError as exc:
+        if exc.code == "not_authenticated":
+            raise
+        return {}
+    index: dict[str, str] = {}
+
+    def walk(items: Any, parents: list[str]) -> None:
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            title = str(
+                item.get("title")
+                or item.get("traditional_name")
+                or item.get("name")
+                or item.get("english_name")
+                or ""
+            ).strip()
+            path = [*parents, title] if title else list(parents)
+            module_id = item.get("module_id") or item.get("moduleId") or item.get("id")
+            if module_id is not None and path:
+                index[str(module_id)] = " / ".join(path)
+            for child_key in ("modules", "children", "items"):
+                walk(item.get(child_key), path)
+
+    modules = data.get("modules") if isinstance(data, dict) else None
+    walk(modules, [])
+    return index
+
+
+def _activity_module_id(act: dict[str, Any]) -> str:
+    for key in ("module_id", "moduleId", "chapter_id", "chapterId"):
+        value = act.get(key)
+        if value not in (None, ""):
+            return str(value)
+    module = act.get("module")
+    if isinstance(module, dict):
+        value = module.get("module_id") or module.get("moduleId") or module.get("id")
+        return str(value) if value not in (None, "") else ""
+    if isinstance(module, (str, int)):
+        return str(module)
+    return ""
+
+
 def list_course_files(tc: TronClassClient, course_id: int) -> dict[str, Any]:
-    """Flatten downloadable upload entries across a course's TronClass activities."""
+    """Flatten course uploads with module/activity location and download permissions."""
+    if course_id <= 0:
+        raise AppError("invalid_course_id", "course_id 必須為正整數。")
     data = tc.list_course_materials(course_id)
+    module_index = _index_course_modules(tc, course_id)
+    course_url = f"{BASE_URL}/course/{course_id}/content#/"
     files: list[dict[str, Any]] = []
     for act in data.get("activities", []):
         if not isinstance(act, dict):
@@ -180,14 +319,14 @@ def list_course_files(tc: TronClassClient, course_id: int) -> dict[str, Any]:
         act_id = act.get("id")
         act_title = act.get("title") or ""
         act_type = act.get("type") or ""
+        module_id = _activity_module_id(act)
+        module_title = module_index.get(module_id, "")
         for up in act.get("uploads") or []:
             if not isinstance(up, dict) or not up.get("id"):
                 continue
             uid = up.get("id")
             allow_dl = up.get("allow_download")
-            if isinstance(uid, int):
-                with _POLICY_LOCK:
-                    _UPLOAD_DOWNLOAD_POLICY[uid] = allow_dl if isinstance(allow_dl, bool) else None
+            path_parts = [part for part in (module_title, str(act_title).strip(), str(up.get("name") or "").strip()) if part]
             files.append(
                 {
                     "upload_id": uid,
@@ -195,9 +334,15 @@ def list_course_files(tc: TronClassClient, course_id: int) -> dict[str, Any]:
                     "size": up.get("size"),
                     "type": up.get("type") or "",
                     "allow_download": allow_dl,
+                    "downloadable": allow_dl is not False,
+                    "course_id": course_id,
+                    "course_url": course_url,
+                    "module_id": module_id or None,
+                    "module_title": module_title,
                     "activity_id": act_id,
                     "activity_title": act_title,
                     "activity_type": act_type,
+                    "location_text": " → ".join(path_parts),
                 }
             )
     return {
@@ -205,6 +350,7 @@ def list_course_files(tc: TronClassClient, course_id: int) -> dict[str, Any]:
         "source_url": data.get("source_url", ""),
         "fetched_at": data.get("fetched_at", datetime.now(UTC).isoformat()),
         "course_id": course_id,
+        "course_url": course_url,
         "file_count": len(files),
         "files": files,
     }
@@ -326,31 +472,164 @@ def _load_fresh_cached_upload(
     return candidate, stored_filename or candidate.name, extracted_path, extract_meta
 
 
-def _check_upload_download_policy(
+def find_upload_in_listing(listing: dict[str, Any], upload_id: int) -> dict[str, Any] | None:
+    for item in listing.get("files", []):
+        if isinstance(item, dict) and item.get("upload_id") == upload_id:
+            return item
+    return None
+
+
+def require_downloadable_upload(
+    tc: TronClassClient,
+    course_id: int,
     upload_id: int,
     *,
-    course_id: int = 0,
-    tronclass: TronClassClient | None = None,
-) -> None:
-    with _POLICY_LOCK:
-        policy = _UPLOAD_DOWNLOAD_POLICY.get(upload_id)
-    if policy is None and course_id > 0 and tronclass is not None:
-        list_course_files(tronclass, course_id)
-        with _POLICY_LOCK:
-            policy = _UPLOAD_DOWNLOAD_POLICY.get(upload_id)
-    if policy is False:
+    listing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve upload ownership and enforce allow_download before any blob request."""
+    if course_id <= 0:
+        raise AppError(
+            "course_id_required",
+            "下載或解讀課件前必須提供所屬課程的 course_id。",
+            hint="請先呼叫 list_course_files(course_id) 確認附件位置，再帶入該 course_id。",
+        )
+    if upload_id <= 0:
+        raise AppError("invalid_upload_id", "upload_id 必須為正整數。")
+    effective_listing = listing if listing is not None else list_course_files(tc, course_id)
+    upload = find_upload_in_listing(effective_listing, upload_id)
+    if upload is None:
+        raise AppError(
+            "upload_not_found_in_course",
+            f"upload_id={upload_id} 不在課程 {course_id} 的可見附件清單中，已拒絕下載。",
+            hint="請重新呼叫 list_course_files，確認 upload_id 與 course_id 是否配對。",
+        )
+    if upload.get("allow_download") is False:
         raise AppError(
             "download_not_allowed",
             f"該課件（upload_id={upload_id}）已被授課教師設為禁止下載（allow_download=false），已拒絕下載與快取。",
             hint="若需閱讀內容，請直接在 TronClass 網頁線上預覽。",
         )
+    return upload
+
+
+def _download_upload_to_staged_path(
+    vault: SessionVault,
+    upload_id: int,
+    staged_path: Path,
+    *,
+    filename_hint: str = "",
+    http_client: TronClassHttpClient | None = None,
+    media_transport: httpx.BaseTransport | None = None,
+) -> tuple[str, dict[str, str], str]:
+    blob_path = f"/api/uploads/{upload_id}/blob"
+    source_url = f"{BASE_URL}{blob_path}"
+    resolved_name = _safe_filename(filename_hint, "") if filename_hint.strip() else ""
+    client = http_client or TronClassHttpClient(vault)
+    signed_redirect_url: str | None = None
+
+    with client.stream_first_hop(blob_path, accept="*/*", timeout=30.0) as (
+        status_code,
+        first_headers,
+        first_final_url,
+        iter_bytes_fn,
+    ):
+        headers_lower = first_headers
+        final_url = first_final_url
+        if 300 <= status_code < 400:
+            location = headers_lower.get("location", "")
+            if not location:
+                raise AppError("download_failed", "課件下載未返回有效的重導向位址。")
+            candidate_url = urljoin(source_url, location)
+            if is_login_redirect_url(candidate_url):
+                raise AppError(
+                    "not_authenticated",
+                    "課件下載會話已失效並被重導向至登入頁。",
+                    hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                )
+            ensure_allowed_url(
+                candidate_url,
+                allowed_hosts=ALLOWED_MEDIA_HOSTS,
+                error_code="disallowed_media_host",
+            )
+            signed_redirect_url = candidate_url
+        elif status_code >= 400:
+            raise AppError("download_failed", f"下載課件失敗（HTTP {status_code}）。")
+        else:
+            content_len = headers_lower.get("content-length", "")
+            if content_len.isdigit() and int(content_len) > MAX_MATERIAL_BYTES:
+                raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
+            total = 0
+            with staged_path.open("wb") as fh:
+                for chunk in iter_bytes_fn(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_MATERIAL_BYTES:
+                        raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
+                    fh.write(chunk)
+
+    if signed_redirect_url is not None:
+        _, headers_lower, final_url = stream_download_verified(
+            signed_redirect_url,
+            staged_path,
+            allowed_hosts=ALLOWED_MEDIA_HOSTS,
+            max_bytes=MAX_MATERIAL_BYTES,
+            cookies=None,
+            timeout=30.0,
+            transport=media_transport,
+            host_error_code="disallowed_media_host",
+            size_error_code="file_too_large",
+            fetch_error_code="download_failed",
+        )
+
+    if not resolved_name:
+        cd = headers_lower.get("content-disposition", "")
+        cd_match = CD_FILENAME_RE.search(cd)
+        if cd_match:
+            resolved_name = _safe_filename(unquote(cd_match.group(1).strip('"')), "")
+    if not resolved_name:
+        url_name = Path(urlparse(final_url).path).name
+        resolved_name = _safe_filename(unquote(url_name), f"upload_{upload_id}")
+    return resolved_name, headers_lower, final_url
+
+
+def download_upload_to_temp(
+    vault: SessionVault,
+    upload_id: int,
+    target_dir: Path,
+    *,
+    filename_hint: str = "",
+    http_client: TronClassHttpClient | None = None,
+    media_transport: httpx.BaseTransport | None = None,
+) -> tuple[Path, str]:
+    """Download one upload to a private temporary file for a one-time agent link."""
+    if upload_id <= 0:
+        raise AppError("invalid_upload_id", "upload_id 必須為正整數。")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".agent_{upload_id}_", suffix=".part", dir=str(target_dir))
+    os.close(fd)
+    staged_path = Path(tmp_name)
+    try:
+        resolved_name, _, _ = _download_upload_to_staged_path(
+            vault,
+            upload_id,
+            staged_path,
+            filename_hint=filename_hint,
+            http_client=http_client,
+            media_transport=media_transport,
+        )
+        return staged_path, resolved_name
+    except Exception:
+        with contextlib.suppress(OSError):
+            staged_path.unlink(missing_ok=True)
+        raise
 
 
 def download_and_read_upload(
     vault: SessionVault,
     upload_id: int,
     *,
-    course_id: int = 0,
+    course_id: int,
     filename: str = "",
     offset: int = 0,
     max_chars: int = 12000,
@@ -365,7 +644,9 @@ def download_and_read_upload(
     if upload_id <= 0:
         raise AppError("invalid_upload_id", "upload_id 必須為正整數。")
 
-    _check_upload_download_policy(upload_id, course_id=course_id, tronclass=tronclass)
+    client = http_client or TronClassHttpClient(vault)
+    resolved_tc = tronclass or TronClassClient(client)
+    upload_meta = require_downloadable_upload(resolved_tc, course_id, upload_id)
 
     target_dir = cache_dir or resolve_paths().materials_cache_dir
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -374,7 +655,10 @@ def download_and_read_upload(
 
     blob_path = f"/api/uploads/{upload_id}/blob"
     source_url = f"{BASE_URL}{blob_path}"
-    requested_name = _safe_filename(filename, "") if filename.strip() else ""
+    requested_name = _safe_filename(
+        filename if filename.strip() else str(upload_meta.get("name") or ""),
+        "",
+    )
 
     lock_file = target_dir / f".upload_{upload_id}.lock"
     with _get_upload_lock(target_dir, upload_id), _cross_process_lock(lock_file):
@@ -396,75 +680,19 @@ def download_and_read_upload(
         if cached is not None:
             cached_path, resolved_name, extracted_path_hit, extract_meta_hit = cached
         else:
-            client = http_client or TronClassHttpClient(vault)
-            resolved_name = requested_name
             fd, tmp_dl = tempfile.mkstemp(prefix=f".upload_{upload_id}_", suffix=".download", dir=str(target_dir))
             os.close(fd)
             staged_path = Path(tmp_dl)
-            signed_redirect_url: str | None = None
 
             try:
-                with client.stream_first_hop(blob_path, accept="*/*", timeout=30.0) as (
-                    status_code,
-                    headers_lower,
-                    final_url,
-                    iter_bytes_fn,
-                ):
-                    if 300 <= status_code < 400:
-                        location = headers_lower.get("location", "")
-                        if not location:
-                            raise AppError("download_failed", "課件下載未返回有效的重導向位址。")
-                        candidate_url = urljoin(source_url, location)
-                        if is_login_redirect_url(candidate_url):
-                            raise AppError(
-                                "not_authenticated",
-                                "課件下載會話已失效並被重導向至登入頁。",
-                                hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
-                            )
-                        ensure_allowed_url(
-                            candidate_url,
-                            allowed_hosts=ALLOWED_MEDIA_HOSTS,
-                            error_code="disallowed_media_host",
-                        )
-                        signed_redirect_url = candidate_url
-                    elif status_code >= 400:
-                        raise AppError("download_failed", f"下載課件失敗（HTTP {status_code}）。")
-                    else:
-                        content_len = headers_lower.get("content-length", "")
-                        if content_len.isdigit() and int(content_len) > MAX_MATERIAL_BYTES:
-                            raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
-                        total = 0
-                        with staged_path.open("wb") as fh:
-                            for chunk in iter_bytes_fn(chunk_size=65536):
-                                if not chunk:
-                                    continue
-                                total += len(chunk)
-                                if total > MAX_MATERIAL_BYTES:
-                                    raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
-                                fh.write(chunk)
-
-                if signed_redirect_url is not None:
-                    _, headers_lower, final_url = stream_download_verified(
-                        signed_redirect_url,
-                        staged_path,
-                        allowed_hosts=ALLOWED_MEDIA_HOSTS,
-                        max_bytes=MAX_MATERIAL_BYTES,
-                        cookies=None,  # Cookieless download for signed media URL
-                        timeout=30.0,
-                        transport=media_transport,
-                        host_error_code="disallowed_media_host",
-                        size_error_code="file_too_large",
-                        fetch_error_code="download_failed",
-                    )
-
-                if not resolved_name:
-                    cd = headers_lower.get("content-disposition", "")
-                    cd_match = CD_FILENAME_RE.search(cd)
-                    if cd_match:
-                        resolved_name = _safe_filename(unquote(cd_match.group(1).strip('"')), "")
-                if not resolved_name:
-                    url_name = Path(urlparse(final_url).path).name
-                    resolved_name = _safe_filename(unquote(url_name), f"upload_{upload_id}")
+                resolved_name, _, _ = _download_upload_to_staged_path(
+                    vault,
+                    upload_id,
+                    staged_path,
+                    filename_hint=requested_name,
+                    http_client=client,
+                    media_transport=media_transport,
+                )
 
                 ext = Path(resolved_name).suffix.lower() or ".bin"
                 cached_path = target_dir / f"upload_{upload_id}{ext}"
