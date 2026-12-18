@@ -24,6 +24,7 @@ from .config import (
     ALLOWED_AUTH_HOSTS,
     BASE_URL,
     DEFAULT_USER_AGENT,
+    EPHEMERAL_ENV,
     LOGIN_URL,
     TRONCLASS_HOST,
     URP_HOST,
@@ -36,6 +37,38 @@ from .tronclass import LOAD_APPS_UID_RE
 from .vault import SessionRecord, SessionVault, StoredCookie, _cross_process_lock, mask_account
 
 logger = logging.getLogger(__name__)
+PROFILE_RISK_WARNING_MARKER = ".browser-profile-risk-warning-shown"
+PROFILE_RISK_WARNING = (
+    "[cityu-tronclass-mcp] 風險提示：持久化 browser-profile 會保存 Microsoft/CityU SSO 瀏覽器會話，"
+    "只靠本機作業系統帳號權限與瀏覽器自身保護，未經本專案的 Fernet／Keyring 加密，"
+    "保護強度低於 session.enc。共用電腦或不希望保留 SSO 時，請使用 `login-browser --ephemeral` "
+    f"或設定 {EPHEMERAL_ENV}=1；`logout` 會刪除此配置。此提示只顯示一次。"
+)
+
+
+def is_ephemeral_env() -> bool:
+    """Return True when the user opted into an ephemeral browser profile via env."""
+    return os.environ.get(EPHEMERAL_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def maybe_warn_profile_risk(
+    *,
+    ephemeral: bool | None = None,
+    paths: AppPaths | None = None,
+    stream: Any = None,
+) -> bool:
+    """Print the persistent browser-profile risk notice once, unless using ephemeral mode."""
+    use_ephemeral = is_ephemeral_env() if ephemeral is None else ephemeral
+    if use_ephemeral:
+        return False
+    resolved_paths = paths or resolve_paths()
+    marker = resolved_paths.data_dir / PROFILE_RISK_WARNING_MARKER
+    if marker.exists():
+        return False
+    print(PROFILE_RISK_WARNING, file=stream or sys.stderr)
+    with contextlib.suppress(OSError):
+        marker.write_text("shown\n", encoding="utf-8")
+    return True
 
 
 def find_system_browser(override: str = "") -> Path:
@@ -283,7 +316,7 @@ def _cleanup_temp_dir(tmp_dir: str) -> None:
 
 def _prepare_browser_profile(
     *,
-    ephemeral: bool = False,
+    ephemeral: bool | None = None,
     paths: AppPaths | None = None,
 ) -> tuple[Path, bool]:
     """Return (profile_dir, should_delete_after_login).
@@ -291,7 +324,8 @@ def _prepare_browser_profile(
     The default dedicated profile keeps Microsoft/CityU SSO cookies so later
     logins can renew sessions without repeating Authenticator every time.
     """
-    if ephemeral:
+    use_ephemeral = is_ephemeral_env() if ephemeral is None else ephemeral
+    if use_ephemeral:
         return Path(tempfile.mkdtemp(prefix="cityu-mcp-browser-")), True
     resolved_paths = paths or resolve_paths()
     profile_dir = resolved_paths.data_dir / "browser-profile"
@@ -366,7 +400,7 @@ def login_via_browser(
     timeout_seconds: int = 120,
     browser_path: str = "",
     include_urp_sso: bool = True,
-    ephemeral: bool = False,
+    ephemeral: bool | None = None,
     paths: AppPaths | None = None,
 ) -> SessionRecord:
     """Launch local Edge/Chrome using a persistent (default) or ephemeral SSO profile."""

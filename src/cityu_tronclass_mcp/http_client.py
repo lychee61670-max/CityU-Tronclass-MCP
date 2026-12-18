@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import random
 import tempfile
@@ -23,6 +24,7 @@ from .config import (
     IDENTITY_HOST,
     TRONCLASS_HOST,
     TRONCLASS_RPM_ENV,
+    URP_HOST,
     build_ssl_context,
     configured_rpm,
 )
@@ -55,8 +57,84 @@ class RateLimiter:
             self._sleeper(delay)
 
 
+CIRCUIT_FAILURE_STATUSES = frozenset({403, 429})
+CIRCUIT_FAILURE_THRESHOLD = 3
+CIRCUIT_COOLDOWN_SECONDS = 60.0
+
+
+class CircuitBreaker:
+    """Per-host circuit breaker for repeated 429/403 rate-limit responses."""
+
+    def __init__(
+        self,
+        *,
+        name: str = "",
+        threshold: int = CIRCUIT_FAILURE_THRESHOLD,
+        cooldown_seconds: float = CIRCUIT_COOLDOWN_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.name = name
+        self.threshold = max(1, int(threshold))
+        self.cooldown_seconds = max(1.0, float(cooldown_seconds))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._consecutive_failures = 0
+        self._opened_until = 0.0
+        self._last_failure_status: int | None = None
+
+    def _refresh_open_locked(self, now: float) -> None:
+        if self._opened_until and now >= self._opened_until:
+            self._opened_until = 0.0
+            self._consecutive_failures = 0
+            self._last_failure_status = None
+
+    def ensure_allowed(self) -> None:
+        with self._lock:
+            now = self._clock()
+            self._refresh_open_locked(now)
+            if self._opened_until > now:
+                remaining = max(1, math.ceil(self._opened_until - now))
+                target = self.name or "校方服務"
+                raise AppError(
+                    "circuit_open",
+                    f"{target} 連續限流（HTTP 429/403），已熔斷，請約 {remaining} 秒後再試。",
+                    hint="這是本地保護機制，避免在學校伺服器限流或拒絕時持續發送請求。",
+                )
+
+    def record_status(self, status_code: int) -> None:
+        with self._lock:
+            now = self._clock()
+            self._refresh_open_locked(now)
+            if status_code in CIRCUIT_FAILURE_STATUSES:
+                self._consecutive_failures += 1
+                self._last_failure_status = status_code
+                if self._consecutive_failures >= self.threshold:
+                    self._opened_until = now + self.cooldown_seconds
+            else:
+                self._consecutive_failures = 0
+                self._last_failure_status = None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            now = self._clock()
+            self._refresh_open_locked(now)
+            is_open = self._opened_until > now
+            remaining = max(1, math.ceil(self._opened_until - now)) if is_open else 0
+            return {
+                "state": "open" if is_open else "closed",
+                "label": "已熔斷" if is_open else "正常",
+                "consecutive_failures": self._consecutive_failures,
+                "threshold": self.threshold,
+                "cooldown_seconds": self.cooldown_seconds,
+                "retry_after_seconds": remaining,
+                "last_failure_status": self._last_failure_status,
+            }
+
+
 _LIMITERS_LOCK = threading.Lock()
 _SHARED_LIMITERS: dict[str, RateLimiter] = {}
+_BREAKERS_LOCK = threading.Lock()
+_SHARED_BREAKERS: dict[str, CircuitBreaker] = {}
 
 
 def get_shared_rate_limiter(host: str, rpm: int = 30) -> RateLimiter:
@@ -71,9 +149,41 @@ def get_shared_rate_limiter(host: str, rpm: int = 30) -> RateLimiter:
 
 
 def reset_shared_rate_limiters() -> None:
-    """Clear shared process-wide limiters (primarily for tests)."""
+    """Clear shared process-wide limiters and circuit breakers (primarily for tests)."""
     with _LIMITERS_LOCK:
         _SHARED_LIMITERS.clear()
+    with _BREAKERS_LOCK:
+        _SHARED_BREAKERS.clear()
+
+
+def get_shared_circuit_breaker(
+    host: str,
+    *,
+    threshold: int = CIRCUIT_FAILURE_THRESHOLD,
+    cooldown_seconds: float = CIRCUIT_COOLDOWN_SECONDS,
+) -> CircuitBreaker:
+    """Return a process-wide CircuitBreaker keyed by normalized hostname."""
+    key = host.strip().lower()
+    with _BREAKERS_LOCK:
+        breaker = _SHARED_BREAKERS.get(key)
+        if breaker is None:
+            breaker = CircuitBreaker(
+                name=key,
+                threshold=threshold,
+                cooldown_seconds=cooldown_seconds,
+            )
+            _SHARED_BREAKERS[key] = breaker
+        return breaker
+
+
+def get_circuit_breaker_status(*, ensure_defaults: bool = True) -> dict[str, dict[str, Any]]:
+    """Return snapshots for shared circuit breakers, including TronClass/URP defaults."""
+    if ensure_defaults:
+        get_shared_circuit_breaker(TRONCLASS_HOST)
+        get_shared_circuit_breaker(URP_HOST)
+    with _BREAKERS_LOCK:
+        items = sorted(_SHARED_BREAKERS.items())
+    return {host: breaker.snapshot() for host, breaker in items}
 
 
 LOGIN_PATH_CANDIDATES = frozenset({"/login", "/user/login", "/cas/login", "/auth/login"})
@@ -106,24 +216,35 @@ def _parse_retry_after(header_val: str) -> float | None:
         return None
 
 
-def request_get_with_retry(
+def request_with_retry(
     client: httpx.Client,
+    method: str,
     url: str,
     *,
     params: dict[str, Any] | None = None,
+    data: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     rate_limiter: RateLimiter | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
     max_retries: int = 2,
     base_delay: float = 0.5,
     sleeper: Callable[[float], None] = time.sleep,
 ) -> httpx.Response:
-    """Execute a read-only GET with rate limiting and exponential backoff on 429/5xx/timeouts."""
+    """Execute a read-only request with rate limiting, circuit breaker, and retry backoff."""
+    normalized_method = method.upper()
     last_exc: Exception | None = None
     for attempt in range(max_retries + 1):
+        if circuit_breaker is not None:
+            circuit_breaker.ensure_allowed()
         if rate_limiter is not None:
             rate_limiter.wait()
         try:
-            resp = client.get(url, params=params, headers=headers)
+            if normalized_method == "GET":
+                resp = client.get(url, params=params, headers=headers)
+            elif normalized_method == "POST":
+                resp = client.post(url, params=params, data=data, headers=headers)
+            else:
+                raise ValueError(f"Unsupported retry method: {method}")
         except (httpx.TimeoutException, httpx.ConnectError) as exc:
             last_exc = exc
             if attempt < max_retries:
@@ -131,6 +252,8 @@ def request_get_with_retry(
                 continue
             raise
 
+        if circuit_breaker is not None:
+            circuit_breaker.record_status(resp.status_code)
         if resp.status_code in TRANSIENT_RETRY_STATUSES and attempt < max_retries:
             retry_after = _parse_retry_after(resp.headers.get("retry-after", ""))
             delay = (
@@ -144,6 +267,64 @@ def request_get_with_retry(
     if last_exc is not None:
         raise last_exc
     raise RuntimeError("Unreachable retry state")
+
+
+def request_get_with_retry(
+    client: httpx.Client,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    rate_limiter: RateLimiter | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
+    max_retries: int = 2,
+    base_delay: float = 0.5,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> httpx.Response:
+    """Execute a read-only GET with rate limiting, circuit breaker, and retry backoff."""
+    return request_with_retry(
+        client,
+        "GET",
+        url,
+        params=params,
+        headers=headers,
+        rate_limiter=rate_limiter,
+        circuit_breaker=circuit_breaker,
+        max_retries=max_retries,
+        base_delay=base_delay,
+        sleeper=sleeper,
+    )
+
+
+def request_post_with_retry(
+    client: httpx.Client,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    data: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    rate_limiter: RateLimiter | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
+    max_retries: int = 2,
+    base_delay: float = 0.5,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> httpx.Response:
+    """Execute a read-only form POST with rate limiting, circuit breaker, and retry backoff."""
+    return request_with_retry(
+        client,
+        "POST",
+        url,
+        params=params,
+        data=data,
+        headers=headers,
+        rate_limiter=rate_limiter,
+        circuit_breaker=circuit_breaker,
+        max_retries=max_retries,
+        base_delay=base_delay,
+        sleeper=sleeper,
+    )
+
+
 def _not_authenticated_error(reason: str = "") -> AppError:
     msg = "尚未登入 CityU TronClass，或本地會話已過期。"
     if reason:
@@ -386,11 +567,13 @@ class TronClassHttpClient:
         timeout: float = 20.0,
         transport: httpx.BaseTransport | None = None,
         rate_limiter: RateLimiter | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
     ) -> None:
         self.vault = vault or SessionVault()
         self.base_url = base_url.rstrip("/")
         effective_rpm = rpm if rpm is not None else configured_rpm(TRONCLASS_RPM_ENV, DEFAULT_TRONCLASS_RPM)
         self.rate_limiter = rate_limiter or get_shared_rate_limiter(TRONCLASS_HOST, rpm=effective_rpm)
+        self.circuit_breaker = circuit_breaker or get_shared_circuit_breaker(TRONCLASS_HOST)
         self.timeout = timeout
         self._transport = transport
 
@@ -459,6 +642,7 @@ class TronClassHttpClient:
                         current_url,
                         params=params if hop == 0 else None,
                         rate_limiter=self.rate_limiter,
+                        circuit_breaker=self.circuit_breaker,
                     )
                 except httpx.HTTPError as exc:
                     raise AppError(
@@ -519,9 +703,11 @@ class TronClassHttpClient:
         @contextlib.contextmanager
         def _cm():
             with httpx.Client(**client_kwargs) as client:
+                self.circuit_breaker.ensure_allowed()
                 self.rate_limiter.wait()
                 try:
                     with client.stream("GET", target_url) as resp:
+                        self.circuit_breaker.record_status(resp.status_code)
                         if resp.status_code == 401:
                             raise _not_authenticated_error("HTTP 401")
                         if resp.status_code == 403:

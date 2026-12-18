@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .auth import KeycloakCasAuth
-from .browser_login import login_via_browser
+from .browser_login import is_ephemeral_env, login_via_browser, maybe_warn_profile_risk
 from .errors import AppError
 from .http_client import TronClassHttpClient
 from .tronclass import TronClassClient
@@ -130,7 +130,7 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
 
     <div class="card">
       <h2>方式一（推薦）：一鍵瀏覽器登入（微軟 SSO + Authenticator）</h2>
-      <p>點擊下方按鈕會開啟專用 Edge / Chrome 登入視窗並開啟學校登入頁；登入配置會保存在本機私有目錄以記住微軟 SSO，減少重複驗證。請在該視窗完成微軟帳號與 Authenticator 驗證；登入成功後視窗會自動關閉，並加密儲存會話。執行 logout 會一併清除專用登入配置。</p>
+      <p>點擊下方按鈕會開啟專用 Edge / Chrome 登入視窗並開啟學校登入頁；登入配置會保存在本機私有目錄以記住微軟 SSO，減少重複驗證（配置內含微軟 SSO 會話，只靠系統帳號權限與瀏覽器保護，保護強度低於 Fernet／Keyring 加密的 session.enc；共用電腦請改用 CLI `login-browser --ephemeral` 或設定 CITYU_TRONCLASS_MCP_EPHEMERAL=1）。請在該視窗完成微軟帳號與 Authenticator 驗證；登入成功後視窗會自動關閉，並加密儲存會話。執行 logout 會一併清除專用登入配置。</p>
       <div class="row">
         <button id="browser-btn" type="button">啟動瀏覽器完成微軟 SSO 登入</button>
       </div>
@@ -332,7 +332,9 @@ def run_setup_server(
 
             try:
                 if self.path == "/api/login-browser":
-                    record = login_via_browser()
+                    ephemeral = is_ephemeral_env()
+                    maybe_warn_profile_risk(ephemeral=ephemeral)
+                    record = login_via_browser(ephemeral=ephemeral)
                     session_vault.save(record)
                     self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
                     return

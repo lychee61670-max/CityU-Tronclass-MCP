@@ -13,7 +13,7 @@ from typing import Any
 
 from . import __version__
 from .auth import KeycloakCasAuth
-from .browser_login import login_via_browser
+from .browser_login import is_ephemeral_env, login_via_browser, maybe_warn_profile_risk
 from .calendar_public import fetch_calendar_index, read_calendar_pdf
 from .clients import SUPPORTED_CLIENTS, connect_client
 from .diagnostics import check_latest_release, run_doctor
@@ -95,6 +95,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--public-url",
         default="",
         help="Public base URL used by the agent to download course files (for example https://mcp.example.com)",
+    )
+    serve_p.add_argument(
+        "--profile",
+        choices=["full", "minimal"],
+        default="full",
+        help="Tool profile: `minimal` hides high-sensitivity tools such as grades and tuition",
     )
 
     setup_p = sub.add_parser("setup", help="Open local private setup page in browser")
@@ -289,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
                 vault=vault,
                 download_base_url=download_base_url,
                 allow_local_download_server=allow_local_download_server,
+                profile=args.profile,
             )
             if transport == "streamable-http":
                 ssl_cert = args.ssl_certfile.strip()
@@ -313,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
                     "host": args.host,
                     "port": args.port,
                     "log_level": "warning",
+                    "access_log": False,
                 }
                 if ssl_cert and ssl_key:
                     uvicorn_kwargs["ssl_certfile"] = ssl_cert
@@ -354,11 +362,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "login-browser":
+            ephemeral = bool(args.ephemeral) or is_ephemeral_env()
+            maybe_warn_profile_risk(ephemeral=ephemeral)
             record = login_via_browser(
                 timeout_seconds=args.timeout,
                 browser_path=args.browser_path,
                 include_urp_sso=not args.no_urp,
-                ephemeral=args.ephemeral,
+                ephemeral=ephemeral,
             )
             vault.save(record)
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})

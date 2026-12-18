@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -21,13 +22,17 @@ from .config import (
 )
 from .errors import AppError
 from .http_client import (
+    CircuitBreaker,
     RateLimiter,
     TronClassHttpClient,
     build_valid_cookies,
     collect_jar_keys,
     ensure_allowed_url,
+    get_shared_circuit_breaker,
     get_shared_rate_limiter,
     persist_cookie_jar_updates,
+    request_get_with_retry,
+    request_post_with_retry,
 )
 from .tronclass import TronClassClient
 from .vault import SessionRecord, SessionVault
@@ -47,11 +52,13 @@ class UrpBaseClient:
         transport: httpx.BaseTransport | None = None,
         tronclass: TronClassClient | None = None,
         rate_limiter: RateLimiter | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
     ) -> None:
         self.vault = vault or SessionVault()
         self.timeout = timeout
         effective_rpm = rpm if rpm is not None else configured_rpm(URP_RPM_ENV, DEFAULT_URP_RPM)
         self.rate_limiter = rate_limiter or get_shared_rate_limiter(URP_HOST, rpm=effective_rpm)
+        self.circuit_breaker = circuit_breaker or get_shared_circuit_breaker(URP_HOST)
         self._transport = transport
         self._tronclass = tronclass
 
@@ -113,9 +120,8 @@ class UrpBaseClient:
                     hint="請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 重新整理會話。",
                 )
             self._ensure_allowed_host(current)
-            self.rate_limiter.wait()
             try:
-                resp = client.get(current)
+                resp = self._request_get(client, current)
             except httpx.HTTPError as exc:
                 raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
 
@@ -142,6 +148,24 @@ class UrpBaseClient:
                 raise AppError("urp_fetch_failed", f"讀取 URP 頁面失敗（HTTP {resp.status_code}）。")
             return resp
         raise AppError("too_many_redirects", "開啟 URP 頁面時重導向次數過多。")
+
+    def _request_get(self, client: httpx.Client, url: str, **kwargs: Any) -> httpx.Response:
+        return request_get_with_retry(
+            client,
+            url,
+            rate_limiter=self.rate_limiter,
+            circuit_breaker=self.circuit_breaker,
+            **kwargs,
+        )
+
+    def _request_post(self, client: httpx.Client, url: str, **kwargs: Any) -> httpx.Response:
+        return request_post_with_retry(
+            client,
+            url,
+            rate_limiter=self.rate_limiter,
+            circuit_breaker=self.circuit_breaker,
+            **kwargs,
+        )
 
     def _get_tronclass(self) -> TronClassClient:
         if self._tronclass is None:

@@ -21,7 +21,12 @@ from .config import (
     build_ssl_context,
 )
 from .errors import AppError
-from .http_client import ensure_allowed_url, get_shared_rate_limiter, request_get_with_retry
+from .http_client import (
+    ensure_allowed_url,
+    get_shared_circuit_breaker,
+    get_shared_rate_limiter,
+    request_get_with_retry,
+)
 
 PRIMO_PNX_API_URL = f"https://{PRIMO_HOST}/primaws/rest/pub/pnxs"
 
@@ -78,12 +83,14 @@ def _get_verified_library_response(
             )
             host = (urlparse(current).hostname or LIBRARY_HOST).lower()
             limiter = get_shared_rate_limiter(host, rpm=30)
+            breaker = get_shared_circuit_breaker(host)
             try:
                 resp = request_get_with_retry(
                     client,
                     current,
                     params=params if hop == 0 else None,
                     rate_limiter=limiter,
+                    circuit_breaker=breaker,
                 )
             except httpx.HTTPError as exc:
                 raise AppError(

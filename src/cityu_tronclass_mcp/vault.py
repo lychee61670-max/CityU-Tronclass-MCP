@@ -480,6 +480,8 @@ class SessionVault:
             return removed
 
     def status(self, *, include_local_path: bool = False) -> dict[str, Any]:
+        from .http_client import get_circuit_breaker_status
+
         backend = self._read_key_backend() or None
         base: dict[str, Any] = {
             "logged_in": False,
@@ -490,6 +492,7 @@ class SessionVault:
             "urp_session": False,
             "urp_warning": "",
             "key_backend": backend,
+            "circuit_breakers": get_circuit_breaker_status(),
         }
         if backend == "fallback_file":
             base["security_note"] = (

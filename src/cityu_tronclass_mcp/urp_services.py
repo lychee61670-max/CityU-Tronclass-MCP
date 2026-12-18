@@ -7,6 +7,7 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 from bs4 import BeautifulSoup
 
 from .config import URP_HOST
@@ -285,6 +286,7 @@ class UrpServicesClient(UrpBaseClient):
         transport: Any = None,
         tronclass: Any = None,
         rate_limiter: Any = None,
+        circuit_breaker: Any = None,
     ) -> None:
         super().__init__(
             vault,
@@ -293,6 +295,7 @@ class UrpServicesClient(UrpBaseClient):
             transport=transport,
             tronclass=tronclass,
             rate_limiter=rate_limiter,
+            circuit_breaker=circuit_breaker,
         )
 
     def get_academic_records(self) -> dict[str, Any]:
@@ -344,8 +347,10 @@ class UrpServicesClient(UrpBaseClient):
             form_data["ctl00$ContentPlaceHolder1$btnQry"] = "查詢"
             query_url = str(resp.url)
             self._ensure_allowed_host(query_url)
-            self.rate_limiter.wait()
-            post_resp = client.post(query_url, data=form_data)
+            try:
+                post_resp = self._request_post(client, query_url, data=form_data)
+            except httpx.HTTPError as exc:
+                raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
             if post_resp.status_code >= 400:
                 raise AppError("urp_fetch_failed", f"查詢繳費專區失敗（HTTP {post_resp.status_code}）。")
 
@@ -385,7 +390,6 @@ class UrpServicesClient(UrpBaseClient):
             )
             api_url = f"https://{URP_HOST}{endpoint}"
             self._ensure_allowed_host(api_url)
-            self.rate_limiter.wait()
             params = {
                 "ramdom": "0.5",
                 "semeYear": seme_year,
@@ -395,7 +399,15 @@ class UrpServicesClient(UrpBaseClient):
                 "mondayDate": monday_date.strip() or default_mon,
                 "fridayDate": friday_date.strip() or default_fri,
             }
-            api_resp = client.get(api_url, params=params, headers={"Accept": "application/json"})
+            try:
+                api_resp = self._request_get(
+                    client,
+                    api_url,
+                    params=params,
+                    headers={"Accept": "application/json"},
+                )
+            except httpx.HTTPError as exc:
+                raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
             if api_resp.status_code >= 400:
                 raise AppError("urp_fetch_failed", f"查詢教師輔導時間失敗（HTTP {api_resp.status_code}）。")
             payload = api_resp.json()
