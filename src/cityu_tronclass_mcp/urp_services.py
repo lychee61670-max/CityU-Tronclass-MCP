@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 
 from .config import URP_HOST
 from .errors import AppError
+from .privacy import scrub_sensitive_fields
 from .urp_base import UrpBaseClient
 from .urp_timetable import extract_aspnet_form_state, normalize_academic_year, normalize_semester_code
 from .vault import SessionVault
@@ -412,17 +413,19 @@ class UrpServicesClient(UrpBaseClient):
                 raise AppError("urp_fetch_failed", f"查詢教師輔導時間失敗（HTTP {api_resp.status_code}）。")
             payload = api_resp.json()
 
-        sirs = payload.get("Sirs", []) if isinstance(payload, dict) else []
-        periods = payload.get("TimePeriods", []) if isinstance(payload, dict) else []
+        raw_sirs = payload.get("Sirs", []) if isinstance(payload, dict) else []
+        raw_periods = payload.get("TimePeriods", []) if isinstance(payload, dict) else []
+        sirs = scrub_sensitive_fields(raw_sirs) if isinstance(raw_sirs, list) else []
+        periods = scrub_sensitive_fields(raw_periods) if isinstance(raw_periods, list) else []
         return {
             "ok": True,
             "source_url": api_url,
             "fetched_at": datetime.now(UTC).isoformat(),
             "academic_year": seme_year,
-            "semester": boot["semester"],
+            "semester": scrub_sensitive_fields(boot["semester"]),
             "scope": scope,
-            "week_days": week_days,
-            "departments": boot["departments"],
+            "week_days": scrub_sensitive_fields(week_days),
+            "departments": scrub_sensitive_fields(boot["departments"]),
             "teacher_count": len(sirs),
             "teachers": sirs,
             "time_periods": periods,

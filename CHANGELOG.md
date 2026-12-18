@@ -4,6 +4,14 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.7.1] - 2026-12-18
+
+### Security, Privacy & Packaging (Issue #8)
+- **Tutoring response sanitization**: `search_teacher_tutoring` now runs upstream `Sirs`, `TimePeriods`, bootstrap semester, week days, and departments through the shared response scrubber instead of returning raw URP JSON.
+- **Unified redaction policy**: Added `privacy.py` as the single shared sensitive-key source for TronClass responses, URP responses, and schema probe reports. The policy normalizes snake_case/kebab-case/PascalCase/camelCase keys and covers student/staff/teacher IDs, card numbers, passport numbers, phone/extension/fax, email, avatar/photo, address, birthday/DOB, and related fields while preserving course/instructor display names where required and preserving `token_count`. Schema probes keep a stricter substring policy that also redacts names.
+- **Safe Docker image defaults**: `Dockerfile` now defaults to loopback-only binding inside the container without `--allow-remote`/`--insecure-http`; `docker-compose.yml` explicitly overrides the command for the loopback host port-mapping deployment model.
+- **Test naming cleanup**: Renamed test functions in `tests/test_issue1_regressions.py` to `test_issue1_itemN_*` / `test_issue1_items...` so "issueN" refers only to actual GitHub issue numbers.
+
 ## [0.7.0] - 2026-12-18
 
 ### Security & Reliability (Issue #6)

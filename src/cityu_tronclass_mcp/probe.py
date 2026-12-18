@@ -12,26 +12,8 @@ from bs4 import BeautifulSoup
 from .config import IDENTITY_HOST, URP_HOST
 from .errors import AppError
 from .http_client import TronClassHttpClient
+from .privacy import is_probe_sensitive_key
 from .tronclass import TronClassClient
-
-SENSITIVE_KEY_TOKENS = (
-    "token",
-    "cookie",
-    "password",
-    "secret",
-    "email",
-    "phone",
-    "mobile",
-    "id_card",
-    "identity",
-    "user_no",
-    "student_no",
-    "name",
-    "nickname",
-    "avatar",
-    "address",
-    "birthday",
-)
 
 ISO_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?")
 URL_RE = re.compile(r"^https?://", re.IGNORECASE)
@@ -42,8 +24,7 @@ URP_API_RE = re.compile(r"""["']((?:/|[a-zA-Z0-9_.-]+/)[a-zA-Z0-9_./-]+\.(?:aspx
 
 
 def _is_sensitive_key(key: str) -> bool:
-    lowered = key.lower()
-    return any(tok in lowered for tok in SENSITIVE_KEY_TOKENS)
+    return is_probe_sensitive_key(key)
 
 
 def sanitize_structure(data: Any, *, max_depth: int = 6) -> Any:

@@ -30,7 +30,7 @@ from cityu_tronclass_mcp.urp_timetable import TimetableSession
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 
-def test_issue1_mcp_ics_sandbox_rejects_cwd_and_fs_roots(
+def test_issue1_item1_mcp_ics_sandbox_rejects_cwd_and_fs_roots(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -63,7 +63,7 @@ def test_issue1_mcp_ics_sandbox_rejects_cwd_and_fs_roots(
     assert root_exc.value.code == "disallowed_output_path"
 
 
-def test_issue2_vault_100x_concurrency_merge_normalization_and_deletion(isolated_env: Path) -> None:
+def test_issue1_item2_vault_100x_concurrency_merge_normalization_and_deletion(isolated_env: Path) -> None:
     vault = SessionVault(resolve_paths())
     seed = SessionRecord(
         cookies=[
@@ -109,7 +109,7 @@ def test_issue2_vault_100x_concurrency_merge_normalization_and_deletion(isolated
     assert "obsolete" not in by_name
 
 
-def test_issue3_async_tools_nonblocking_and_shared_rate_limiter(
+def test_issue1_item3_async_tools_nonblocking_and_shared_rate_limiter(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -189,7 +189,7 @@ def test_issue3_async_tools_nonblocking_and_shared_rate_limiter(
     assert cap_dur < 0.15
 
 
-def test_issue4_loopback_auto_token_websocket_reject_and_host_rebinding(
+def test_issue1_item4_loopback_auto_token_websocket_reject_and_host_rebinding(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -244,7 +244,7 @@ def test_issue4_loopback_auto_token_websocket_reject_and_host_rebinding(
     assert not isinstance(noauth_app, BearerTokenASGIApp)
 
 
-def test_issue5_fallback_file_security_note_and_issue6_cache_purge(isolated_env: Path) -> None:
+def test_issue1_items5_6_fallback_file_security_note_and_cache_purge(isolated_env: Path) -> None:
     vault = SessionVault(resolve_paths())
     vault.save(
         SessionRecord(
@@ -322,7 +322,7 @@ def test_issue5_fallback_file_security_note_and_issue6_cache_purge(isolated_env:
     assert not mat_dir.exists()
 
 
-def test_issue7_deep_scrub_and_meta_redaction() -> None:
+def test_issue1_item7_deep_scrub_and_meta_redaction() -> None:
     deep: dict = {"password": "keep-at-top"}
     cur = deep
     for i in range(10):
@@ -362,7 +362,7 @@ def test_issue7_deep_scrub_and_meta_redaction() -> None:
     assert assigns["meta"]["meta_token"] == "<redacted>"
 
 
-def test_issue8_ics_vtimezone_and_stable_uids() -> None:
+def test_issue1_item8_ics_vtimezone_and_stable_uids() -> None:
     s1 = TimetableSession(
         date="2026-09-21",
         weekday=1,
@@ -393,7 +393,7 @@ def test_issue8_ics_vtimezone_and_stable_uids() -> None:
     assert t_uid1 == t_uid2
 
 
-def test_issue9_uvicorn_declared_and_lazy_cli_import() -> None:
+def test_issue1_item9_uvicorn_declared_and_lazy_cli_import() -> None:
     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
     data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
     deps = data["project"]["dependencies"]
@@ -407,12 +407,12 @@ def test_issue9_uvicorn_declared_and_lazy_cli_import() -> None:
     assert "import uvicorn" not in top_section
 
 
-def test_issue10_setup_web_requires_origin_on_post() -> None:
+def test_issue1_item10_setup_web_requires_origin_on_post() -> None:
     assert _validate_local_headers("127.0.0.1:9000", "", expected_port=9000, require_origin_match=False) is True
     assert _validate_local_headers("127.0.0.1:9000", "", expected_port=9000, require_origin_match=True) is False
 
 
-def test_issue11_browser_login_resilient_permissions_and_cdp_suppress_origin(
+def test_issue1_item11_browser_login_resilient_permissions_and_cdp_suppress_origin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen_kwargs: dict = {}
@@ -483,7 +483,7 @@ def test_issue11_browser_login_resilient_permissions_and_cdp_suppress_origin(
     assert timetable_url is None
 
 
-def test_issue12_materials_login_redirect_403_disambiguation_and_direct_oversize(
+def test_issue1_item12_materials_login_redirect_403_disambiguation_and_direct_oversize(
     isolated_env: Path,
 ) -> None:
     vault = SessionVault(resolve_paths())
@@ -539,7 +539,7 @@ def test_issue12_materials_login_redirect_403_disambiguation_and_direct_oversize
     assert not (resolve_paths().materials_cache_dir / "upload_3.download").exists()
 
 
-def test_issue14_app_center_uid_and_extracted_text_caching(
+def test_issue1_item14_app_center_uid_and_extracted_text_caching(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -612,7 +612,7 @@ def test_issue14_app_center_uid_and_extracted_text_caching(
     assert parse_calls == 1
 
 
-def test_issue15_16_17_18_ics_omit_content_debug_stderr_backup_and_capabilities(
+def test_issue1_items15_16_17_18_ics_omit_content_debug_stderr_backup_and_capabilities(
     tmp_path: Path,
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,

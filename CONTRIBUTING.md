@@ -23,3 +23,8 @@ ruff check .
 3. **Keep credentials out of MCP**: Never add password, cookie, or token parameters to MCP tools or client configs.
 4. **Preserve host allowlists**: Session cookies may only be sent to `tronclass.cityu.edu.mo`, `tcidentity.cityu.edu.mo`, and `urp.cityu.edu.mo`. Signed file downloads (`tcmedia.cityu.edu.mo`) must remain cookieless.
 5. **No prohibited automation**: PRs implementing automatic attendance rollcall or PIN guessing will not be accepted.
+
+## Test Naming
+
+- Files named `tests/test_issue<N>_regressions.py` correspond to GitHub issue `<N>`.
+- Individual items from the legacy GitHub Issue #1 review use `test_issue1_item<N>_*` (or `test_issue1_items...`) names inside `tests/test_issue1_regressions.py`.

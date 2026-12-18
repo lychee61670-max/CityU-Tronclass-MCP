@@ -10,43 +10,12 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from bs4 import BeautifulSoup
-
 from .config import APPS_PANEL_BASE_URL
 from .errors import AppError
 from .http_client import TronClassHttpClient
+from .privacy import scrub_sensitive_fields as _scrub_sensitive_fields
 
 LOAD_APPS_UID_RE = re.compile(r"loadApps\([^,]+,\s*[^,]+,\s*['\"]([^'\"]+)['\"]")
-SENSITIVE_EXACT_KEYS = frozenset(
-    {
-        "password",
-        "secret",
-        "token",
-        "cookie",
-        "email",
-        "phone",
-        "mobile",
-        "mobile_phone",
-        "telephone",
-        "id_card",
-        "identity_no",
-        "user_no",
-        "student_no",
-        "student_id",
-        "id_number",
-        "card_no",
-    }
-)
-SENSITIVE_KEY_RE = re.compile(
-    r"^(?:.*_)?(?:password|secret|token|cookie|email|phone|mobile|id_card|identity_no|user_no|student_no|student_id|id_number|card_no)$"
-)
-PERSONAL_OWNER_CONTAINERS = frozenset(
-    {"user", "student", "created_user", "updated_user", "created_by", "author", "submitter", "grader"}
-)
-PERSONAL_NAME_KEYS = frozenset({"name", "real_name", "nickname", "username"})
-RICH_TEXT_KEYS = frozenset(
-    {"content", "description", "body", "course_outline", "syllabus", "announcement_content"}
-)
 ROLLCALL_SAFE_FIELDS = (
     "rollcall_id",
     "id",
@@ -82,75 +51,6 @@ def _ensure_dict(data: Any, context: str) -> dict[str, Any]:
             f"TronClass {context} 回傳非預期的資料結構（{type(data).__name__}）。",
         )
     return data
-
-
-def html_to_plain_text(value: str, *, max_chars: int = 8000) -> str:
-    """Convert rich HTML fragments into normalized plain text bounded by `max_chars`."""
-    if not value:
-        return ""
-    if "<" in value and ">" in value:
-        soup = BeautifulSoup(value, "html.parser")
-        for br in soup.find_all("br"):
-            br.replace_with("\n")
-        for blk in soup.find_all(["p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"]):
-            blk.insert_before("\n")
-            blk.insert_after("\n")
-        raw_lines = [
-            " ".join(line.split())
-            for line in soup.get_text(" ").splitlines()
-        ]
-        cleaned = "\n".join(line for line in raw_lines if line)
-    else:
-        cleaned = "\n".join(" ".join(line.split()) for line in value.splitlines()).strip()
-    if max_chars > 0 and len(cleaned) > max_chars:
-        return cleaned[: max_chars - 3].rstrip() + "..."
-    return cleaned
-
-
-def _is_sensitive_key(key: str) -> bool:
-    lowered = key.lower()
-    return lowered in SENSITIVE_EXACT_KEYS or bool(SENSITIVE_KEY_RE.match(lowered))
-
-
-def _scrub_sensitive_fields(
-    obj: Any,
-    *,
-    depth: int = 8,
-    parent_key: str = "",
-    strip_html_fields: bool = False,
-) -> Any:
-    """Redact credential/PII keys (including student/author names), optionally strip HTML, and bound depth."""
-    if depth <= 0:
-        return "<truncated>" if isinstance(obj, (dict, list)) else obj
-    if isinstance(obj, list):
-        return [
-            _scrub_sensitive_fields(
-                item,
-                depth=depth - 1,
-                parent_key=parent_key,
-                strip_html_fields=strip_html_fields,
-            )
-            for item in obj
-        ]
-    if isinstance(obj, dict):
-        cleaned: dict[str, Any] = {}
-        in_personal_container = parent_key.lower() in PERSONAL_OWNER_CONTAINERS
-        for k, v in obj.items():
-            key_str = str(k)
-            lowered = key_str.lower()
-            if _is_sensitive_key(key_str) or (in_personal_container and lowered in PERSONAL_NAME_KEYS):
-                cleaned[key_str] = "<redacted>" if v not in (None, "") else v
-            elif strip_html_fields and lowered in RICH_TEXT_KEYS and isinstance(v, str):
-                cleaned[key_str] = html_to_plain_text(v)
-            else:
-                cleaned[key_str] = _scrub_sensitive_fields(
-                    v,
-                    depth=depth - 1,
-                    parent_key=key_str,
-                    strip_html_fields=strip_html_fields,
-                )
-        return cleaned
-    return obj
 
 
 def _sanitize_rollcall(item: Any) -> dict[str, Any]:

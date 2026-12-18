@@ -287,7 +287,7 @@ cityu-tronclass-mcp serve --profile minimal
 
 - **憑據不進入 Agent 上下文**：MCP 不提供接收密碼、Cookie 或 Session Token 的工具參數；工具說明亦要求 Agent 不得在對話中索取這些內容。
 - **工具結果會傳送至所選 AI 服務**：課表、成績、作業、公告、學費帳單等工具結果會作為對話上下文，傳送給所使用的 AI 客戶端與模型服務商。請僅連接可信任的服務。
-- **最小化輸出**：移除憑據、精確學生識別碼與學生／作者姓名；保留 Office Hours 與課程查詢所需的教師姓名；外部公告與作業 HTML 轉為純文字並標記 `trust: external`。
+- **最小化輸出**：移除憑據、學生／教職員編號、學生證號、護照號、電話／分機、Email、頭像、地址、生日等敏感欄位，以及學生／作者姓名；保留 Office Hours 與課程查詢所需的教師姓名；外部公告與作業 HTML 轉為純文字並標記 `trust: external`。
 - **嚴格站點白名單**：登入 Cookie 僅送往固定校園站點；每次重新導向皆重新驗證，不會將 Cookie 發送至任意網址。
 - **日誌脫敏**：設定頁與除錯日誌會遮罩密碼、Cookie、Authorization、Token 等敏感欄位。
 
@@ -310,7 +310,7 @@ cityu-tronclass-mcp serve --profile minimal
 到 [GitHub Releases](https://github.com/lychee61670-max/CityU-Tronclass-MCP/releases) 下載最新的 `.whl` 與 `SHA256SUMS.txt`，核對校驗值後安裝：
 
 ```bash
-pip install cityu_tronclass_mcp-0.7.0-py3-none-any.whl
+pip install cityu_tronclass_mcp-0.7.1-py3-none-any.whl
 ```
 
 ### 方式三：由原始碼或 `uv` 安裝
@@ -361,7 +361,7 @@ cityu-tronclass-mcp export-session \
 
 另建議透過 compose override 或環境變數將 `CITYU_TRONCLASS_MCP_VAULT_KEY` 注入容器，避免會話金鑰留在資料卷中。
 
-`docker-compose.yml` 預設只把 `127.0.0.1:8765` 映射到宿主機，因此映像內使用 `--insecure-http` 只適用於「僅本機端口映射」這個受控例外。若要對外網提供服務：
+`Dockerfile` 的預設 CMD 僅綁定容器內的 `127.0.0.1`，不包含 `--allow-remote` 或 `--insecure-http`；`docker-compose.yml` 才會顯式覆寫為容器內 `0.0.0.0` 並傳入 `--allow-remote --insecure-http`，同時只將 `127.0.0.1:8765` 發佈到宿主機。若直接以 `docker run -p ...` 或 Kubernetes 部署，請自行顯式配置 TLS 或受信任的反向代理，不要依賴映像預設參數。若要對外網提供服務：
 
 1. 移除 `--insecure-http`；
 2. 使用 `--ssl-certfile`／`--ssl-keyfile`，或放在已驗證的 HTTPS 反向代理後並傳入 `--trust-proxy`；
@@ -539,7 +539,7 @@ cityu-tronclass-mcp serve `
 | `get_my_timetable` | 讀取真實課表；預設本週，可用 `start_date`／`end_date` 只抓月份重疊週，整學期用 `scope="semester"` 搭配分頁 |
 | `get_academic_records` | 讀取分學期成績、學分、待評定數與官方／計算 GPA（已脫敏） |
 | `get_course_selection_list` | 讀取本學期選課清單、學分、教師與教室（已脫敏） |
-| `search_teacher_tutoring` | 查詢任課教師或全校教師 Office Hours |
+| `search_teacher_tutoring` | 查詢任課教師或全校教師 Office Hours（回傳內容會脫敏） |
 | `get_study_map` | 讀取培養方案修讀進度與課程結構 |
 | `get_tuition_bills` | **唯讀**查看學費帳單與已上傳繳費憑證狀態，不提交表單、不上傳檔案 |
 
