@@ -18,9 +18,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2.3-7C3AED?style=flat" alt="MCP 2.3" />
   <img src="https://img.shields.io/badge/Tools-38-16A34A?style=flat" alt="38 Tools" />
-  <img src="https://img.shields.io/badge/School_side-Read_only-0F766E?style=flat" alt="School-side read-only" />
   <img src="https://img.shields.io/badge/Long_lived-SSO_profile-2563EB?style=flat" alt="Long-lived SSO profile" />
-  <img src="https://img.shields.io/badge/Docker-ready-2496ED?style=flat" alt="Docker ready" />
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-6B7280?style=flat" alt="MIT License" />
   </a>
