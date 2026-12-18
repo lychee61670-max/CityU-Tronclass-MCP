@@ -27,10 +27,12 @@ ALLOWED_CALENDAR_HOSTS = frozenset({"cityu.edu.mo", "www.cityu.edu.mo", "cityu.m
 
 PRIMO_HOST = "cityumo.primo.exlibrisgroup.com"
 PRIMO_VID = "853CUM_INST:cityu"
+LIBRARY_CAS_HOST = "login.cityu.edu.mo"
 LIBRARY_HOST = "lib.cityu.edu.mo"
 LIBRARY_HOURS_URL = "https://lib.cityu.edu.mo/services/openinghours1.html"
 LIBRARY_ANNOUNCEMENTS_URL = "https://lib.cityu.edu.mo/announcement.html"
 ALLOWED_LIBRARY_HOSTS = frozenset({PRIMO_HOST, LIBRARY_HOST})
+ALLOWED_SESSION_COOKIE_HOSTS = ALLOWED_AUTH_HOSTS | {PRIMO_HOST, LIBRARY_CAS_HOST}
 
 REGISTRY_HOST = "registry.cityu.edu.mo"
 REGISTRY_API_BASE = "https://registry.cityu.edu.mo/wp-json/wp/v2"

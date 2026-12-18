@@ -25,6 +25,8 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "get_library_hours",
         "list_library_announcements",
         "read_library_announcement",
+        "get_library_account",
+        "renew_library_loans",
         "list_registry_notices",
         "get_registry_notice_detail",
         "list_registry_forms",
@@ -33,6 +35,8 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "get_course_detail",
         "list_course_instructors",
         "list_course_discussions",
+        "list_discussion_topics",
+        "get_discussion_topic",
         "list_course_classrooms",
         "get_course_modules",
         "list_course_materials",
@@ -44,6 +48,8 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "list_announcements",
         "list_notifications",
         "list_active_rollcalls",
+        "get_course_attendance",
+        "get_course_learning_analytics",
         "list_course_grades",
         "list_course_exams",
         "list_campus_apps",
@@ -51,20 +57,52 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "export_my_timetable_to_ics",
         "get_academic_records",
         "get_course_selection_list",
+        "get_course_selection_announcement",
         "search_teacher_tutoring",
         "get_study_map",
         "get_tuition_bills",
+        "get_student_status",
+        "get_thesis_plan",
+        "list_thesis_categories",
+        "search_thesis_base",
+        "get_thesis_detail",
+        "get_graduation_documents",
+        "get_graduation_document_download_link",
+        "get_teaching_evaluations",
+        "get_seminar_room_availability",
+        "book_seminar_room",
+        "list_service_application_templates",
+        "get_service_application_template",
+        "list_my_service_applications",
         "export_todos_to_ics",
         "export_timetable_to_ics",
     }
     assert expected == set(by_name.keys())
-    assert len(by_name) == 38
+    assert len(by_name) == 58
 
     for export_tool in ("export_my_timetable_to_ics", "export_todos_to_ics", "export_timetable_to_ics"):
         ann = by_name[export_tool].annotations
         assert ann is not None
         assert ann.destructive_hint is True
         assert ann.read_only_hint is False
+
+    for destructive_tool in ("book_seminar_room", "renew_library_loans"):
+        ann = by_name[destructive_tool].annotations
+        assert ann is not None
+        assert ann.read_only_hint is False
+        assert ann.destructive_hint is True
+    for read_tool in (
+        "get_course_attendance",
+        "get_seminar_room_availability",
+        "get_course_learning_analytics",
+        "get_library_account",
+        "list_discussion_topics",
+        "get_thesis_detail",
+    ):
+        ann = by_name[read_tool].annotations
+        assert ann is not None
+        assert ann.read_only_hint is True
+        assert ann.destructive_hint is False
 
     # Unauthenticated tool call must set is_error=True while preserving structured_content
     res = asyncio.run(server.call_tool("list_semesters", {}))
@@ -73,7 +111,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
     assert res.structured_content["ok"] is False
     assert res.structured_content["error"]["code"] == "not_authenticated"
 
-    # get_capabilities must list all 38 tools cleanly and must not leak local filesystem paths
+    # get_capabilities must list all 58 tools cleanly and must not leak local filesystem paths
     cap = asyncio.run(server.call_tool("get_capabilities", {}))
     assert cap.is_error is False
     cap_data = cap.structured_content or {}

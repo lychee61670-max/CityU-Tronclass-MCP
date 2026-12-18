@@ -1,0 +1,432 @@
+"""Personal CityU Library (Primo VE) account loans, requests, fines, and renewal."""
+
+from __future__ import annotations
+
+import contextlib
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+from .config import (
+    DEFAULT_USER_AGENT,
+    PRIMO_HOST,
+    PRIMO_VID,
+    build_ssl_context,
+)
+from .errors import AppError
+from .http_client import (
+    ensure_allowed_url,
+    get_shared_circuit_breaker,
+    get_shared_rate_limiter,
+    request_get_with_retry,
+    request_post_with_retry,
+)
+from .privacy import scrub_sensitive_fields
+from .vault import SessionVault
+
+PRIMO_INST = "853CUM_INST"
+PRIMO_LANG = "zh_TW"
+PRIMO_ACCOUNT_BASE = f"https://{PRIMO_HOST}/primaws/rest/priv/myaccount"
+PRIMO_ALLOWED_HOSTS = frozenset({PRIMO_HOST})
+PRIMO_DROP_KEYS = frozenset(
+    {
+        "patronId",
+        "patron_id",
+        "patronName",
+        "patron_name",
+        "userId",
+        "user_id",
+        "requesterId",
+        "requester_id",
+        "email",
+        "phone",
+        "address",
+    }
+)
+
+
+def _sanitize_record(value: Any, *, depth: int = 0) -> Any:
+    if depth > 6:
+        return "<truncated>"
+    if isinstance(value, list):
+        return [_sanitize_record(item, depth=depth + 1) for item in value[:200]]
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if str(key) in PRIMO_DROP_KEYS:
+                continue
+            cleaned[str(key)] = _sanitize_record(item, depth=depth + 1)
+        return scrub_sensitive_fields(cleaned)
+    if isinstance(value, str):
+        return scrub_sensitive_fields(value)
+    return value
+
+
+def _extract_items(data: Any, candidate_keys: tuple[str, ...], *, depth: int = 0) -> list[Any]:
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict) or depth > 3:
+        return []
+    for key in candidate_keys:
+        value = data.get(key)
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            nested = _extract_items(value, candidate_keys, depth=depth + 1)
+            if nested:
+                return nested
+    return []
+
+
+def _format_loan(item: Any) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        return {}
+    sanitized = _sanitize_record(item)
+    if not isinstance(sanitized, dict):
+        return {}
+    loan_id = sanitized.get("id") or sanitized.get("loanId") or sanitized.get("loan_id")
+    output: dict[str, Any] = {
+        "loan_id": str(loan_id) if loan_id is not None else "",
+        "title": str(sanitized.get("title") or sanitized.get("titleShort") or ""),
+        "author": str(sanitized.get("author") or ""),
+        "due_date": str(sanitized.get("dueDate") or sanitized.get("due_date") or ""),
+        "loan_date": str(sanitized.get("loanDate") or sanitized.get("loan_date") or ""),
+        "status": str(sanitized.get("status") or ""),
+        "location": str(
+            sanitized.get("location")
+            or sanitized.get("library")
+            or sanitized.get("subLocation")
+            or ""
+        ),
+        "call_number": str(sanitized.get("callNumber") or sanitized.get("call_number") or ""),
+        "can_renew": str(sanitized.get("renew") or "").upper() == "Y"
+        or bool(sanitized.get("canRenew")),
+        "renewed": sanitized.get("renewed"),
+        "details": sanitized,
+    }
+    return output
+
+
+class LibraryAccountClient:
+    """Read/renew client for the authenticated Primo VE personal account."""
+
+    def __init__(
+        self,
+        vault: SessionVault | None = None,
+        *,
+        timeout: float = 20.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.vault = vault or SessionVault()
+        self.timeout = timeout
+        self._transport = transport
+        self.rate_limiter = get_shared_rate_limiter(PRIMO_HOST, rpm=30)
+        self.circuit_breaker = get_shared_circuit_breaker(PRIMO_HOST)
+
+    def _build_client(self) -> httpx.Client:
+        record = self.vault.load()
+        jar = httpx.Cookies()
+        if record is not None:
+            now = datetime.now(UTC).timestamp()
+            for cookie in record.cookies:
+                if (cookie.domain or "").lstrip(".").lower() != PRIMO_HOST:
+                    continue
+                if not cookie.name or not cookie.value:
+                    continue
+                if cookie.expires is not None and cookie.expires <= now:
+                    continue
+                jar.set(cookie.name, cookie.value, domain=PRIMO_HOST, path=cookie.path or "/")
+        if not any(True for _ in jar.jar):
+            raise AppError(
+                "library_not_authenticated",
+                "尚未登入圖書館個人帳戶（Primo VE）。",
+                hint=(
+                    "請在本機終端執行 `cityu-tronclass-mcp login-library`，"
+                    "在開啟的瀏覽器視窗輸入學校帳號密碼完成圖書館登入。"
+                ),
+            )
+        kwargs: dict[str, Any] = {
+            "cookies": jar,
+            "headers": {"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"},
+            "timeout": self.timeout,
+            "follow_redirects": False,
+            "verify": build_ssl_context(),
+        }
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        return httpx.Client(**kwargs)
+
+    def _request(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        retry: bool = True,
+    ) -> tuple[Any, str]:
+        url = f"{PRIMO_ACCOUNT_BASE}/{path.lstrip('/')}"
+        ensure_allowed_url(url, allowed_hosts=PRIMO_ALLOWED_HOSTS, error_code="disallowed_library_host")
+        merged_params = {"vid": PRIMO_VID, "lang": PRIMO_LANG}
+        if params:
+            merged_params.update({k: v for k, v in params.items() if v is not None})
+        with self._build_client() as client:
+            try:
+                if method == "GET":
+                    resp = request_get_with_retry(
+                        client,
+                        url,
+                        params=merged_params,
+                        rate_limiter=self.rate_limiter,
+                        circuit_breaker=self.circuit_breaker,
+                    )
+                else:
+                    resp = request_post_with_retry(
+                        client,
+                        url,
+                        params=merged_params,
+                        json_body=json_body if json_body is not None else {},
+                        headers={"Accept": "application/json", "Content-Type": "application/json"},
+                        rate_limiter=self.rate_limiter,
+                        circuit_breaker=self.circuit_breaker,
+                        max_retries=2 if retry else 0,
+                    )
+            except httpx.HTTPError as exc:
+                if method == "POST" and not isinstance(exc, httpx.ConnectError):
+                    raise AppError(
+                        "library_renew_result_unknown",
+                        "提交續借時連線中斷，無法確認圖書館是否已處理。",
+                        hint="請先重新查詢目前借閱清單確認，勿立即重複續借。",
+                    ) from exc
+                raise AppError("network_error", f"連線至圖書館系統失敗：{type(exc).__name__}") from exc
+
+        if 300 <= resp.status_code < 400:
+            location = str(resp.headers.get("location") or "")
+            loc_host = (urlparse(location).hostname or "").lower()
+            raise AppError(
+                "library_login_required",
+                "圖書館個人帳戶會話已過期，需要重新登入。",
+                hint=(
+                    "請執行 `cityu-tronclass-mcp login-library` 重新登入 Primo VE；"
+                    f"重導向網域：{loc_host or '未提供'}"
+                ),
+            )
+        if resp.status_code in (401, 403):
+            raise AppError(
+                "library_login_required",
+                "圖書館個人帳戶會話已失效或權限不足。",
+                hint="請執行 `cityu-tronclass-mcp login-library` 重新登入 Primo VE。",
+            )
+        if resp.status_code >= 400:
+            raise AppError(
+                "library_fetch_failed",
+                f"圖書館系統回傳 HTTP {resp.status_code}。",
+            )
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise AppError("invalid_json", "圖書館系統回傳非 JSON 資料。") from exc
+        if isinstance(payload, dict) and str(payload.get("status") or "").lower() == "failed":
+            reply_code = str(payload.get("reply-code") or "")
+            reply_text = str(payload.get("reply-text") or "")
+            if reply_code in {"0002", "0003", "0004"} or "patron" in reply_text.lower():
+                raise AppError(
+                    "library_login_required",
+                    "圖書館個人帳戶尚未登入或登入已失效。",
+                    hint="請執行 `cityu-tronclass-mcp login-library` 重新登入 Primo VE。",
+                )
+            raise AppError(
+                "library_request_failed",
+                reply_text or "圖書館系統拒絕了本次操作。",
+            )
+        return payload, resp.url.path
+
+    def get_loans(self, *, loan_type: str = "active", bulk: int = 50, offset: int = 1) -> dict[str, Any]:
+        """Read current or historic Primo VE loans."""
+        normalized = (loan_type or "active").strip().lower()
+        if normalized not in {"active", "history"}:
+            raise AppError("invalid_loan_type", "loan_type 僅支援 `active` 或 `history`。")
+        safe_bulk = max(1, min(bulk, 100))
+        safe_offset = max(1, offset)
+        payload, path = self._request(
+            "loans",
+            params={
+                "inst": PRIMO_INST,
+                "type": normalized,
+                "bulk": safe_bulk,
+                "offset": safe_offset,
+            },
+        )
+        data = payload.get("data") if isinstance(payload, dict) else {}
+        loans_node = data.get("loans") if isinstance(data, dict) else {}
+        items_raw = _extract_items(loans_node, ("loan", "loans"))
+        loans = [loan for loan in (_format_loan(item) for item in items_raw) if loan]
+        showmore = loans_node.get("showmore") if isinstance(loans_node, dict) else []
+        has_more = bool(
+            isinstance(showmore, list) and showmore and str(showmore[0]).upper() == "Y"
+        )
+        return {
+            "ok": True,
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "loan_type": normalized,
+            "count": len(loans),
+            "has_more": has_more,
+            "timezone": scrub_sensitive_fields(
+                loans_node.get("timezone") if isinstance(loans_node, dict) else ""
+            ),
+            "historic_loans_available": (
+                str(loans_node.get("historicloans") or "").upper() != "N"
+                if isinstance(loans_node, dict)
+                else False
+            ),
+            "has_alerts": bool(payload.get("hasAlerts") or (isinstance(loans_node, dict) and loans_node.get("hasAlerts"))),
+            "loans": loans,
+            "source_path": f"/primaws/rest/priv/myaccount/{path}",
+        }
+
+    def _get_collection(
+        self,
+        endpoint: str,
+        *,
+        candidate_keys: tuple[str, ...],
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload, path = self._request(endpoint, params=params)
+        data = payload.get("data") if isinstance(payload, dict) else payload
+        items = _extract_items(data, candidate_keys)
+        sanitized_items = [_sanitize_record(item) for item in items]
+        return {
+            "ok": True,
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "count": len(sanitized_items),
+            "items": sanitized_items,
+            "details": _sanitize_record(data),
+            "has_alerts": bool(payload.get("hasAlerts")) if isinstance(payload, dict) else False,
+            "source_path": f"/primaws/rest/priv/myaccount/{path}",
+        }
+
+    def get_requests(self) -> dict[str, Any]:
+        """Read active library requests."""
+        return self._get_collection(
+            "requests",
+            candidate_keys=("request", "requests"),
+        )
+
+    def get_fines(self) -> dict[str, Any]:
+        """Read library fines."""
+        result = self._get_collection("fines", candidate_keys=("fine", "fines"))
+        fines = result.get("items") or []
+        balance = 0.0
+        for item in fines:
+            if not isinstance(item, dict):
+                continue
+            for key in ("finesum", "fineSum", "amount", "sum"):
+                raw = item.get(key)
+                if raw is not None:
+                    with contextlib.suppress(ValueError):
+                        balance += float(str(raw).replace(",", ""))
+                    break
+        result["total_fines"] = round(balance, 2)
+        return result
+
+    def get_blocks(self) -> dict[str, Any]:
+        """Read library account blocks/messages."""
+        return self._get_collection(
+            "blocks_messages",
+            candidate_keys=("blockmessage", "blocksmessages", "blocks", "messages"),
+        )
+
+    def get_counters(self) -> dict[str, Any]:
+        """Read library account counters (loans/requests/fines counts)."""
+        payload, path = self._request("counters")
+        return {
+            "ok": True,
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "counters": _sanitize_record(payload.get("data") if isinstance(payload, dict) else payload),
+            "source_path": f"/primaws/rest/priv/myaccount/{path}",
+        }
+
+    def get_account(self, *, section: str = "summary", loan_type: str = "active") -> dict[str, Any]:
+        """Return an account summary or a specific section (`loans`, `requests`, `fines`, `blocks`)."""
+        normalized = (section or "summary").strip().lower()
+        allowed = {"summary", "loans", "requests", "fines", "blocks", "all"}
+        if normalized not in allowed:
+            raise AppError(
+                "invalid_section",
+                f"不支援的圖書館帳戶區段：{section}",
+                hint="請使用 summary、loans、requests、fines、blocks 或 all。",
+            )
+        output: dict[str, Any] = {
+            "ok": True,
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "section": normalized,
+        }
+        if normalized == "loans":
+            output["loans"] = self.get_loans(loan_type=loan_type)
+            return output
+        if normalized == "requests":
+            output["requests"] = self.get_requests()
+            return output
+        if normalized == "fines":
+            output["fines"] = self.get_fines()
+            return output
+        if normalized == "blocks":
+            output["blocks"] = self.get_blocks()
+            return output
+
+        output["counters"] = self.get_counters()
+        if normalized in {"summary", "all"}:
+            output["loans"] = self.get_loans(loan_type=loan_type)
+        if normalized == "all":
+            output["requests"] = self.get_requests()
+            output["fines"] = self.get_fines()
+            output["blocks"] = self.get_blocks()
+        return output
+
+    def renew_loans(self, *, loan_id: str = "", renew_all: bool = False) -> dict[str, Any]:
+        """Renew one loan or all renewable loans (explicit user request; no automatic retry)."""
+        cleaned_id = str(loan_id or "").strip()
+        if renew_all and cleaned_id:
+            raise AppError("invalid_input", "請勿同時提供 loan_id 與 renew_all。")
+        if not renew_all and not cleaned_id:
+            raise AppError(
+                "invalid_input",
+                "請提供要續借的 loan_id，或設定 renew_all=true 續借全部可續借項目。",
+            )
+        if renew_all:
+            payload, path = self._request(
+                "renew_all_loans",
+                method="POST",
+                json_body={"lang": PRIMO_LANG},
+                retry=False,
+            )
+            action = "renew_all"
+        else:
+            payload, path = self._request(
+                "renew_loans",
+                method="POST",
+                json_body={"id": cleaned_id, "lang": PRIMO_LANG},
+                retry=False,
+            )
+            action = "renew_one"
+        data = payload.get("data") if isinstance(payload, dict) else {}
+        loans_node = data.get("loans") if isinstance(data, dict) else {}
+        items_raw = _extract_items(loans_node, ("loan", "loans"))
+        renewed_items = [loan for loan in (_format_loan(item) for item in items_raw) if loan]
+        return {
+            "ok": True,
+            "action": action,
+            "loan_id": cleaned_id,
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "renewed_count": len(renewed_items),
+            "loans": renewed_items,
+            "details": _sanitize_record(data),
+            "source_path": f"/primaws/rest/priv/myaccount/{path}",
+            "message": (
+                "已提交全部續借請求；實際續借結果請查看各項目的 renewed 欄位。"
+                if renew_all
+                else "已提交續借請求；實際結果請查看 renewed 欄位。"
+            ),
+        }

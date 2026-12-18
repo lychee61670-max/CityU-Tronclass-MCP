@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -145,8 +146,13 @@ def _pick_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def filter_allowed_cdp_cookies(raw_cookies: list[dict[str, Any]]) -> list[StoredCookie]:
+def filter_allowed_cdp_cookies(
+    raw_cookies: list[dict[str, Any]],
+    *,
+    allowed_hosts: Iterable[str] | None = None,
+) -> list[StoredCookie]:
     """Keep only non-empty cookies belonging to CityU TronClass / Identity / URP hosts."""
+    allowed = {host.lower() for host in (allowed_hosts or ALLOWED_AUTH_HOSTS)}
     stored: list[StoredCookie] = []
     seen: set[tuple[str, str, str]] = set()
     for item in raw_cookies:
@@ -156,7 +162,7 @@ def filter_allowed_cdp_cookies(raw_cookies: list[dict[str, Any]]) -> list[Stored
         value = str(item.get("value") or "")
         domain = str(item.get("domain") or "").strip()
         normalized = domain.lstrip(".").lower()
-        if not name or not value or normalized not in ALLOWED_AUTH_HOSTS:
+        if not name or not value or normalized not in allowed:
             continue
         path = str(item.get("path") or "/") or "/"
         key = (name, normalized, path)

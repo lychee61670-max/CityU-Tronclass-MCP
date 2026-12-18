@@ -21,6 +21,7 @@ from .errors import AppError
 from .http_client import TronClassHttpClient
 from .http_server import HTTP_TOKEN_ENV, build_authenticated_http_app, is_loopback_host
 from .ics_export import build_sessions_ics, build_todos_ics, write_ics_file
+from .library_login import attach_existing_library_cookies, login_library_via_browser
 from .library_public import (
     get_library_hours,
     list_library_announcements,
@@ -126,6 +127,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Use a temporary browser profile instead of remembering Microsoft SSO",
     )
 
+    ll_p = sub.add_parser(
+        "login-library",
+        help="Launch local browser to sign in to the CityU Library Primo VE personal account",
+    )
+    ll_p.add_argument("--timeout", type=int, default=240, help="Timeout in seconds (default 240)")
+    ll_p.add_argument("--browser-path", default="", help="Custom Edge/Chrome executable path")
+    ll_p.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Use a temporary browser profile and delete it after login",
+    )
+
     logout_p = sub.add_parser("logout", help="Clear encrypted local session, encryption keys, and material cache")
     logout_p.add_argument("--keep-cache", action="store_true", help="Keep downloaded materials cache")
 
@@ -178,6 +191,10 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("grades", help="Fetch URP academic records & GPA")
     sub.add_parser("course-list", help="Fetch URP enrolled course selection list")
 
+    attendance_p = sub.add_parser("attendance", help="Fetch native TronClass attendance rate and session records")
+    attendance_p.add_argument("course_id", type=int, help="TronClass course ID")
+    attendance_p.add_argument("--no-records", action="store_true", help="Omit per-session attendance records")
+
     tut_p = sub.add_parser("tutoring", help="Search URP teacher office hours")
     tut_p.add_argument("--keyword", default="", help="Teacher name or ID keyword")
     tut_p.add_argument("--all", action="store_true", help="Search all teachers instead of only enrolled teachers")
@@ -190,6 +207,21 @@ def _build_parser() -> argparse.ArgumentParser:
     tui_p = sub.add_parser("tuition", help="Read-only query of URP tuition bills")
     tui_p.add_argument("--year", default="", help="Academic year, e.g. 2026")
     tui_p.add_argument("--semester", default="", help="Semester: 1 or 2")
+
+    rooms_p = sub.add_parser("rooms", help="Query or book URP seminar rooms")
+    rooms_sub = rooms_p.add_subparsers(dest="rooms_cmd", required=True)
+    rooms_avail = rooms_sub.add_parser("availability", help="List available rooms and free time slots")
+    rooms_avail.add_argument("campus", help="taipa (氹仔) or golden_dragon (金龍)")
+    rooms_avail.add_argument("--date", required=True, help="Date in YYYY-MM-DD")
+    rooms_avail.add_argument("--start", default="", help="Optional start time HH:MM")
+    rooms_avail.add_argument("--end", default="", help="Optional end time HH:MM")
+    rooms_book = rooms_sub.add_parser("book", help="Submit a seminar room booking request to URP")
+    rooms_book.add_argument("campus", help="taipa (氹仔) or golden_dragon (金龍)")
+    rooms_book.add_argument("--date", required=True, help="Date in YYYY-MM-DD")
+    rooms_book.add_argument("--start", required=True, help="Start time HH:MM")
+    rooms_book.add_argument("--end", required=True, help="End time HH:MM")
+    rooms_book.add_argument("--room", required=True, help="Room ID, e.g. HLG101 or GDCF2026")
+    rooms_book.add_argument("--purpose", default="自習", help="自習 / 會議 / 其他")
 
     conn_p = sub.add_parser(
         "connect",
@@ -370,7 +402,20 @@ def main(argv: list[str] | None = None) -> int:
                 include_urp_sso=not args.no_urp,
                 ephemeral=ephemeral,
             )
+            record = attach_existing_library_cookies(vault, record)
             vault.save(record)
+            _print_json({"ok": True, "status": vault.status(include_local_path=True)})
+            return 0
+
+        if command == "login-library":
+            ephemeral = bool(args.ephemeral) or is_ephemeral_env()
+            maybe_warn_profile_risk(ephemeral=ephemeral)
+            login_library_via_browser(
+                timeout_seconds=args.timeout,
+                browser_path=args.browser_path,
+                ephemeral=ephemeral,
+                vault=vault,
+            )
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 
@@ -506,6 +551,16 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(UrpServicesClient(vault).get_course_selection_list())
             return 0
 
+        if command == "attendance":
+            tc = TronClassClient(TronClassHttpClient(vault))
+            _print_json(
+                tc.get_course_attendance(
+                    args.course_id,
+                    include_records=not args.no_records,
+                )
+            )
+            return 0
+
         if command == "tutoring":
             _print_json(
                 UrpServicesClient(vault).search_teacher_tutoring(
@@ -530,6 +585,31 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
+
+        if command == "rooms":
+            urp_svc = UrpServicesClient(vault)
+            if args.rooms_cmd == "availability":
+                _print_json(
+                    urp_svc.get_seminar_room_availability(
+                        campus=args.campus,
+                        date=args.date,
+                        start_time=args.start,
+                        end_time=args.end,
+                    )
+                )
+                return 0
+            if args.rooms_cmd == "book":
+                _print_json(
+                    urp_svc.book_seminar_room(
+                        campus=args.campus,
+                        date=args.date,
+                        start_time=args.start,
+                        end_time=args.end,
+                        room_id=args.room,
+                        purpose=args.purpose,
+                    )
+                )
+                return 0
 
         if command == "connect":
             res = connect_client(args.client, apply=args.apply)

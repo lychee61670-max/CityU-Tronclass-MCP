@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from pydantic import BaseModel, Field
 
-from .config import APP_NAME, BASE_URL, URP_HOST, VAULT_KEY_ENV, AppPaths, resolve_paths
+from .config import APP_NAME, BASE_URL, PRIMO_HOST, URP_HOST, VAULT_KEY_ENV, AppPaths, resolve_paths
 from .errors import AppError
 
 KEYRING_ACCOUNT = "vault-key"
@@ -491,6 +491,7 @@ class SessionVault:
             "cookie_count": 0,
             "urp_session": False,
             "urp_warning": "",
+            "library_session": False,
             "key_backend": backend,
             "circuit_breakers": get_circuit_breaker_status(),
         }
@@ -516,6 +517,11 @@ class SessionVault:
             for c in record.cookies
             if c.name and c.value
         )
+        library_ready = any(
+            c.domain.lstrip(".").lower() == PRIMO_HOST and (c.expires is None or c.expires > now)
+            for c in record.cookies
+            if c.name and c.value
+        )
         urp_warning = record.urp_warning
         if record.cookies and not urp_ready and not urp_warning:
             urp_warning = "目前會話僅含 TronClass Cookie（缺少 urp.cityu.edu.mo 會話），URP 課表/成績工具需要透過 `login-browser` 或 `import-session` 登入。"
@@ -528,6 +534,7 @@ class SessionVault:
             "cookie_count": len(record.cookies),
             "urp_session": urp_ready,
             "urp_warning": urp_warning,
+            "library_session": library_ready,
         }
 
 

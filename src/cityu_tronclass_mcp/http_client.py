@@ -18,6 +18,7 @@ import httpx
 
 from .config import (
     ALLOWED_AUTH_HOSTS,
+    ALLOWED_SESSION_COOKIE_HOSTS,
     BASE_URL,
     DEFAULT_TRONCLASS_RPM,
     DEFAULT_USER_AGENT,
@@ -223,6 +224,7 @@ def request_with_retry(
     *,
     params: dict[str, Any] | None = None,
     data: dict[str, Any] | None = None,
+    json_body: Any = None,
     headers: dict[str, str] | None = None,
     rate_limiter: RateLimiter | None = None,
     circuit_breaker: CircuitBreaker | None = None,
@@ -242,7 +244,7 @@ def request_with_retry(
             if normalized_method == "GET":
                 resp = client.get(url, params=params, headers=headers)
             elif normalized_method == "POST":
-                resp = client.post(url, params=params, data=data, headers=headers)
+                resp = client.post(url, params=params, data=data, json=json_body, headers=headers)
             else:
                 raise ValueError(f"Unsupported retry method: {method}")
         except (httpx.TimeoutException, httpx.ConnectError) as exc:
@@ -302,6 +304,7 @@ def request_post_with_retry(
     *,
     params: dict[str, Any] | None = None,
     data: dict[str, Any] | None = None,
+    json_body: Any = None,
     headers: dict[str, str] | None = None,
     rate_limiter: RateLimiter | None = None,
     circuit_breaker: CircuitBreaker | None = None,
@@ -316,6 +319,7 @@ def request_post_with_retry(
         url,
         params=params,
         data=data,
+        json_body=json_body,
         headers=headers,
         rate_limiter=rate_limiter,
         circuit_breaker=circuit_breaker,
@@ -474,7 +478,7 @@ def persist_cookie_jar_updates(
     jar_map: dict[tuple[str, str, str], StoredCookie] = {}
     for cookie in jar:
         domain = (cookie.domain or "").lstrip(".").lower()
-        if domain not in ALLOWED_AUTH_HOSTS:
+        if domain not in ALLOWED_SESSION_COOKIE_HOSTS:
             continue
         if not cookie.name or not cookie.value:
             continue
@@ -540,7 +544,7 @@ def build_valid_cookies(record: SessionRecord) -> httpx.Cookies:
         if cookie.expires is not None and cookie.expires <= now:
             continue
         domain = cookie.domain.lstrip(".").lower()
-        if domain not in ALLOWED_AUTH_HOSTS:
+        if domain not in ALLOWED_SESSION_COOKIE_HOSTS:
             continue
         jar.set(cookie.name, cookie.value, domain=domain, path=cookie.path or "/")
     return jar
@@ -599,11 +603,18 @@ class TronClassHttpClient:
 
     def _check_403_reason(self, client: httpx.Client, request_url: str) -> AppError:
         """Disambiguate session expiry from resource-level 403 permission denials."""
-        if urlparse(request_url).path == "/api/my-semesters":
+        path = urlparse(request_url).path
+        if path == "/api/my-semesters":
             return _not_authenticated_error("HTTP 403")
         with contextlib.suppress(httpx.HTTPError):
             probe = client.get(f"{self.base_url}/api/my-semesters", headers={"Accept": "application/json"})
             if probe.status_code == 200:
+                if path.startswith("/api/forum/categories/"):
+                    return AppError(
+                        "forbidden",
+                        "無權存取此討論區分類（可能不屬於你所屬的小組，或尚未對學生開放）。",
+                        hint="請先呼叫 list_course_discussions 確認你有權存取的討論區分類。",
+                    )
                 return AppError("forbidden", "無權存取該資源（HTTP 403），目前登入會話仍有效。")
         return _not_authenticated_error("HTTP 403")
 

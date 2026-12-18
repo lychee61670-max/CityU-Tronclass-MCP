@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
@@ -167,6 +167,17 @@ class UrpBaseClient:
             **kwargs,
         )
 
+    def _request_post_once(self, client: httpx.Client, url: str, **kwargs: Any) -> httpx.Response:
+        """Submit a non-idempotent POST once, with rate limiting but no automatic retries."""
+        return request_post_with_retry(
+            client,
+            url,
+            rate_limiter=self.rate_limiter,
+            circuit_breaker=self.circuit_breaker,
+            max_retries=0,
+            **kwargs,
+        )
+
     def _get_tronclass(self) -> TronClassClient:
         if self._tronclass is None:
             self._tronclass = TronClassClient(TronClassHttpClient(self.vault, transport=self._transport))
@@ -177,4 +188,14 @@ class UrpBaseClient:
         app_url = tc.find_campus_app_url(keywords)
         if not app_url:
             raise AppError("urp_app_not_found", f"在 TronClass 應用中心找不到對應入口：{keywords[0]}")
+        # Application Center links for URP apps enter through Keycloak CAS. When the
+        # Keycloak session has expired but the URP host session is still valid, the
+        # `service` query parameter points at URP's own IdentityLogin bridge, which
+        # can still complete the hand-off with the saved URP cookie.
+        parsed = urlparse(app_url)
+        service_values = parse_qs(parsed.query).get("service", [])
+        if (parsed.hostname or "").lower() == IDENTITY_HOST and service_values:
+            service_url = service_values[0]
+            self._ensure_allowed_host(service_url)
+            return self._follow_urp_url(client, service_url)
         return self._follow_urp_url(client, app_url)

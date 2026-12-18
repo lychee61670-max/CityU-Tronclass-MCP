@@ -4,6 +4,28 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.8.0] - 2026-12-19
+
+### Added
+- **TronClass course attendance (`get_course_attendance`, CLI `attendance`)**: Matches the native TronClass CityU calculation verified from the attendance page: only `scored=true` records count; applies `absent_bonus` thresholds (`on_personal_leave_as_absence`, `on_sick_leave_as_absence`, late/early thresholds and `late_combine_early_as_absence`); uses `rollcall-score.rollcall_count` as the denominator when > 0 (falling back to scored group counts otherwise); returns the native attendance percentage, counts, rules, grade-weight percentage, and whitelisted per-session records with `counted`, status labels, and whether each record affects the rate. The numeric internal TronClass user ID is obtained from homepage `globalData`, cached in memory, and never returned.
+- **TronClass discussions and learning analytics (`list_discussion_topics`, `get_discussion_topic`, `get_course_learning_analytics`)**: Lists forum/group-discussion categories and paginated topic summaries, reads topic replies and nested comments, and returns course learning analytics (study completeness, class averages, homework/rollcall/attendance metrics, and video visits). HTML is converted to plain text, author identities and sensitive fields are stripped, and internal user IDs are never returned.
+- **URP seminar room availability & booking (`get_seminar_room_availability`, `book_seminar_room`, CLI `rooms availability|book`)**: Supports URP `服務申請` room booking for Taipa Library (category `01`, template `4145`) and Golden Dragon Library (category `05`, template `4089`). Availability returns campus open hours, booking window, rooms/capacities, busy and bookable free time slots, and rooms available for an exact requested slot. Booking validates UI-derived rules (30–180 minutes, open hours, booking window), re-checks daily timetable and `GetAvailableRoom`, builds the exact native venue string and workflow form payload, and submits once without automatic retry; submissions still require school approval.
+- **URP academic and student services (read-only)**:
+  - `get_student_status`: registration history, study/enrollment/academic status, and online transcript availability with pending-survey warning.
+  - `get_thesis_plan`, `list_thesis_categories`, `search_thesis_base`, `get_thesis_detail`: thesis plan status and thesis-base browsing by faculty/subject (plus best-effort keyword search and detail metadata/abstracts).
+  - `get_graduation_documents`, `get_graduation_document_download_link`: graduation eligibility and document types; short-lived URP download URL only when eligible and explicitly requested.
+  - `get_teaching_evaluations`: pending teaching-evaluation questionnaires and semester type (no answers are submitted).
+  - `get_course_selection_announcement`: current course-selection phase, schedule, announcements, and target audiences (no course registration).
+  - `list_service_application_templates`, `get_service_application_template`, `list_my_service_applications`: URP workflow templates, field definitions, and the user's own applications (applicant name/student number omitted; no forms submitted).
+- **CityU Library Primo VE personal account (`get_library_account`, `renew_library_loans`, CLI `login-library`)**: Adds an interactive local-browser login that captures only Primo VE and CityU CAS cookies and merges them into the existing encrypted vault. `get_library_account` supports `summary`/`loans`/`requests`/`fines`/`blocks`/`all` and active or historic loans; `renew_library_loans` renews one loan or all renewable loans with a non-retrying POST (explicit user request only). Patron IDs, emails, phone numbers, and addresses are removed from outputs.
+- **CLI additions**: `attendance <course_id>`, `rooms availability|book`, and `login-library`.
+
+### Security & Documentation
+- Attendance records use a strict whitelist and never expose the internal numeric user ID or non-whitelisted upstream fields.
+- Seminar room booking and library renewal are the only two user-initiated write operations (`destructiveHint=true`); both require explicit user request and neither is automatically retried. Applicant identity and internal form metadata stay between MCP and URP and are never returned in tool output.
+- Discussion, learning-analytics, URP academic-service, and library-account responses use whitelists/redaction; HTML from external systems is returned as untrusted plain text. README, SECURITY, and `skills/cityu-tronclass/SKILL.md` document the boundaries, `login-library`, and explicit-request workflows.
+- Updated MCP tool count from 38 to 58 (12 system/public/library-account, 22 TronClass, 21 URP, 3 `.ics`) and added offline tests for native attendance formulas, discussions/analytics sanitization, URP academic parsers and mocked services, library account/renewal behavior, room availability parsing, booking payload generation, validation, and non-retrying submissions.
+
 ## [0.7.1] - 2026-12-18
 
 ### Security, Privacy & Packaging (Issue #8)

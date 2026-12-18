@@ -10,12 +10,18 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .attendance import build_course_attendance
 from .config import APPS_PANEL_BASE_URL
 from .errors import AppError
 from .http_client import TronClassHttpClient
+from .privacy import html_to_plain_text
 from .privacy import scrub_sensitive_fields as _scrub_sensitive_fields
 
 LOAD_APPS_UID_RE = re.compile(r"loadApps\([^,]+,\s*[^,]+,\s*['\"]([^'\"]+)['\"]")
+INTERNAL_USER_ID_RE = re.compile(
+    r"globalData\s*=\s*\{.*?\buser\s*:\s*\{[^{}]*?\bid\s*:\s*['\"]?(\d+)",
+    re.DOTALL,
+)
 ROLLCALL_SAFE_FIELDS = (
     "rollcall_id",
     "id",
@@ -38,6 +44,52 @@ ROLLCALL_SAFE_FIELDS = (
 )
 ROLLCALL_SAFE_COURSE_FIELDS = ("id", "course_id", "name", "course_name", "code", "course_code")
 DEFAULT_APP_CACHE_TTL_SECONDS = 1800
+DISCUSSION_CATEGORY_FIELDS = (
+    "id,title,activity(id,sort,module_id,syllabus_id,start_time,end_time,is_started,is_closed,"
+    "data,can_show_score,score_percentage,title,prerequisites,submit_by_group,group_set_id,"
+    "group_set_name,imported_from,completion_criterion_key,published,is_in_progress,"
+    "completion_criterion,score_item_group_id,score_item_scored),referrer_type"
+)
+DISCUSSION_TOPIC_FIELDS = (
+    "id,title,created_by(id,name,nickname,comment),group_id,created_at,updated_at,content,"
+    "read_replies(reply_id),reply_count,unread_reply_count,like_count,current_user_read,"
+    "current_user_liked,in_common_category,enrollments(roles,aliases),has_matched_replies,uploads"
+)
+DISCUSSION_TOPIC_DETAIL_FIELDS = (
+    "id,title,created_by(id,name,nickname,avatar_big_url),created_at,updated_at,content,"
+    "category_id,read_replies(reply_id),reply_count,unread_reply_count,group_id,like_count,"
+    "current_user_liked,in_common_category,uploads,enrollments({},roles,aliases)"
+)
+LEARNING_METRIC_FIELDS = (
+    "attendance",
+    "classroom_count",
+    "classroom_percentage",
+    "complete_bulletin_count",
+    "complete_courseware_count",
+    "complete_homework_count",
+    "complete_interaction_count",
+    "exam_percentage",
+    "feedback_count",
+    "feedback_percentage",
+    "forum_percentage",
+    "group_rollcall_count",
+    "group_rollcall_percentage",
+    "homework_percentage",
+    "interaction_percentage",
+    "performance_rank",
+    "race_answer_count",
+    "race_answer_percentage",
+    "rollcall",
+    "should_participated_interaction_count",
+    "should_submitted_exam_count",
+    "should_submitted_forum_count",
+    "should_submitted_homework_count",
+    "should_viewed_bulletin_count",
+    "should_viewed_courseware_count",
+    "submission",
+    "vote_count",
+    "vote_percentage",
+)
 
 
 def _now_iso() -> str:
@@ -73,6 +125,79 @@ def _sanitize_rollcall(item: Any) -> dict[str, Any]:
     return cleaned
 
 
+def _sanitize_discussion_topic(item: Any) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        return {}
+    output: dict[str, Any] = {}
+    field_map = (
+        ("id", "topic_id"),
+        ("title", "title"),
+        ("created_at", "created_at"),
+        ("updated_at", "updated_at"),
+        ("group_id", "group_id"),
+        ("activity_id", "activity_id"),
+        ("category_id", "category_id"),
+        ("reply_count", "reply_count"),
+        ("unread_reply_count", "unread_reply_count"),
+        ("like_count", "like_count"),
+        ("has_matched_replies", "has_matched_replies"),
+        ("is_pinned", "is_pinned"),
+        ("is_essence", "is_essence"),
+        ("is_closed", "is_closed"),
+    )
+    for source, target in field_map:
+        if source in item:
+            output[target] = _scrub_sensitive_fields(item[source])
+    if isinstance(item.get("content"), str):
+        output["content"] = html_to_plain_text(item["content"], max_chars=4000)
+    uploads = item.get("uploads")
+    if isinstance(uploads, list):
+        output["attachment_count"] = len(uploads)
+    return output
+
+
+def _sanitize_discussion_reply(item: Any, *, depth: int = 0) -> dict[str, Any]:
+    if not isinstance(item, dict) or depth > 2:
+        return {}
+    output: dict[str, Any] = {}
+    field_map = (
+        ("id", "reply_id"),
+        ("topic_id", "topic_id"),
+        ("created_at", "created_at"),
+        ("updated_at", "updated_at"),
+        ("like_count", "like_count"),
+        ("is_deleted", "is_deleted"),
+    )
+    for source, target in field_map:
+        if source in item:
+            output[target] = _scrub_sensitive_fields(item[source])
+    if isinstance(item.get("content"), str):
+        output["content"] = html_to_plain_text(item["content"], max_chars=4000)
+    uploads = item.get("uploads")
+    if isinstance(uploads, list):
+        output["attachment_count"] = len(uploads)
+    comments = item.get("comments")
+    if isinstance(comments, list):
+        output["comments"] = [
+            entry
+            for entry in (
+                _sanitize_discussion_reply(comment, depth=depth + 1) for comment in comments
+            )
+            if entry
+        ]
+    return output
+
+
+def _select_learning_metrics(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: _scrub_sensitive_fields(raw[key])
+        for key in LEARNING_METRIC_FIELDS
+        if key in raw
+    }
+
+
 class TronClassClient:
     """High-level read-only wrapper over CityU TronClass REST endpoints."""
 
@@ -86,12 +211,14 @@ class TronClassClient:
         self._app_cache_ttl = max(0, app_cache_ttl_seconds)
         self._cache_lock = threading.Lock()
         self._cached_uid: tuple[str, float] | None = None
+        self._cached_internal_uid: tuple[str, float] | None = None
         self._cached_permissions: tuple[Any, str, float] | None = None
 
     def invalidate_cache(self) -> None:
-        """Clear cached student UID and Application Center permissions."""
+        """Clear cached student UIDs and Application Center permissions."""
         with self._cache_lock:
             self._cached_uid = None
+            self._cached_internal_uid = None
             self._cached_permissions = None
 
     def get_user_profile(self) -> dict[str, Any]:
@@ -333,6 +460,40 @@ class TronClassClient:
                 self._cached_uid = (uid, time.monotonic())
         return uid
 
+    def _get_internal_user_id(self, *, refresh: bool = False) -> str:
+        """Extract the numeric TronClass user ID from homepage `globalData` (never returned)."""
+        now = time.monotonic()
+        if not refresh and self._app_cache_ttl > 0:
+            with self._cache_lock:
+                if (
+                    self._cached_internal_uid is not None
+                    and (now - self._cached_internal_uid[1]) < self._app_cache_ttl
+                ):
+                    return self._cached_internal_uid[0]
+
+        try:
+            resp = self.http.get_raw("/", accept="text/html")
+        except AppError as exc:
+            if exc.code == "not_authenticated":
+                self.invalidate_cache()
+            raise
+        if resp.status_code != 200:
+            raise AppError(
+                "internal_user_id_not_found",
+                f"無法讀取 TronClass 首頁（HTTP {resp.status_code}）。",
+            )
+        match = INTERNAL_USER_ID_RE.search(resp.text)
+        if not match:
+            raise AppError(
+                "internal_user_id_not_found",
+                "無法從 TronClass 首頁解析出席紀錄所需的內部帳號識別碼。",
+            )
+        internal_uid = match.group(1)
+        if self._app_cache_ttl > 0:
+            with self._cache_lock:
+                self._cached_internal_uid = (internal_uid, time.monotonic())
+        return internal_uid
+
     def _fetch_raw_permissions(self, *, refresh: bool = False) -> tuple[Any, str]:
         now = time.monotonic()
         if not refresh and self._app_cache_ttl > 0:
@@ -485,7 +646,13 @@ class TronClassClient:
         }
 
     def list_course_discussions(self, course_id: int) -> dict[str, Any]:
-        data, source_url = self.http.get_json(f"/api/courses/{course_id}/topic-categories")
+        data, source_url = self.http.get_json(
+            f"/api/courses/{course_id}/topic-categories",
+            params={
+                "fields": DISCUSSION_CATEGORY_FIELDS,
+                "include_group_topic_categories": "True",
+            },
+        )
         payload = _ensure_dict(data, "課程討論區")
         categories = payload.get("topic_categories")
         if not isinstance(categories, list):
@@ -496,6 +663,143 @@ class TronClassClient:
             "fetched_at": _now_iso(),
             "count": len(categories),
             "topic_categories": _scrub_sensitive_fields(categories),
+        }
+
+    def list_discussion_topics(
+        self,
+        course_id: int,
+        category_id: int,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        keyword: str = "",
+    ) -> dict[str, Any]:
+        """List topics in a TronClass forum category (read-only)."""
+        if course_id <= 0 or category_id <= 0:
+            raise AppError("invalid_id", "課程 ID 與討論區分類 ID 必須為正整數。")
+        safe_page = max(1, page)
+        safe_size = max(1, min(page_size, 50))
+        conditions: dict[str, Any] = {"topic_type": 0}
+        if keyword.strip():
+            conditions["keyword"] = keyword.strip()
+        data, source_url = self.http.get_json(
+            f"/api/forum/categories/{category_id}",
+            params={
+                "fields": DISCUSSION_TOPIC_FIELDS,
+                "page": safe_page,
+                "pageSize": safe_size,
+                "conditions": json.dumps(conditions, ensure_ascii=False),
+            },
+        )
+        payload = _ensure_dict(data, "討論區主題")
+        result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+        raw_topics = result.get("topics") if isinstance(result, dict) else None
+        if not isinstance(raw_topics, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 討論區回傳缺少 topics 陣列。")
+        topics = [_sanitize_discussion_topic(item) for item in raw_topics if isinstance(item, dict)]
+        activity_id = payload.get("activity_id")
+        if activity_id is None and isinstance(result, dict):
+            activity_id = result.get("activity_id")
+        return {
+            "ok": True,
+            "source_url": source_url,
+            "fetched_at": _now_iso(),
+            "course_id": course_id,
+            "category_id": category_id,
+            "activity_id": activity_id,
+            "page": safe_page,
+            "page_size": safe_size,
+            "pages": result.get("pages") if isinstance(result, dict) else None,
+            "count": len(topics),
+            "topics": topics,
+        }
+
+    def get_discussion_topic(self, topic_id: int, *, limit: int = 100) -> dict[str, Any]:
+        """Fetch a TronClass forum topic with sanitized replies and nested comments."""
+        if topic_id <= 0:
+            raise AppError("invalid_id", "討論主題 ID 必須為正整數。")
+        safe_limit = max(1, min(limit, 200))
+        data, source_url = self.http.get_json(
+            f"/api/topics/{topic_id}",
+            params={
+                "fields": DISCUSSION_TOPIC_DETAIL_FIELDS,
+                "offset": 0,
+                "limit": safe_limit,
+            },
+        )
+        payload = _ensure_dict(data, "討論主題")
+        topic = _sanitize_discussion_topic(payload)
+        replies_out: list[dict[str, Any]] = []
+        raw_replies = payload.get("replies")
+        if isinstance(raw_replies, list):
+            replies_out = [
+                entry
+                for entry in (
+                    _sanitize_discussion_reply(reply)
+                    for reply in raw_replies[:safe_limit]
+                )
+                if entry
+            ]
+        return {
+            "ok": True,
+            "source_url": source_url,
+            "fetched_at": _now_iso(),
+            "topic": topic,
+            "reply_count": len(replies_out),
+            "replies": replies_out,
+        }
+
+    def get_course_learning_analytics(self, course_id: int) -> dict[str, Any]:
+        """Fetch TronClass learning analytics summary for a course."""
+        if course_id <= 0:
+            raise AppError("invalid_course_id", "課程 ID 必須為正整數。")
+        internal_uid = self._get_internal_user_id()
+        data, _ = self.http.get_json(f"/api/stat/students/{internal_uid}/courses/{course_id}")
+        payload = _ensure_dict(data, "學習分析")
+        video_visits: list[Any] = []
+        try:
+            video_payload, _ = self.http.get_json(f"/api/stat/courses/{course_id}/video-visit")
+        except AppError as exc:
+            if exc.code not in {"not_found", "forbidden"}:
+                raise
+        else:
+            if isinstance(video_payload, list):
+                for item in video_payload[:100]:
+                    if isinstance(item, dict):
+                        filtered = {
+                            key: value
+                            for key, value in item.items()
+                            if key
+                            not in {
+                                "user_id",
+                                "student_id",
+                                "user_name",
+                                "username",
+                                "name",
+                                "nickname",
+                                "email",
+                                "student_no",
+                                "student_number",
+                                "created_by_id",
+                                "created_for_id",
+                            }
+                        }
+                        video_visits.append(_scrub_sensitive_fields(filtered))
+                    elif isinstance(item, (str, int, float, bool)):
+                        video_visits.append(item)
+        return {
+            "ok": True,
+            "fetched_at": _now_iso(),
+            "course_id": course_id,
+            "study_completeness": payload.get("study_completeness"),
+            "study_completeness_surpassed_percentage": payload.get(
+                "study_completeness_surpassed_percentage"
+            ),
+            "student_count": payload.get("student_count"),
+            "class_average_study_completeness": payload.get("avg_study_completeness"),
+            "course_average": _select_learning_metrics(payload.get("course_avg")),
+            "student_metrics": _select_learning_metrics(payload.get("student_stats")),
+            "video_visits": video_visits,
         }
 
     def list_course_classrooms(self, course_id: int) -> dict[str, Any]:
@@ -524,4 +828,51 @@ class TronClassClient:
             "fetched_at": _now_iso(),
             "count": len(rollcalls),
             "rollcalls": [_sanitize_rollcall(item) for item in rollcalls],
+        }
+
+    def get_course_attendance(
+        self,
+        course_id: int,
+        *,
+        include_records: bool = True,
+    ) -> dict[str, Any]:
+        """Return native TronClass attendance rate, scored counts, and session records."""
+        if course_id <= 0:
+            raise AppError("invalid_course_id", "課程 ID 必須為正整數。")
+
+        score_data, _ = self.http.get_json(f"/api/course/{course_id}/rollcall-score")
+        try:
+            setting_data, _ = self.http.get_json(f"/api/course/{course_id}/rollcall/setting")
+        except AppError as exc:
+            if exc.code != "not_found":
+                raise
+            setting_data = {}
+
+        internal_uid = self._get_internal_user_id()
+        try:
+            records_data, _ = self.http.get_json(
+                f"/api/course/{course_id}/student/{internal_uid}/rollcalls",
+                params={"page": 1, "page_size": 1000},
+            )
+        except AppError as exc:
+            if exc.code == "not_authenticated":
+                self.invalidate_cache()
+            raise
+
+        records_payload = _ensure_dict(records_data, "課程出席紀錄")
+        raw_records = records_payload.get("rollcalls")
+        if not isinstance(raw_records, list):
+            raise AppError("unexpected_upstream_schema", "TronClass 出席紀錄缺少 rollcalls 陣列。")
+
+        attendance = build_course_attendance(
+            _ensure_dict(score_data, "出席分數"),
+            setting_data if isinstance(setting_data, dict) else {},
+            raw_records,
+            include_records=include_records,
+        )
+        return {
+            "ok": True,
+            "fetched_at": _now_iso(),
+            "course_id": course_id,
+            **attendance,
         }
