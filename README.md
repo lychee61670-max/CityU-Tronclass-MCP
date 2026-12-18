@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/logo.png" alt="CityU-Tronclass-MCP" width="600" />
+<img src="assets/logo-2026.png" alt="CityU-Tronclass-MCP" width="600" />
 
 <h3>澳門城市大學校園教務與學習系統 MCP Server</h3>
 
