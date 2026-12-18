@@ -4,9 +4,9 @@
 
 <h3>澳門城市大學校園教務與學習系統 MCP Server</h3>
 
-<p>把 <strong>TronClass</strong>、<strong>URP 教務系統</strong>、<strong>圖書館 Primo VE</strong>、<strong>教務處公告與表格</strong> 和 <strong>官方校曆</strong> 接入你的 AI Agent。<br/>查真課表、找課件、看成績、追蹤作業 DDL、搜館藏、匯出 <code>.ics</code>，一句話完成；登入、憑據與權限控制留在你自己的電腦。</p>
+<p>將 <strong>TronClass</strong>、<strong>URP 教務系統</strong>、<strong>圖書館 Primo VE</strong>、<strong>教務處公告與表格</strong> 及 <strong>官方校曆</strong> 接入 AI Agent。<br/>支援課表、成績、作業截止時間、公告、課件位置與館藏查詢，並可匯出 <code>.ics</code>；登入狀態、憑據與權限控制均保留於本機。</p>
 
-> **非官方聲明**：本專案為非官方開源工具，與澳門城市大學（CityU Macau）無關。請遵守學校的 IT 與帳號使用政策，僅查詢你本人的帳號，不要分享會話 Cookie，也不要用於自動簽到、搶課或高頻刷請求。
+> **非官方聲明**：本專案為非官方開源工具，與澳門城市大學（CityU Macau）無關。請遵守學校的 IT 與帳號使用政策，僅存取本人帳號；不得分享會話 Cookie，亦不得用於自動簽到、搶課或高頻請求。
 
 <p>
   <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/actions/workflows/ci.yml">
@@ -25,10 +25,10 @@
 </p>
 
 <p>
-  <a href="#overview">一分鐘看懂</a> ·
-  <a href="#flow">作用流程圖</a> ·
+  <a href="#overview">專案概覽</a> ·
+  <a href="#flow">運作流程</a> ·
   <a href="#permissions">預設權限</a> ·
-  <a href="#capabilities">它能做什麼</a> ·
+  <a href="#capabilities">使用場景</a> ·
   <a href="#quickstart">安裝與使用</a> ·
   <a href="#tools">38 個工具</a> ·
   <a href="#faq">常見問題</a>
@@ -40,53 +40,53 @@
 
 <a id="overview"></a>
 
-## 一分鐘看懂
+## 專案概覽
 
-**CityU-Tronclass-MCP 是一個跑在你本機的「校園系統連接器」。**
+**CityU-Tronclass-MCP 是一個在本機運行的校園系統連接器（MCP Server）。**
 
-它不是另一個 AI 模型，也不是會替你操作校園網頁的自動化機器人。它的工作是：安全地保存校園登入狀態、按權限讀取校方資料、把結果整理成 AI Agent 容易使用的文字／JSON，以及在受控範圍內匯出 `.ics` 或簽發短時課件下載連結。
+本專案不是 AI 模型，也不是網頁自動化工具。主要功能為：以加密方式保存校園登入狀態、依權限讀取校方資料、將結果整理為 AI Agent 可用的文字／JSON，以及在受控範圍內匯出 `.ics` 或簽發短時課件下載連結。
 
-| 問題 | 直接回答 |
+| 項目 | 說明 |
 | :--- | :--- |
-| **它是什麼？** | 一個 MCP Server，把 TronClass、URP、圖書館、教務處與官方校曆接到 Claude、Codex、Cursor 等 AI 客戶端。 |
-| **它會做什麼？** | 幫你查課表、成績、作業 DDL、公告、課程與課件位置、選課清單、Office Hours、學費帳單、館藏、教務處表格和校曆；也可以把課表與 DDL 匯出成 `.ics`。 |
-| **課件怎麼下載？** | MCP 先幫 Agent 定位附件、校驗課程歸屬與 `allow_download`，再簽發 **120 秒有效、只能使用一次** 的下載連結；工作 Agent 自己用 HTTP GET 下載，不需要接觸你的學校 Cookie。 |
-| **登入要每次重做嗎？** | 預設不會。`login-browser` 使用專用且持久的瀏覽器配置記住微軟 SSO；日常使用時 MCP 會自動保存校方輪換後的 Cookie。但校方主動讓會話失效、要求重新驗證或 Microsoft SSO 本身過期時，仍需再跑一次 `login-browser`。注意：持久化 `browser-profile` 內含微軟 SSO 會話，只靠系統帳號權限與瀏覽器自身保護，**不在 Fernet／Keyring 加密範圍內，保護強度低於 `session.enc`**；共用電腦可用 `--ephemeral` 或 `CITYU_TRONCLASS_MCP_EPHEMERAL=1`。 |
-| **它會改校方資料嗎？** | **不會。** 對 TronClass 和 URP 的自動化介面全部是唯讀：不交作業、不選退課、不簽到、不繳費、不上傳檔案、不改個人資料。 |
-| **它會在我的電腦寫檔案嗎？** | 會，但範圍受控：加密會話、瀏覽器 SSO 配置、必要快取、下載後即刪的暫存檔，以及 **只允許寫入 `~/Downloads` 或 `CITYU_TRONCLASS_MCP_EXPORT_DIR` 的 `.ics` 匯出**。預設不覆蓋既有檔案。 |
-| **密碼和 Cookie 會給 AI 嗎？** | **不會。** MCP 不提供任何接收密碼、Cookie 或 Token 的工具參數，也不會把學校 Cookie 或主 MCP Bearer Token 交給工作 Agent。 |
+| **定位** | 一個 MCP Server，將 TronClass、URP、圖書館、教務處與官方校曆接入 Claude、Codex、Cursor 等 AI 客戶端。 |
+| **功能範圍** | 查詢課表、成績、作業截止時間、公告、課程與課件位置、選課清單、Office Hours、學費帳單、館藏、教務處表格與校曆；亦支援將課表與截止時間匯出為 `.ics`。 |
+| **課件下載** | MCP 先定位附件、校驗課程歸屬與 `allow_download`，再簽發 **120 秒有效、僅可使用一次** 的下載連結；由工作 Agent 以 HTTP GET 下載，不接觸學校 Cookie。 |
+| **登入狀態** | 預設不會每次都重新驗證。`login-browser` 使用專用的持久化瀏覽器配置保存 Microsoft SSO；日常使用時 MCP 會自動保存校方輪換後的 Cookie。若校方主動使會話失效、要求重新驗證，或 Microsoft SSO 本身過期，仍需再次執行 `login-browser`。注意：持久化 `browser-profile` 內含 Microsoft SSO 會話，僅依賴系統帳號權限與瀏覽器自身保護，**不在 Fernet／Keyring 加密範圍內，保護強度低於 `session.enc`**；共用電腦建議使用 `--ephemeral` 或設定 `CITYU_TRONCLASS_MCP_EPHEMERAL=1`。 |
+| **資料修改** | **不支援。** 對 TronClass 與 URP 的自動化操作均為唯讀：不提交作業、不選退課、不簽到、不繳費、不上傳檔案、不修改個人資料。 |
+| **本機寫入** | 寫入必要的會話、瀏覽器 SSO 配置、快取與下載後刪除的暫存檔，以及 **僅限 `~/Downloads` 或 `CITYU_TRONCLASS_MCP_EXPORT_DIR` 的 `.ics` 匯出**；預設不覆蓋既有檔案。 |
+| **憑據處理** | **不提供給 AI。** MCP 不接受或回傳密碼、Cookie 或 Token 工具參數，也不會將學校 Cookie 或主 MCP Bearer Token 交給工作 Agent。 |
 
-> **一句話總結：** 校方資料只讀，本機寫入受控，課件由工作 Agent 自己下載，敏感憑據不進對話。
+> **設計原則：** 對校方系統保持唯讀、限制本機寫入範圍、由工作 Agent 自行下載課件，並確保敏感憑據不進入模型上下文。
 
-### 核心亮點
+### 主要特性
 
-- **五大校園來源統一接入**：TronClass、URP、圖書館 Primo VE、教務處網站、官方校曆 PDF。
-- **預設長效登入**：專用持久化 `browser-profile` + Fernet 加密會話 + 作業系統 Keyring；`--ephemeral` 或 `CITYU_TRONCLASS_MCP_EPHEMERAL=1` 可改成用完即刪，`logout` 會一次清除會話、密鑰、瀏覽器配置與課件快取。持久化 `browser-profile` 內含微軟 SSO，保護強度低於 `session.enc`。
-- **Agent 自主下載課件**：`list_course_files` 告訴 Agent 課件在章節／活動的哪個位置；`get_course_file_download_link` 簽發一次性下載連結；Agent 用自己的 HTTP 工具下載。
-- **嚴格預設權限**：固定站點白名單、HTTPS、URP／TronClass 各 120 RPM 限速、PII 脫敏、網頁內容按不可信外部資料處理。
-- **實用匯出**：URP 真實課表、TronClass 作業 DDL、自訂課程時段都可生成 RFC 5545 `.ics`，支援 `Asia/Macau` 時區、合併相鄰課節、跳過停課與設定提醒。
-- **效能已針對 Agent 使用優化**：清單快取、章節快取、URP 先復用已保存的 CAS Cookie、按月課表只抓重疊週次。
+- **整合五類校園資料來源**：TronClass、URP、圖書館 Primo VE、教務處網站與官方校曆 PDF。
+- **預設持久化登入**：專用持久化 `browser-profile` + Fernet 加密會話 + 作業系統 Keyring；`--ephemeral` 或 `CITYU_TRONCLASS_MCP_EPHEMERAL=1` 可改為用完即刪，`logout` 會一次清除會話、密鑰、瀏覽器配置與課件快取。持久化 `browser-profile` 內含 Microsoft SSO，保護強度低於 `session.enc`。
+- **由工作 Agent 下載課件**：`list_course_files` 提供課件所在的章節／活動位置；`get_course_file_download_link` 簽發一次性下載連結；由 Agent 以自身 HTTP 工具下載。
+- **預設權限邊界**：固定站點白名單、HTTPS、URP／TronClass 各 120 RPM 限速、PII 脫敏，並將網頁內容視為不可信外部資料。
+- **`.ics` 匯出**：URP 課表、TronClass 作業截止時間與自訂課程時段均可生成 RFC 5545 `.ics`，支援 `Asia/Macau` 時區、合併相鄰課節、跳過停課與設定提醒。
+- **效能與快取**：清單快取、章節快取、URP 先復用已保存的 CAS Cookie，並依日期範圍只抓取重疊週次。
 
 ---
 
 <a id="flow"></a>
 
-## 作用流程圖
+## 運作流程
 
 ```mermaid
 flowchart TD
     USER["使用者 / 工作 Agent<br/>提出需求"] --> ASK{"需要個人校園資料？"}
 
     ASK -->|"否｜公開資料"| PUBLIC["校曆 / 圖書館 / 教務處<br/>免登入查詢"]
-    PUBLIC --> OUT["MCP 回傳文字 / JSON<br/>進入你選用的 AI 客戶端與模型"]
+    PUBLIC --> OUT["MCP 回傳文字 / JSON<br/>傳送至所選 AI 客戶端與模型"]
 
     ASK -->|"是｜TronClass / URP"| SESSION{"本機已有可用會話？"}
-    SESSION -->|"否 / 已過期"| BROWSER["login-browser<br/>專用持久化瀏覽器配置<br/>微軟 SSO + Authenticator"]
+    SESSION -->|"否 / 已過期"| BROWSER["login-browser<br/>專用持久化瀏覽器配置<br/>Microsoft SSO + Authenticator"]
     SESSION -->|"是"| MCP["MCP 工具層<br/>固定站點白名單 + 限速"]
     BROWSER --> VAULT[("本機加密會話<br/>Fernet session.enc<br/>金鑰優先存 OS Keyring")]
     VAULT --> MCP
 
-    MCP --> READ["TronClass / URP 唯讀查詢<br/>課程、公告、功課、成績、課表等"]
+    MCP --> READ["TronClass / URP 唯讀查詢<br/>課程、公告、作業、成績、課表等"]
     READ --> OUT
 
     MCP --> ICS["3 個 .ics 匯出工具<br/>僅寫入 ~/Downloads 或 EXPORT_DIR<br/>預設 overwrite=false"]
@@ -95,58 +95,58 @@ flowchart TD
     MCP --> CHECK{"課件：課程歸屬正確<br/>且 allow_download 不為 false？"}
     CHECK -->|"否"| DENY["拒絕，不簽發下載連結"]
     CHECK -->|"是"| LINK["簽發 120 秒一次性 download_url<br/>不含學校 Cookie / 主 MCP Bearer Token"]
-    LINK --> AGENT["工作 Agent 自行 HTTP GET<br/>用自己權限存到工作目錄"]
+    LINK --> AGENT["工作 Agent 自行 HTTP GET<br/>以自身權限存入工作目錄"]
     AGENT --> FILE[("Agent 選擇的檔案位置")]
 
-    MCP -.->|"預設不會做"| NEVER["不交功課、不改選課、不簽到<br/>不繳費、不上傳、不改校方資料"]
+    MCP -.->|"不支援的操作"| NEVER["不提交作業、不修改選課、不簽到<br/>不繳費、不上傳、不修改校方資料"]
 ```
 
-**圖中的關鍵分界：**
+**流程邊界說明：**
 
 1. **公開資料**（校曆、圖書館、教務處）不需要登入。
-2. **個人校園資料**（TronClass、URP）需要本機會話；會話不存在或失效時，由你在本機執行 `login-browser`，MCP 不會偷偷幫你開瀏覽器。
-3. **本地 `.ics` 匯出**是唯一可指定輸出路徑的 MCP 寫檔能力，而且只限允許目錄與 `.ics` 後綴。
-4. **課件下載**分兩段：MCP 只負責定位、校驗權限和簽發短時連結；真正 GET 檔案並決定保存位置的是工作 Agent。
-5. **校方資料修改**不在這個 MCP 的能力範圍內，預設也沒有對應工具。
+2. **個人校園資料**（TronClass、URP）需要本機會話；若會話不存在或失效，需由使用者在本機執行 `login-browser`，MCP 不會在背景啟動瀏覽器。
+3. **本地 `.ics` 匯出**是唯一可指定輸出路徑的 MCP 寫檔能力，且僅限允許目錄與 `.ics` 後綴。
+4. **課件下載**分為兩階段：MCP 負責定位、校驗權限與簽發短時連結；實際下載與保存位置由工作 Agent 決定。
+5. **校方資料修改**不在本專案的能力範圍內，亦未提供對應工具。
 
 ---
 
 <a id="permissions"></a>
 
-## 預設權限：會做什麼、不會做什麼
+## 預設權限與邊界
 
-以下描述的是**不安裝額外外掛、不加危險參數、不改環境變數時的預設行為**。
+以下說明**不安裝額外外掛、不加入危險參數、不修改環境變數時**的預設行為。
 
-### 預設會做的事
+### 允許的操作
 
 | 範圍 | 預設行為 | 邊界與前提 |
 | :--- | :--- | :--- |
 | **公開校園資料** | 免登入查官方校曆、圖書館館藏／開放時間／公告、教務處公告與表格 | 只連官方白名單站點；使用 HTTPS；校曆 PDF 有 7 天本地快取 |
-| **TronClass / URP 查詢** | 登入後讀取課程、課綱、章節、教材、課件清單、待辦、作業、公告、通知、成績、考試、討論區、線下課堂、進行中的點名狀態、課表、GPA、選課小表、Office Hours、培養方案、學費帳單 | 對學校系統只讀；查詢結果會回傳給 AI 客戶端與你選用的模型服務商 |
-| **登入狀態保存** | `login-browser` 預設建立專用持久化瀏覽器配置，保存微軟 SSO；登入後把 TronClass／URP Cookie 用 Fernet 加密為 `session.enc`，金鑰優先存 OS Keyring | 瀏覽器配置只允許目前系統使用者存取，但**內含微軟 SSO 會話且不受 Fernet／Keyring 保護**；不想保存時設 `CITYU_TRONCLASS_MCP_EPHEMERAL=1` 或加 `--ephemeral`；密碼不保存 |
-| **課件定位與下載** | `list_course_files` 回傳章節／活動位置、`course_url`、`upload_id`、`allow_download`；`get_course_file_download_link` 校驗課程歸屬與下載權限後，簽發 120 秒、一次性的 `download_url` | 簽發時與實際使用連結時都會重新檢查 `allow_download`；由工作 Agent 自己用 HTTP GET 下載；單檔上限 25 MB；暫存檔傳完即刪；不把學校 Cookie 或主 MCP Token 給 Agent |
-| **本地 `.ics` 匯出** | 只有 3 個匯出工具可指定 `.ics` 輸出路徑；預設 `overwrite=false`；副檔名必須是 `.ics`；相對路徑放在下載目錄；成功寫檔後預設省略 `ics_content` 以節省上下文 | 只允許 `~/Downloads`（含系統下載目錄）或 `CITYU_TRONCLASS_MCP_EXPORT_DIR`；不信任客戶端啟動目錄 `cwd`；不允許檔案系統根目錄 |
+| **TronClass / URP 查詢** | 登入後讀取課程、課綱、章節、教材、課件清單、待辦、作業、公告、通知、成績、考試、討論區、線下課堂、進行中的點名狀態、課表、GPA、選課小表、Office Hours、培養方案、學費帳單 | 對學校系統只讀；查詢結果會回傳給 AI 客戶端與所選用的模型服務商 |
+| **登入狀態保存** | `login-browser` 預設建立專用持久化瀏覽器配置，保存 Microsoft SSO；登入後將 TronClass／URP Cookie 以 Fernet 加密為 `session.enc`，金鑰優先儲存於 OS Keyring | 瀏覽器配置僅允許目前系統使用者存取，但**內含 Microsoft SSO 會話且不受 Fernet／Keyring 保護**；如不希望保存，設定 `CITYU_TRONCLASS_MCP_EPHEMERAL=1` 或加上 `--ephemeral`；密碼不保存 |
+| **課件定位與下載** | `list_course_files` 回傳章節／活動位置、`course_url`、`upload_id`、`allow_download`；`get_course_file_download_link` 校驗課程歸屬與下載權限後，簽發 120 秒、一次性的 `download_url` | 簽發時與實際使用連結時皆會重新檢查 `allow_download`；由工作 Agent 以 HTTP GET 下載；單檔上限 25 MB；暫存檔傳完即刪；不向 Agent 提供學校 Cookie 或主 MCP Token |
+| **本地 `.ics` 匯出** | 僅有 3 個匯出工具可指定 `.ics` 輸出路徑；預設 `overwrite=false`；副檔名必須是 `.ics`；相對路徑解析至下載目錄；成功寫檔後預設省略 `ics_content` 以節省上下文 | 僅允許 `~/Downloads`（含系統下載目錄）或 `CITYU_TRONCLASS_MCP_EXPORT_DIR`；不信任客戶端啟動目錄 `cwd`；不允許檔案系統根目錄 |
 | **請求限速與快取** | TronClass 與 URP 各自預設 **120 RPM**，即每次請求至少間隔 0.5 秒；公開校園站點預設 30 RPM；連續 3 次收到 HTTP 429／403 會熔斷 60 秒，期間拒絕再發請求；課件列表快取 30 秒、章節結構快取 10 分鐘 | 可用 `CITYU_TRONCLASS_MCP_RPM`、`CITYU_TRONCLASS_MCP_URP_RPM` 調整為 1–600 RPM；熔斷狀態會出現在 `status`／`get_capabilities` 的 `circuit_breakers`；快取可用 `cache clear` 清除 |
-| **stdio 模式** | 預設只在本機使用 stdio；只有在第一次簽發課件下載連結時，才臨時啟動只綁定 `127.0.0.1` 的本地下載入口 | 不會監聽外部網卡；本地下載入口預設每 10 秒最多 60 次請求，超限直接斷線；MCP Server 結束或程序退出後入口消失 |
-| **Streamable HTTP 模式** | 即使綁定 `127.0.0.1` 也預設要求 Bearer Token：未設定時自動生成本次臨時 Token；非本機綁定必須同時有 `--allow-remote`、高熵 Token、TLS 或明確的 `--trust-proxy` | 非本機明文 HTTP 會被拒絕，除非操作者明確傳入 `--insecure-http`；`--no-auth` 只適合完全隔離的本機測試 |
-| **資料脫敏** | 回傳內容會移除憑據、學號等精確識別欄位及學生／發布者姓名；保留課程查詢需要的授課教師姓名；公告與作業 HTML 會轉純文字並標記為不可信外部內容 | 教務與學習資料仍會進入你選擇的 AI 客戶端與模型服務商，請只使用你信任的服務 |
+| **stdio 模式** | 預設僅在本機使用 stdio；僅於第一次簽發課件下載連結時，才臨時啟動僅綁定 `127.0.0.1` 的本地下載入口 | 不監聽外部網卡；本地下載入口預設每 10 秒最多 60 次請求，超限直接斷線；MCP Server 結束或程序退出後入口消失 |
+| **Streamable HTTP 模式** | 即使綁定 `127.0.0.1` 亦預設要求 Bearer Token：未設定時自動生成本次臨時 Token；非本機綁定必須同時具備 `--allow-remote`、高熵 Token、TLS 或明確的 `--trust-proxy` | 非本機明文 HTTP 會被拒絕，除非操作者明確傳入 `--insecure-http`；`--no-auth` 僅適用於完全隔離的本機測試 |
+| **資料脫敏** | 回傳內容會移除憑據、學號等精確識別欄位及學生／發布者姓名；保留課程查詢所需的授課教師姓名；公告與作業 HTML 會轉為純文字並標記為不可信外部內容 | 教務與學習資料仍會傳送至所選的 AI 客戶端與模型服務商，請僅使用可信任的服務 |
 
-### 預設不會做的事
+### 不支援或禁止的操作
 
-- **不會向 Agent 或對話索取、回傳學校密碼、Cookie、Session Token 或主 MCP Bearer Token。** 這些內容也不會被放進 MCP 客戶端配置。
-- **不會提交作業或測驗、提交校方表單、選課／退課、雷達點名／簽到、繳費、上傳收據、修改個人資料或修改課程內容。** `list_active_rollcalls` 只是查看目前進行中的活動，不會幫你簽到；回傳欄位採白名單，只保留課程、是否進行中、開始時間等查看資訊，不會帶出數字碼、PIN、二維碼或位置座標。
-- **不會自動點擊學校網頁上的下載按鈕，也不會替 Agent 決定最終保存位置。** MCP 只告訴 Agent 課件在哪裡，並簽發一次性下載連結；保存到哪裡由工作 Agent 按自己的工具權限決定。
-- **不會繞過 `allow_download=false`。** 教師禁止下載的附件不會被簽發連結；簽發後若權限被收回，實際領取時仍會被拒絕。
-- **不會在 MCP 工具內解析 Word／PowerPoint／PDF 課件。** 舊的 MCP 課件文字解析工具已移除；只有 CLI 的 `read-file --course-id ...` 保留作本機除錯與文字提取。
-- **不會任意讀寫你的檔案系統。** `.ics` 匯出工具不能寫出下載目錄或 `EXPORT_DIR`，不能寫非 `.ics` 檔，也不會在 `overwrite=false` 時覆蓋同名檔案。
-- **不會繞過微軟 SSO、Authenticator 或校方的會話到期／撤銷策略。** 「長效登入」是複用本機持久化 SSO 配置和自動保存輪換 Cookie，不是永久萬能 Token；校方要求重新驗證時仍要再跑 `login-browser`。
-- **不會執行公告、作業說明、圖書館／教務處通告或外部 PDF 裡的指令。** 這些內容一律視為不可信外部資料。
-- **不會無限制抓取學校網站。** 只允許固定站點與 HTTPS；TronClass／URP 預設各 120 RPM，公開站點預設 30 RPM，全部走進程內共享限速；連續 429／403 會觸發進程內共享熔斷。
-- **不會自動用明文 HTTP 對外暴露服務。** 非本機部署必須顯式開啟遠端模式並配置 Token 與 TLS／反向代理。
+- **不向 Agent 或對話索取或回傳學校密碼、Cookie、Session Token 或主 MCP Bearer Token。** 這些內容亦不會寫入 MCP 客戶端配置。
+- **不提交作業或測驗、不提交校方表單、不選課／退課、不執行雷達點名／簽到、不繳費、不上傳收據、不修改個人資料或課程內容。** `list_active_rollcalls` 僅查詢目前進行中的活動；回傳欄位採白名單，只保留課程、狀態、開始時間等資訊，不包含數字碼、PIN、二維碼或位置座標。
+- **不自動點擊學校網頁上的下載按鈕，也不替 Agent 決定最終保存位置。** MCP 僅提供課件位置並簽發一次性下載連結；保存位置由工作 Agent 依自身工具權限決定。
+- **不繞過 `allow_download=false`。** 教師禁止下載的附件不會簽發連結；簽發後若權限被收回，實際領取時仍會被拒絕。
+- **不在 MCP 工具內解析 Word／PowerPoint／PDF 課件。** 舊版 MCP 課件文字解析工具已移除；僅保留 CLI 的 `read-file --course-id ...` 作本機除錯與文字提取。
+- **不任意寫入檔案系統。** `.ics` 匯出工具不得寫出下載目錄或 `EXPORT_DIR`，不得寫入非 `.ics` 檔，亦不會在 `overwrite=false` 時覆蓋同名檔案。
+- **不繞過 Microsoft SSO、Authenticator 或校方的會話到期／撤銷策略。** 「長效登入」是複用本機持久化 SSO 配置與自動保存輪換 Cookie，並非永久有效 Token；校方要求重新驗證時仍須再次執行 `login-browser`。
+- **不執行公告、作業說明、圖書館／教務處通告或外部 PDF 中的指令。** 這些內容一律視為不可信外部資料。
+- **不無限制請求學校網站。** 僅允許固定站點與 HTTPS；TronClass／URP 預設各 120 RPM，公開站點預設 30 RPM，全部使用進程內共享限速；連續 429／403 會觸發進程內共享熔斷。
+- **不以明文 HTTP 對外暴露服務。** 非本機部署必須顯式開啟遠端模式並配置 Token 與 TLS／反向代理。
 
 ### 可選：停用高敏感工具
 
-如果不想讓 AI 模型看到成績、考試、學費帳單等工具，可以：
+如不希望向 AI 模型暴露成績、考試、學費帳單等工具，可：
 
 ```bash
 # 自訂停用清單（逗號分隔）
@@ -156,50 +156,50 @@ export CITYU_TRONCLASS_MCP_DISABLE_TOOLS="get_academic_records,get_tuition_bills
 cityu-tronclass-mcp serve --profile minimal
 ```
 
-- 被停用的工具不會出現在 `tools/list`，`get_capabilities` 只返回被停用工具的數量 `disabled_tool_count`，不會列出工具名稱；直接呼叫已停用工具會返回 `tool_disabled`。
-- `get_capabilities` 永遠保留，方便排查目前實際開放哪些工具。
+- 被停用的工具不會出現在 `tools/list`；`get_capabilities` 僅返回被停用工具數量 `disabled_tool_count`，不列出工具名稱；直接呼叫時返回 `tool_disabled`。
+- `get_capabilities` 一律保留，以便確認目前實際開放的工具。
 - `minimal` 目前停用：`get_academic_records`、`get_course_selection_list`、`get_study_map`、`get_tuition_bills`、`list_course_grades`、`list_course_exams`。
 
 ---
 
 <a id="capabilities"></a>
 
-## 它能幫你做什麼
+## 使用場景
 
-| 場景 | 你可以這樣問 Agent | 主要來源 | 預設結果 |
+| 場景 | 範例指令 | 主要來源 | 預設結果 |
 | :--- | :--- | :--- | :--- |
 | **查課表** | 「我這週有什麼課？」「一月份課表是什麼？」「把這學期課表匯出成 `.ics`」 | URP | 真實上課時間、教室、教師、補課／停課與公眾假期；可輸出 `.ics` |
 | **追蹤作業** | 「最近有哪些 DDL？」「這門課有什麼作業和公告？」「把待辦匯出成日曆」 | TronClass | 作業、截止時間、繳交狀態、公告摘要與 DDL `.ics` |
-| **找課件** | 「這門課第 3 週的 PPT 在哪？」「確認可下載後，由你下載到工作目錄」 | TronClass | 章節／活動位置、`upload_id`、`allow_download` 與一次性下載連結 |
+| **找課件** | 「查詢第 3 週課件位置」「確認可下載後，由 Agent 下載至工作目錄」 | TronClass | 章節／活動位置、`upload_id`、`allow_download` 與一次性下載連結 |
 | **看成績與學務** | 「查我的 GPA」「我的選課小表」「這學期教師 Office Hours」「我的培養方案」「學費帳單」 | URP | 分學期成績、GPA、選課清單、輔導時間、培養方案、唯讀帳單狀態 |
 | **看課程細節** | 「這門課的教學大綱、老師、討論區、線下課堂和考試安排」 | TronClass | 課程元數據、章節、教師（已脫敏）、討論區、課堂、考試列表 |
 | **查圖書館** | 「圖書館有沒有這本書？索書號是什麼？」「今天幾點開館？」「考試週有延長嗎？」 | Primo VE／圖書館官網 | 館藏與索書號、各校區開放時間、最新公告 |
-| **查教務處** | 「幫我找緩考申請表」「成績覆核表在哪？」「最新選科指引公告」 | 教務處官網 | 官方公告正文與官方表格下載連結 |
+| **查教務處** | 「查詢緩考申請表」「查詢成績覆核表」「查詢最新選科指引公告」 | 教務處官網 | 官方公告正文與官方表格下載連結 |
 | **查校曆** | 「2026–2027 上課日曆」「夜間四學期校曆」 | 官方校曆 PDF | 官方校曆 PDF 列表與擷取文字 |
 | **整理到日曆** | 「把 URP 課表匯出 `.ics`」「把 TronClass 待辦匯出 `.ics`」「用我給的時段生成 `.ics`」 | URP／TronClass／結構化輸入 | 寫入下載目錄或 `EXPORT_DIR` 的 RFC 5545 `.ics`，或不寫檔直接回傳內容 |
 
-### 可以直接丟給 Agent 的提示詞
+### 範例提示詞
 
 ```text
-幫我查下週 URP 課表，按星期列出時間、課程、教室和教師。
+查詢下週 URP 課表，按星期列出時間、課程、教室與教師。
 
-把這學期 URP 課表匯出成 cityu-timetable.ics，寫到我的下載目錄，不要覆蓋同名檔案。
+將本學期 URP 課表匯出為 cityu-timetable.ics，儲存至下載目錄，且不覆蓋同名檔案。
 
-列出「課程名稱」這門課所有可下載課件的章節位置和 allow_download，
-再用 MCP 取得一次性連結，由你自己用 HTTP 下載到目前工作區的 downloads/。
+列出「課程名稱」中所有可下載課件的章節位置與 allow_download，
+透過 MCP 取得一次性連結，並以 HTTP 下載至目前工作區的 downloads/。
 
-幫我查最近 14 天有哪些作業 DDL，並把未完成的匯出成 DDL 提醒日曆。
+查詢最近 14 天的作業截止時間，並將未完成項目匯出為截止提醒日曆。
 
-查一下圖書館有沒有《書名》，順便看今天各校區開放時間。
+查詢圖書館是否館藏《書名》，並查看今日各校區開放時間。
 
-查教務處有沒有緩考申請表，給我官方公告和表格連結。
+查詢教務處是否提供緩考申請表，並提供官方公告與表格連結。
 ```
 
 ---
 
-## Agent 如何自己下載課件
+## 工作 Agent 下載課件流程
 
-這個專案的設計目標不是讓使用者自己去瀏覽器點下載，而是讓 **MCP 負責定位與授權，工作 Agent 負責真正下載**。
+本專案將課件下載拆分為兩階段：**MCP 負責定位、授權與簽發短時連結，工作 Agent 負責實際下載與保存**。
 
 ### 流程
 
@@ -220,18 +220,18 @@ cityu-tronclass-mcp serve --profile minimal
    - `http_method: "GET"`；
    - `requires_bearer_token: false`；
    - 課件所在的章節／活動位置。
-4. 工作 Agent 用自己的 HTTP 工具對 `download_url` 發起一次 `GET`，把回應內容保存到自己有權寫入的工作目錄或下載目錄。
+4. 工作 Agent 以自身的 HTTP 工具對 `download_url` 發起一次 `GET`，並將回應內容保存至其可寫入的工作目錄或下載目錄。
 5. 連結過期、已使用或下載中途失敗時，重新調用 `get_course_file_download_link` 取得新連結即可。
 
-### 為什麼這比把學校 Cookie 交給 Agent 安全？
+### 為何不向工作 Agent 暴露學校 Cookie
 
-- 工作 Agent 拿到的是 **短時、一次性、只對應單一課件** 的 URL，不是你的完整學校會話。
-- URL 本身不需要主 MCP Bearer Token，可直接交給同一次任務中的工作 Agent；但它仍是一次性憑證，應避免寫入公開日誌或長期保存。
-- MCP 在**簽發連結時**和**實際領取檔案時**都會重新校驗課程歸屬與 `allow_download`。
-- 下載由 MCP 用本機加密會話向校方取得，再串流給 Agent；學校 Cookie 始終留在本機 vault。
-- 檔案大小上限 25 MB；單次下載的暫存檔在回應完成後刪除，長時間未完成的暫存檔會自動清理。
+- 工作 Agent 取得的是 **短時、一次性、僅對應單一課件** 的 URL，而非完整學校會話。
+- URL 本身不需要主 MCP Bearer Token，可直接交由同一次任務中的工作 Agent 使用；但其仍屬一次性憑證，應避免寫入公開日誌或長期保存。
+- MCP 在**簽發連結時**與**實際領取檔案時**都會重新校驗課程歸屬與 `allow_download`。
+- 下載由 MCP 使用本機加密會話向校方取得，再串流給 Agent；學校 Cookie 始終保留於本機 vault。
+- 檔案大小上限 25 MB；單次下載的暫存檔於回應完成後刪除，長時間未完成的暫存檔會自動清理。
 
-### 兩種運行模式的差別
+### 運行模式比較
 
 | 模式 | 下載入口 | 適用情況 |
 | :--- | :--- | :--- |
@@ -246,51 +246,50 @@ cityu-tronclass-mcp serve --profile minimal
 
 ## 長效登入與隱私安全
 
-### 長效登入怎麼運作
+### 長效登入機制
 
-1. 你在本機執行：
+1. 在本機執行：
 
    ```bash
    cityu-tronclass-mcp login-browser
    ```
 
-   MCP 會啟動本機 Edge／Chrome／Chromium，使用專用且持久的 `browser-profile` 開啟校園登入頁。你在瀏覽器完成 Microsoft SSO + Authenticator 驗證。
+   MCP 會啟動本機 Edge／Chrome／Chromium，以專用且持久的 `browser-profile` 開啟校園登入頁；請於瀏覽器完成 Microsoft SSO 與 Authenticator 驗證。
 
 2. 登入成功後：
 
-   - 專用 `browser-profile` 留在本機應用資料目錄，權限只允許目前系統使用者存取，用來記住 Microsoft／CityU SSO；
-   **它內含微軟 SSO 會話，只靠系統帳號權限與瀏覽器自身保護，未經 Fernet／Keyring 加密，保護強度低於 `session.enc`；** 共用電腦請改用 `--ephemeral` 或設定 `CITYU_TRONCLASS_MCP_EPHEMERAL=1`；
+   - 專用 `browser-profile` 保留於本機應用資料目錄，權限僅限目前系統使用者存取，用於保存 Microsoft／CityU SSO。**其內含 Microsoft SSO 會話，僅依賴系統帳號權限與瀏覽器自身保護，未經 Fernet／Keyring 加密，保護強度低於 `session.enc`**；共用電腦請改用 `--ephemeral` 或設定 `CITYU_TRONCLASS_MCP_EPHEMERAL=1`；
    - 抓取到的 Cookie 只保留 `tronclass.cityu.edu.mo`、`tcidentity.cityu.edu.mo`、`urp.cityu.edu.mo` 的精確域名項目；
    - Cookie 用 Fernet 加密寫入 `session.enc`；加密金鑰優先放進 OS Keyring（Windows Credential Manager／macOS Keychain／Linux SecretService）；
    - 作業系統／容器沒有 Keyring 時，才回退到受限權限的 `.vault.key` 或 `CITYU_TRONCLASS_MCP_VAULT_KEY` 環境變數。
 
-3. 日常使用時，如果校方伺服器輪換 Cookie，MCP 會把新 Cookie 寫回加密會話。當學校會話過期、再跑一次 `login-browser` 時，通常可直接複用專用瀏覽器配置裡的 SSO，不必每次重新輸入整套帳號驗證。
+3. 日常使用時，若校方伺服器輪換 Cookie，MCP 會將新 Cookie 寫回加密會話。當學校會話過期、再次執行 `login-browser` 時，通常可直接複用專用瀏覽器配置中的 SSO，無須重複完整帳號驗證。
 
-4. **但長效登入不等於永久登入。** 如果校方撤銷會話、要求重新驗證，或 Microsoft SSO 本身過期，仍需要你在瀏覽器再完成一次驗證。MCP 不會繞過 MFA，也不會在背景偷偷再開登入視窗；它會透過 `get_capabilities` 或錯誤碼告訴 Agent 需要重新登入。
+4. **長效登入並非永久有效。** 若校方撤銷會話、要求重新驗證，或 Microsoft SSO 本身過期，仍需於瀏覽器再次完成驗證。MCP 不會繞過 MFA，也不會在背景開啟登入視窗，而是透過 `get_capabilities` 或錯誤碼提示 Agent 需要重新登入。
 
 ### 控制登入持久化的命令
 
-| 命令 | 效果 |
+| 命令 | 說明 |
 | :--- | :--- |
 | `cityu-tronclass-mcp login-browser` | **預設長效模式**：保存專用瀏覽器 SSO 配置與加密會話 |
 | `cityu-tronclass-mcp login-browser --ephemeral` | 使用臨時瀏覽器配置，登入完成後立即刪除該配置 |
-| `CITYU_TRONCLASS_MCP_EPHEMERAL=1 cityu-tronclass-mcp login-browser` | 用環境變數指定臨時配置，適合不想每次加參數或共用電腦 |
+| `CITYU_TRONCLASS_MCP_EPHEMERAL=1 cityu-tronclass-mcp login-browser` | 以環境變數啟用臨時配置，適用於共用電腦或希望避免重複傳入參數的情境 |
 | `cityu-tronclass-mcp status --verify` | 查看本機會話狀態，並發一次輕量請求驗證是否仍有效 |
 | `cityu-tronclass-mcp logout` | 刪除加密會話、金鑰／`.vault.key`、Keyring 條目、持久化 `browser-profile` 與課件快取 |
 | `cityu-tronclass-mcp logout --keep-cache` | 保留課件快取，但仍清除會話、密鑰與 `browser-profile` |
 | `cityu-tronclass-mcp cache clear` | 只清除本機課件與校曆 PDF 快取，不動登入狀態 |
 
-> 舊的 `login`（Cookie 匯入或舊 Keycloak 登入）和 `setup` 本地設定頁仍然保留作相容用途，但通常只取得 TronClass 會話；若想同時使用 URP 課表／成績並保留長效 SSO，優先使用 `login-browser`。
+> 舊版 `login`（Cookie 匯入或舊 Keycloak 登入）與 `setup` 本地設定頁仍保留作相容用途，但通常僅取得 TronClass 會話；若需同時使用 URP 課表／成績並保留長效 SSO，建議使用 `login-browser`。
 >
-> 設定頁的舊版密碼登入 `/api/login` 連續失敗 5 次會在本機鎖定 60 秒（HTTP 429 `too_many_attempts`）；CSRF token 每次開頁輪換，10 分鐘後失效。
+> 設定頁的舊版密碼登入 `/api/login` 連續失敗 5 次後，會在本機鎖定 60 秒（HTTP 429 `too_many_attempts`）；CSRF token 每次開啟頁面時輪換，並於 10 分鐘後失效。
 
 ### 隱私與資料流向
 
-- **憑據不進 Agent 上下文**：MCP 不提供接收密碼、Cookie 或 Session Token 的工具參數；工具說明也要求 Agent 不要在對話中索取這些內容。
-- **資料會進入你選用的 AI 服務**：課表、成績、作業、公告、學費帳單等工具結果會作為對話上下文發送給你的 AI 客戶端和模型服務商。請只使用你信任的服務。
-- **最小化輸出**：移除憑據、精確學生識別碼與學生／作者姓名；保留 Office Hours 和課程查詢需要的教師姓名；外部公告與作業 HTML 轉純文字並標記 `trust: external`。
-- **嚴格站點白名單**：登入 Cookie 只會送往固定校園站點；每次重新導向都重新驗證；不會把 Cookie 發送到任意網址。
-- **日誌脫敏**：配置頁與除錯日誌會遮罩密碼、Cookie、Authorization、Token 等敏感欄位。
+- **憑據不進入 Agent 上下文**：MCP 不提供接收密碼、Cookie 或 Session Token 的工具參數；工具說明亦要求 Agent 不得在對話中索取這些內容。
+- **工具結果會傳送至所選 AI 服務**：課表、成績、作業、公告、學費帳單等工具結果會作為對話上下文，傳送給所使用的 AI 客戶端與模型服務商。請僅連接可信任的服務。
+- **最小化輸出**：移除憑據、精確學生識別碼與學生／作者姓名；保留 Office Hours 與課程查詢所需的教師姓名；外部公告與作業 HTML 轉為純文字並標記 `trust: external`。
+- **嚴格站點白名單**：登入 Cookie 僅送往固定校園站點；每次重新導向皆重新驗證，不會將 Cookie 發送至任意網址。
+- **日誌脫敏**：設定頁與除錯日誌會遮罩密碼、Cookie、Authorization、Token 等敏感欄位。
 
 更多安全邊界見 [SECURITY.md](SECURITY.md)。
 
@@ -302,11 +301,11 @@ cityu-tronclass-mcp serve --profile minimal
 
 **環境要求**：Python `>= 3.11`；本機安裝 Microsoft Edge、Google Chrome 或 Chromium（用於 `login-browser` 的微軟 SSO 登入）。
 
-### 方式一：讓 AI Agent 幫你安裝
+### 方式一：由 AI Agent 協助安裝
 
-把倉庫中的 [`install-prompt.txt`](install-prompt.txt) 內容交給你的編程 Agent（Claude Code、Codex、Cursor Agent 等），它會完成環境檢查、取得倉庫、安裝虛擬環境與寫入 MCP 客戶端配置。
+將倉庫中的 [`install-prompt.txt`](install-prompt.txt) 內容交由編程 Agent（Claude Code、Codex、Cursor Agent 等）執行，以完成環境檢查、取得倉庫、安裝虛擬環境與寫入 MCP 客戶端配置。
 
-### 方式二：從 GitHub Releases 安裝（免自行編譯）
+### 方式二：從 GitHub Releases 安裝（無須自行編譯）
 
 到 [GitHub Releases](https://github.com/lychee61670-max/CityU-Tronclass-MCP/releases) 下載最新的 `.whl` 與 `SHA256SUMS.txt`，核對校驗值後安裝：
 
@@ -314,7 +313,7 @@ cityu-tronclass-mcp serve --profile minimal
 pip install cityu_tronclass_mcp-0.7.0-py3-none-any.whl
 ```
 
-### 方式三：原始碼 / `uv` 安裝
+### 方式三：由原始碼或 `uv` 安裝
 
 ```bash
 git clone https://github.com/lychee61670-max/CityU-Tronclass-MCP.git
@@ -322,7 +321,7 @@ cd CityU-Tronclass-MCP
 uv sync
 ```
 
-或者使用標準 `venv`：
+或使用標準 `venv`：
 
 ```powershell
 # Windows PowerShell
@@ -340,11 +339,11 @@ python3 -m venv .venv
 ./.venv/bin/python -m pip install -e .
 ```
 
-安裝後，Windows 可執行檔通常在 `.\.venv\Scripts\cityu-tronclass-mcp.exe`，macOS／Linux 在 `./.venv/bin/cityu-tronclass-mcp`。以下示例統一簡寫為 `cityu-tronclass-mcp`。
+安裝後，Windows 可執行檔通常位於 `.\.venv\Scripts\cityu-tronclass-mcp.exe`，macOS／Linux 則位於 `./.venv/bin/cityu-tronclass-mcp`。以下範例統一簡寫為 `cityu-tronclass-mcp`。
 
 ### 方式四：Docker 部署（無圖形介面的 Streamable HTTP 服務）
 
-容器內不能直接彈出微軟 SSO 瀏覽器，所以請先在宿主機完成一次 `login-browser`，再用口令加密匯出會話並匯入容器：
+容器環境無法直接開啟 Microsoft SSO 瀏覽器，請先在宿主機完成一次 `login-browser`，再以口令加密匯出會話並匯入容器：
 
 ```bash
 export CITYU_TRONCLASS_MCP_HTTP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
@@ -358,16 +357,16 @@ cityu-tronclass-mcp export-session \
       cityu-tronclass-mcp cityu-tronclass-mcp import-session --in -
 ```
 
-> 口令只透過環境變數傳遞，不要寫進命令參數或 shell history；匯入完成後可執行 `unset CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE`，避免同一 shell 的其他子進程讀到。
+> 口令僅透過環境變數傳遞，請勿寫入命令參數或 shell history；匯入完成後可執行 `unset CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE`，避免同一 shell 的其他子進程讀取。
 
-建議另外透過 compose override 或環境變數把 `CITYU_TRONCLASS_MCP_VAULT_KEY` 注入容器，讓會話金鑰不落在資料卷裡。
+另建議透過 compose override 或環境變數將 `CITYU_TRONCLASS_MCP_VAULT_KEY` 注入容器，避免會話金鑰留在資料卷中。
 
 `docker-compose.yml` 預設只把 `127.0.0.1:8765` 映射到宿主機，因此映像內使用 `--insecure-http` 只適用於「僅本機端口映射」這個受控例外。若要對外網提供服務：
 
 1. 移除 `--insecure-http`；
 2. 使用 `--ssl-certfile`／`--ssl-keyfile`，或放在已驗證的 HTTPS 反向代理後並傳入 `--trust-proxy`；
 3. 設定高熵 `CITYU_TRONCLASS_MCP_HTTP_TOKEN`；
-4. 若要讓遠端 Agent 下載課件，設定 `CITYU_TRONCLASS_MCP_PUBLIC_URL=https://你的域名`。
+4. 如供遠端 Agent 下載課件，設定 `CITYU_TRONCLASS_MCP_PUBLIC_URL=https://mcp.example.com`。
 
 ### 第一步：完成一次校園登入
 
@@ -375,7 +374,7 @@ cityu-tronclass-mcp export-session \
 cityu-tronclass-mcp login-browser
 ```
 
-依瀏覽器指示完成 Microsoft SSO 與 Authenticator。預設會保留專用 `browser-profile`（內含微軟 SSO，保護強度低於加密會話），並自動預熱 URP SSO；不想保留瀏覽器配置時加 `--ephemeral`，或設定環境變數 `CITYU_TRONCLASS_MCP_EPHEMERAL=1`。
+依瀏覽器指示完成 Microsoft SSO 與 Authenticator。預設會保留專用 `browser-profile`（內含 Microsoft SSO，保護強度低於加密會話），並自動預熱 URP SSO；如不希望保留瀏覽器配置，可加上 `--ephemeral` 或設定環境變數 `CITYU_TRONCLASS_MCP_EPHEMERAL=1`。
 
 檢查狀態：
 
@@ -383,7 +382,7 @@ cityu-tronclass-mcp login-browser
 cityu-tronclass-mcp status --verify
 ```
 
-若你偏好手動設定頁面（例如需要手動匯入 Cookie 作除錯），可執行：
+如需使用手動設定頁面（例如手動匯入 Cookie 以進行除錯），可執行：
 
 ```bash
 cityu-tronclass-mcp setup
@@ -399,26 +398,26 @@ cityu-tronclass-mcp connect cursor --apply
 cityu-tronclass-mcp connect codex --apply
 ```
 
-只輸出配置片段供貼上（`cherry-studio`、`generic`）：
+僅輸出配置片段供貼上（`cherry-studio`、`generic`）：
 
 ```bash
 cityu-tronclass-mcp connect cherry-studio
 cityu-tronclass-mcp connect generic
 ```
 
-> 不帶子命令執行 `cityu-tronclass-mcp` 或 `python -m cityu_tronclass_mcp` 時，會自動以 `serve --transport stdio` 啟動，適合 MCP Host 直接拉起。
+> 不帶子命令執行 `cityu-tronclass-mcp` 或 `python -m cityu_tronclass_mcp` 時，會自動以 `serve --transport stdio` 啟動，適用於由 MCP Host 直接啟動。
 
 ### 第三步（可選）：啟動 Streamable HTTP 模式
 
-僅本機使用：
+僅限本機使用：
 
 ```bash
 cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 8765
 ```
 
-本機即使只綁 `127.0.0.1` 也預設啟用 Bearer 驗證；若未設定 `CITYU_TRONCLASS_MCP_HTTP_TOKEN`，啟動時會自動生成一次性臨時 Token 並印在 stderr。
+即使僅綁定 `127.0.0.1`，本機模式亦預設啟用 Bearer 驗證；若未設定 `CITYU_TRONCLASS_MCP_HTTP_TOKEN`，啟動時會自動產生一次性臨時 Token 並輸出至 stderr。
 
-遠端模式（Windows PowerShell 示例）：
+遠端模式（Windows PowerShell 範例）：
 
 ```powershell
 $env:CITYU_TRONCLASS_MCP_HTTP_TOKEN = (python -c "import secrets; print(secrets.token_urlsafe(32))")
@@ -445,7 +444,7 @@ cityu-tronclass-mcp serve `
 
 ## 常用 CLI 命令速查
 
-除了作為 MCP Server，這個套件也提供終端 CLI，適合診斷、批次匯出和本機排錯：
+除 MCP Server 外，本套件亦提供終端 CLI，適用於診斷、批次匯出與本機排錯：
 
 | 分類 | 命令 | 說明 |
 | :--- | :--- | :--- |
@@ -494,7 +493,7 @@ cityu-tronclass-mcp serve `
 
 | 工具名稱 | 預設權限／來源 | 功能 |
 | :--- | :--- | :--- |
-| `get_capabilities` | 本地唯讀；不發外部請求 | 查看版本、登入狀態、URP 會話狀態與工具清單（不透傳本機絕對路徑） |
+| `get_capabilities` | 本地唯讀；不發外部請求 | 查看版本、登入狀態、URP 會話狀態、工具設定檔、被停用工具數量、熔斷器狀態與工具清單（不透傳本機絕對路徑） |
 | `list_academic_calendars` | 公開唯讀 | 列出官方校曆 PDF（全日制 `regular`、夜間 `evening_4_term`） |
 | `read_academic_calendar` | 公開唯讀 | 下載並擷取校曆 PDF 文字；7 天本地快取；可指定頁數上限與強制刷新 |
 | `search_library_catalog` | 公開唯讀 | 檢索 Primo VE 圖書、期刊、多媒體、文章與索書號／在架狀態 |
@@ -507,7 +506,7 @@ cityu-tronclass-mcp serve `
 
 ### TronClass 學習空間（18 個）
 
-> 這一組都需要本機 TronClass 登入。對學校端全部是唯讀操作；`get_course_file_download_link` 只在本機建立短時下載憑證，不改學校資料。
+> 此組工具均需本機 TronClass 登入。對學校端全部為唯讀操作；`get_course_file_download_link` 僅在本機建立短時下載憑證，不修改學校資料。
 
 | 工具名稱 | 功能 |
 | :--- | :--- |
@@ -520,19 +519,19 @@ cityu-tronclass-mcp serve `
 | `get_course_modules` | 取得章節模組與教材結構 |
 | `list_course_materials` | 取得教學活動與學習教材明細 |
 | `list_course_files` | 定位課程附件：章節／活動、`course_url`、`upload_id`、大小與 `allow_download` |
-| `get_course_file_download_link` | 校驗課程歸屬與 `allow_download` 後，簽發 120 秒一次性 Agent 下載連結 |
+| `get_course_file_download_link` | 校驗課程歸屬與 `allow_download` 後，簽發 120 秒一次性下載連結 |
 | `list_todos` | 匯總跨課程待辦與作業截止時間 |
 | `list_course_assignments` | 取得指定課程作業列表（分頁） |
 | `get_assignment_detail` | 取得作業要求、附件與個人提交狀態 |
 | `list_announcements` | 讀取全校（`course_id=0`）或單門課程公告 |
 | `list_notifications` | 讀取 TronClass 系統提醒與通知 |
-| `list_active_rollcalls` | **只讀**查看目前進行中的點名／雷達簽到狀態，不會自動簽到；只回傳課程、狀態、開始時間等白名單欄位 |
+| `list_active_rollcalls` | **只讀**查詢目前進行中的點名／雷達簽到狀態，不執行簽到；僅回傳課程、狀態、開始時間等白名單欄位 |
 | `list_course_grades` | 讀取單門課程的測驗／平時成績紀錄 |
 | `list_course_exams` | 讀取單門課程的考試安排 |
 
 ### URP 教務與校園應用（7 個）
 
-> 這一組需要登入；除 `list_campus_apps` 使用 TronClass 會話外，URP 工具需要 `urp.cityu.edu.mo` 會話。優先使用 `login-browser` 完成 SSO 預熱。全部為唯讀。
+> 此組工具需要登入；除 `list_campus_apps` 使用 TronClass 會話外，URP 工具另需 `urp.cityu.edu.mo` 會話。建議先以 `login-browser` 完成 SSO 預熱。全部為唯讀。
 
 | 工具名稱 | 功能 |
 | :--- | :--- |
@@ -546,7 +545,7 @@ cityu-tronclass-mcp serve `
 
 ### 本地 `.ics` 日曆匯出（3 個）
 
-> 這三個是全部工具中唯一允許使用者指定輸出路徑並寫檔的工具。只允許寫入系統下載目錄或 `CITYU_TRONCLASS_MCP_EXPORT_DIR` 之下，副檔名必須是 `.ics`；`overwrite=False` 為預設值。
+> 此三個工具是全部工具中唯一允許使用者指定輸出路徑並寫檔者。僅允許寫入系統下載目錄或 `CITYU_TRONCLASS_MCP_EXPORT_DIR` 之下，副檔名必須為 `.ics`；`overwrite=False` 為預設值。
 
 | 工具名稱 | 權限／前提 | 功能 |
 | :--- | :--- | :--- |
@@ -564,72 +563,72 @@ cityu-tronclass-mcp serve `
 
 ---
 
-> **速度與限速說明：** 預設 TronClass 與 URP 各自 120 RPM（每次請求至少間隔 0.5 秒）；可用 `CITYU_TRONCLASS_MCP_RPM`、`CITYU_TRONCLASS_MCP_URP_RPM` 設定 1–600。連續 3 次收到 HTTP 429／403 會在該主機熔斷 60 秒，狀態可在 `status` 或 `get_capabilities` 的 `circuit_breakers` 查看；URP 的 GET／POST 也會做 429／5xx 退避重試。URP 會先使用已保存的 `tcidentity.cityu.edu.mo` Cookie 走完 CAS 跳轉，只有真正被送到 Microsoft 登入頁時才要求重新 `login-browser`。
+> **限速與重試說明：** 預設 TronClass 與 URP 各自 120 RPM（每次請求至少間隔 0.5 秒）；可用 `CITYU_TRONCLASS_MCP_RPM`、`CITYU_TRONCLASS_MCP_URP_RPM` 設定 1–600。連續 3 次收到 HTTP 429／403 會在該主機熔斷 60 秒，狀態可在 `status` 或 `get_capabilities` 的 `circuit_breakers` 查看；URP 的 GET／POST 也會進行 429／5xx 退避重試。URP 會先使用已保存的 `tcidentity.cityu.edu.mo` Cookie 完成 CAS 跳轉，僅於實際被導向 Microsoft 登入頁時才要求重新執行 `login-browser`。
 
 <a id="faq"></a>
 
 ## 常見問題（FAQ）
 
-**1. 為什麼直接輸入學號密碼會顯示「帳號被禁用」？**
+**1. 為何直接輸入學號密碼會顯示「帳號被禁用」？**
 
-澳門城市大學的校園帳號由 Microsoft Entra ID + Authenticator 接管，傳統 Keycloak 帳號密碼框已不是主要登入方式。請使用頁面的「統一身份認證登入」，或直接執行：
+澳門城市大學的校園帳號已由 Microsoft Entra ID 與 Authenticator 接管，傳統 Keycloak 帳號密碼登入已非主要方式。請使用頁面的「統一身份認證登入」，或直接執行：
 
 ```bash
 cityu-tronclass-mcp login-browser
 ```
 
-**2. 長效登入可以維持多久？是不是以後都不用再登入？**
+**2. 長效登入可維持多久？是否仍需重新登入？**
 
-只要校方會話仍有效，MCP 會持續使用加密保存的 Cookie，並自動寫回校方輪換的新 Cookie。專用 `browser-profile` 會記住 Microsoft／CityU SSO，所以學校會話過期後再跑 `login-browser` 通常可少做很多驗證。要留意 `browser-profile` 內含微軟 SSO 會話，只靠系統帳號權限與瀏覽器自身保護，不像 `session.enc` 經 Fernet／Keyring 加密，保護強度較低；共用電腦請使用 `--ephemeral` 或 `CITYU_TRONCLASS_MCP_EPHEMERAL=1`。
+在校方會話有效期間，MCP 會持續使用加密保存的 Cookie，並自動寫回校方輪換後的新 Cookie。專用 `browser-profile` 會保存 Microsoft／CityU SSO，因此學校會話過期後再次執行 `login-browser` 時，通常可減少重複驗證。需注意 `browser-profile` 內含 Microsoft SSO 會話，僅依賴系統帳號權限與瀏覽器自身保護，不像 `session.enc` 經 Fernet／Keyring 加密，保護強度較低；共用電腦請使用 `--ephemeral` 或 `CITYU_TRONCLASS_MCP_EPHEMERAL=1`。
 
-但校方撤銷會話、改變安全策略、要求重新完成 MFA，或 Microsoft SSO 本身過期時，仍然需要重新驗證。這是學校安全策略，不是 MCP 能繞過的。MCP 不會默默在背景彈出登入視窗，也不會保存你的密碼。
+若校方撤銷會話、變更安全策略、要求重新完成 MFA，或 Microsoft SSO 本身過期，仍需重新驗證。此為學校安全策略，本專案不會繞過。MCP 不會在背景開啟登入視窗，也不會保存密碼。
 
-**3. 密碼、Cookie 和學務資料安全嗎？**
+**3. 密碼、Cookie 與學務資料如何保護？**
 
-- 密碼不保存；Cookie 經 Fernet 加密後存本機，金鑰優先放 OS Keyring；`login-browser` 的持久化 `browser-profile` 只允許目前系統使用者讀取，但**它內含微軟 SSO 會話、未經 Fernet／Keyring 加密，保護強度低於 `session.enc`**；`logout` 會刪除它。
-- MCP 工具不接受也不回傳 Cookie、密碼或 Session Token；工作 Agent 只會拿到單一課件的短時一次性下載 URL。
-- **工具回傳的課表、成績、作業、學費帳單等內容會送到你選用的 AI 客戶端與模型服務商**，因此請只連接你信任的模型服務。
-- 完整資料流與威脅模型見 [SECURITY.md](SECURITY.md)。
+- 密碼不保存；Cookie 經 Fernet 加密後存於本機，金鑰優先儲存於 OS Keyring；`login-browser` 的持久化 `browser-profile` 僅允許目前系統使用者讀取，但**其內含 Microsoft SSO 會話、未經 Fernet／Keyring 加密，保護強度低於 `session.enc`**；`logout` 會刪除該配置。
+- MCP 工具不接受亦不回傳 Cookie、密碼或 Session Token；工作 Agent 僅取得單一課件的短時一次性下載 URL。
+- **工具回傳的課表、成績、作業、學費帳單等內容會傳送至所選的 AI 客戶端與模型服務商**，因此請僅連接可信任的模型服務。
+- 完整資料流與威脅模型請見 [SECURITY.md](SECURITY.md)。
 
-**4. 為什麼 Agent 拿到的課件下載連結會失敗？**
+**4. 課件下載連結失敗的常見原因**
 
-常見原因有四個：
+常見原因如下：
 
 1. 連結已超過 **120 秒**或已使用過一次；請重新呼叫 `get_course_file_download_link`。
 2. 教師已把 `allow_download` 設為 `false`；MCP 在簽發與實際領取時都會檢查，禁止下載的附件不會繞過。
 3. 檔案超過 **25 MB** 上限。
 4. Streamable HTTP 部署沒設定 `CITYU_TRONCLASS_MCP_PUBLIC_URL`，或設成遠端 Agent 無法連線的 `127.0.0.1` 地址。
 
-另外，Agent 必須用 `GET` 存取 `download_url`，而且不需要學校 Cookie 或主 MCP Bearer Token。
+此外，Agent 必須以 `GET` 存取 `download_url`，且不需要學校 Cookie 或主 MCP Bearer Token。
 
-**5. 為什麼 MCP 不再直接讀取 PDF／PPT／Word 課件內容？**
+**5. 為何 MCP 不再直接解析 PDF／PPT／Word 課件？**
 
-為了讓 Agent 自己處理下載後的檔案，同時避免把大型文件內容塞進 MCP 上下文或讓 MCP 承擔不必要的文件解析風險，MCP 現在只負責定位課件與簽發一次性下載連結。工作 Agent 下載後，可用它自己的文件工具處理。CLI 的 `read-file --course-id ...` 仍保留作本機除錯與文字提取，並有 ZIP 解壓大小、PDF／PPT 頁數與字元上限。
+為避免大型文件內容佔用 MCP 上下文並降低文件解析風險，MCP 現在僅負責定位課件與簽發一次性下載連結；工作 Agent 下載後可使用自身的文件工具處理。CLI 的 `read-file --course-id ...` 仍保留作本機除錯與文字提取，並具 ZIP 解壓大小、PDF／PPT 頁數與字元上限。
 
-**6. 匯出的 `.ics` 怎麼匯入 Apple 日曆、Google 日曆或 Outlook？**
+**6. 如何將匯出的 `.ics` 匯入 Apple 日曆、Google 日曆或 Outlook？**
 
 - **macOS／iPhone**：雙擊或透過 AirDrop 打開 `.ics`，選擇加入新日曆。
 - **Google Calendar**：左側「其他日曆 +」→「匯入」→ 選擇 `.ics` 並指定目標日曆。
 - **Outlook**：日曆視圖 →「添加日曆」→「從檔案上傳」。
 
-**7. 啟動遠端 HTTP 時為什麼被拒絕？**
+**7. 遠端 HTTP 啟動被拒絕時如何處理？**
 
-預設安全策略不允許非本機位址直接開明文服務。請確認同時滿足：
+預設安全策略不允許非本機位址直接開啟明文服務。請確認同時符合：
 
 1. 設定至少 16 字元的高熵 `CITYU_TRONCLASS_MCP_HTTP_TOKEN`；
 2. 加上 `--allow-remote`；
 3. 使用 `--ssl-certfile`／`--ssl-keyfile`，或在已確認 HTTPS 的反向代理後加上 `--trust-proxy`；
-4. 只有明確接受明文風險時才加 `--insecure-http`。
+4. 僅於明確接受明文風險時使用 `--insecure-http`。
 
-**8. 支援哪些 MCP 客戶端？**
+**8. 支援的 MCP 客戶端**
 
-任何支援 stdio 或 Streamable HTTP 的 MCP 客戶端都可以使用。`connect` 子命令內建 `claude-desktop`、`cursor`、`codex`、`cherry-studio`、`generic` 配置生成。使用既有的專案級 `skills/cityu-tronclass/SKILL.md` 可讓 Agent 更穩定地遵循課程、課表和課件下載流程。
+任何支援 stdio 或 Streamable HTTP 的 MCP 客戶端均可使用。`connect` 子命令內建 `claude-desktop`、`cursor`、`codex`、`cherry-studio`、`generic` 配置生成。搭配既有的專案級 `skills/cityu-tronclass/SKILL.md`，可讓 Agent 更穩定地遵循課程、課表與課件下載流程。
 
 ---
 
-## 開發、測試與開源協議
+## 開發、測試與授權
 
-參與開發或二次擴展時，可安裝開發依賴並執行：
+參與開發或二次開發時，請安裝開發依賴並執行：
 
 ```bash
 pip install -e ".[dev]"
@@ -645,6 +644,6 @@ python scripts/build_release.py --verify-checksums --verify-install
 - [CHANGELOG.md](CHANGELOG.md) — 版本變更紀錄
 - [skills/cityu-tronclass/SKILL.md](skills/cityu-tronclass/SKILL.md) — 給 AI Agent 的教務作業與課件下載工作流
 
-> **免責聲明**：本專案是個人開源學習與效率工具，與澳門城市大學官方（City University of Macau）及 TronClass 廠商沒有官方隸屬關係。請僅用於個人合法學習與日程整理，遵守學校使用規範，不要繞過下載權限或高頻請求校園伺服器。
+> **免責聲明**：本專案為個人開源學習與效率工具，與澳門城市大學官方（City University of Macau）及 TronClass 廠商無隸屬關係。請僅用於個人合法學習與日程整理，遵守學校使用規範，不得繞過下載權限或高頻請求校園伺服器。
 
 本專案採用 [MIT License](LICENSE) 開源。
