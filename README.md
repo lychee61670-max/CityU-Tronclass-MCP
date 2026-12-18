@@ -25,6 +25,7 @@
 
 <p>
   <a href="#overview">功能</a> ·
+  <a href="#flow">運作流程</a> ·
   <a href="#quickstart">安裝與使用</a> ·
   <a href="#tools">工具一覽</a> ·
   <a href="#permissions">權限與安全</a> ·
@@ -50,7 +51,30 @@
 - **日曆匯出**：將 URP 課表、TronClass 截止時間或自訂時段匯出為 RFC 5545 `.ics`。
 - **課件下載**：先確認課程歸屬與 `allow_download`，再簽發 120 秒有效的一次性下載連結，由 Agent 自行下載。
 
-### 運作方式
+---
+
+<a id="flow"></a>
+
+## 運作流程
+
+```mermaid
+flowchart TD
+    USER["使用者 / AI Agent"] --> MCP["CityU-Tronclass-MCP<br/>本機 MCP Server"]
+
+    MCP --> PUBLIC["公開資源<br/>校曆・圖書館館藏・教務處"]
+    PUBLIC --> RESULT["整理後的文字 / JSON<br/>傳送至 AI 客戶端"]
+
+    MCP --> AUTH{"需要個人資料？<br/>本機已有會話？"}
+    AUTH -->|"否"| LOGIN["login-browser / login-library"]
+    LOGIN --> VAULT[("加密會話<br/>session.enc")]
+    VAULT --> QUERY
+    AUTH -->|"是"| QUERY["唯讀查詢<br/>TronClass・URP・圖書館個人帳戶"]
+    QUERY --> RESULT
+
+    MCP -->|"明確要求時"| WRITE["URP 研討室借用<br/>圖書館續借"]
+    MCP -->|"簽發一次性連結"| DOWNLOAD["Agent 自行下載課件"]
+    MCP -->|"匯出"| ICS[(".ics 檔案<br/>下載目錄或 EXPORT_DIR")]
+```
 
 1. **公開資料**（校曆、圖書館館藏與公告、教務處公告與表格）不需要登入。
 2. **個人資料**（TronClass、URP、圖書館個人帳戶）需要本機會話；會話不存在或失效時，由使用者在本機執行登入命令。
