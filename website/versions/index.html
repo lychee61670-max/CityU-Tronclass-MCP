@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="CityU-Tronclass-MCP 三个带原创插画的主页方案对比：留白插画版、杂志画廊版、产品 Bento 版。">
+  <title>三個首頁方向 — CityU-Tronclass-MCP</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23181916'/%3E%3Ccircle cx='16' cy='16' r='4.2' fill='%23e35b36'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/base.css">
+  <style>
+    body{background:#f1eee7;background-image:radial-gradient(circle at 1px 1px,rgba(25,26,23,.05) .55px,transparent .7px);background-size:7px 7px}
+    .site-header{background:rgba(241,238,231,.9)}
+    .site-header.is-scrolled{background:rgba(241,238,231,.96)}
+    .intro{padding:66px 0 35px}
+    .intro-grid{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(290px,.75fr);gap:65px;align-items:end}
+    .intro small{display:block;font-size:11px;font-weight:530;color:var(--accent);margin-bottom:15px}
+    .intro h1{font-family:var(--serif);font-size:clamp(3rem,5.2vw,4.8rem);line-height:1.16;letter-spacing:-.05em;font-weight:500}
+    .intro p{font-size:15px;line-height:1.88;color:var(--muted);max-width:440px;justify-self:end;padding-bottom:5px}
+    .gallery{padding:32px 0 70px}
+    .gallery-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;align-items:start}
+    .variant{background:#fff;border:1px solid var(--ink);border-radius:24px;overflow:hidden;box-shadow:6px 6px 0 rgba(25,26,23,.11);display:flex;flex-direction:column}
+    .variant-preview{position:relative;display:block;height:490px;overflow:hidden;border-bottom:1px solid var(--ink);background:#e8e5dd}
+    .variant-preview img{width:100%;height:100%;object-fit:cover;object-position:top center;transition:transform .7s cubic-bezier(.2,.7,.2,1)}
+    .variant-preview:hover img{transform:scale(1.018)}
+    .variant-label{position:absolute;left:13px;top:13px;padding:5px 8px;border:1px solid var(--ink);border-radius:999px;background:rgba(255,255,255,.9);backdrop-filter:blur(8px);font-size:9px;font-weight:540}
+    .variant-body{padding:23px 23px 21px;display:flex;flex-direction:column;flex:1}
+    .variant-top{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:10px;color:var(--muted-light);margin-bottom:11px}
+    .variant-top b{color:var(--accent);font-weight:550}
+    .variant h2{font-family:var(--serif);font-size:31px;line-height:1.22;letter-spacing:-.04em;font-weight:550;margin-bottom:10px}
+    .variant-desc{font-size:13px;line-height:1.82;color:var(--muted);margin-bottom:20px}
+    .variant-points{display:flex;flex-direction:column;gap:9px;padding:16px 0;border-top:1px solid var(--line-soft);border-bottom:1px solid var(--line-soft)}
+    .variant-points li{position:relative;padding-left:14px;font-size:11.5px;line-height:1.65;color:#565750}
+    .variant-points li::before{content:"";position:absolute;left:0;top:7px;width:5px;height:5px;border-radius:50%;background:var(--accent)}
+    .variant-foot{margin-top:auto;padding-top:19px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+    .variant-foot span{font-size:10.5px;line-height:1.55;color:var(--muted-light);max-width:140px}
+    .open-btn{display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 13px;border-radius:999px;background:var(--ink);color:var(--cream);font-size:11.5px;font-weight:530;white-space:nowrap;transition:background .2s,transform .2s}
+    .open-btn:hover{background:var(--accent);transform:translateY(-1px)}
+    .variant.v2{border-color:#22231e;box-shadow:6px 6px 0 #b85c40}
+    .variant.v2 .variant-preview{border-color:#22231e}
+    .variant.v3{box-shadow:6px 6px 0 #8ea8c6}
+    .art-strip{padding:0 0 72px}
+    .art-card{display:grid;grid-template-columns:minmax(260px,.64fr) minmax(0,1.36fr);gap:42px;align-items:center;padding:26px 28px;background:#f8f5ee;border:1px solid var(--line);border-radius:26px}
+    .art-card h2{font-family:var(--serif);font-size:28px;line-height:1.3;letter-spacing:-.035em;font-weight:550;margin-bottom:9px}
+    .art-card p{font-size:12.5px;line-height:1.82;color:var(--muted)}
+    .art-thumbs{display:grid;grid-template-columns:repeat(7,1fr);gap:8px}
+    .art-thumbs img{width:100%;aspect-ratio:1/1;object-fit:cover;border-radius:12px;border:1px solid var(--line-soft);background:#e8e4db}
+    .compare-section{padding:0 0 74px}
+    .compare-card{overflow:hidden;border:1px solid var(--line);border-radius:24px;background:rgba(255,255,255,.55)}
+    .compare-table{width:100%;border-collapse:collapse}
+    .compare-table th,.compare-table td{padding:17px 19px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line-soft);font-size:12px;line-height:1.7}
+    .compare-table tr:last-child th,.compare-table tr:last-child td{border-bottom:0}
+    .compare-table thead th{font-size:11px;font-weight:550;color:var(--muted);background:rgba(255,255,255,.45)}
+    .compare-table thead th:not(:first-child){color:var(--ink)}
+    .compare-table tbody th{width:17%;font-weight:500;color:var(--muted)}
+    .compare-table td{width:27.66%;color:#54554e}
+    .compare-table td b{color:var(--ink);font-weight:530}
+    .notes{padding:0 0 65px}
+    .notes-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--line);border:1px solid var(--line);border-radius:20px;overflow:hidden}
+    .note{padding:22px 23px;background:#f1eee7}
+    .note small{display:block;font-size:10px;font-weight:530;color:var(--accent);margin-bottom:12px}
+    .note h3{font-size:15px;font-weight:550;margin-bottom:8px}
+    .note p{font-size:11.5px;line-height:1.8;color:var(--muted)}
+    .site-footer{border-top:1px solid var(--line);padding:27px 0 29px}
+    .site-footer .container{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;font-size:10.5px;line-height:1.7;color:var(--muted-light)}
+    .site-footer a{border-bottom:1px solid var(--line);padding-bottom:1px}
+    @media (max-width:1050px){
+      .intro-grid{grid-template-columns:1fr;gap:22px}
+      .intro p{justify-self:start}
+      .gallery-grid{grid-template-columns:1fr;gap:27px}
+      .variant{display:grid;grid-template-columns:1.3fr 1fr}
+      .variant-preview{height:100%;min-height:450px;border-bottom:0;border-right:1px solid var(--ink)}
+      .art-card{grid-template-columns:1fr;gap:23px}
+      .compare-card{overflow-x:auto}
+      .compare-table{min-width:760px}
+    }
+    @media (max-width:700px){
+      .intro{padding:48px 0 27px}
+      .intro h1{font-size:clamp(2.55rem,11vw,3.4rem)}
+      .intro p{font-size:14px}
+      .gallery{padding:25px 0 50px}
+      .variant{display:flex;border-radius:21px}
+      .variant-preview{height:390px;min-height:0;border-right:0;border-bottom:1px solid var(--ink)}
+      .variant-body{padding:20px 18px 18px}
+      .variant h2{font-size:28px}
+      .art-strip{padding-bottom:47px}
+      .art-card{padding:21px 18px;border-radius:21px}
+      .art-thumbs{grid-template-columns:repeat(4,1fr)}
+      .compare-section{padding-bottom:48px}
+      .notes{padding-bottom:43px}
+      .notes-grid{grid-template-columns:1fr}
+      .site-footer .container{align-items:flex-start;flex-direction:column;gap:8px}
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#gallery">跳到三個方案</a>
+  <header class="site-header" data-header>
+    <div class="container nav">
+      <a class="brand" href="#top"><span class="brand-mark" aria-hidden="true"></span><span>CityU–Tronclass–MCP</span></a>
+      <nav class="nav-links" aria-label="主要導覽"><a href="#gallery">三個方案</a><a href="#illustrations">原創插畫</a><a href="#compare">快速對比</a></nav>
+      <div class="nav-actions"><a class="github-link" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP" target="_blank" rel="noopener noreferrer">原始碼 ↗</a><a class="btn btn-dark" href="v1.html">從 V1 開始</a></div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="intro" id="top">
+      <div class="container intro-grid">
+        <div><small>THREE HOMEPAGE DIRECTIONS</small><h1>三個首頁方向，<br>同一份事實。</h1></div>
+        <p>三版共用同一套 Claude 介面、功能內容與七張 Nano Banana 3 原創插畫，只改變主視覺編排、圖文比例與閱讀節奏。直接打開完整 Demo 對比。</p>
+      </div>
+    </section>
+
+    <section class="gallery" id="gallery">
+      <div class="container gallery-grid">
+        <article class="variant v1">
+          <a class="variant-preview" href="v1.html"><img src="assets/previews/v1-cover.webp" alt="V1 留白插畫版首頁預覽"><span class="variant-label">V1 · Desktop preview</span></a>
+          <div class="variant-body">
+            <div class="variant-top"><b>V1 / QUIET EDITORIAL</b><span>Warm white · Airy</span></div>
+            <h2>留白插畫版</h2>
+            <p class="variant-desc">沿用置中 Hero 與大量留白，把插畫克制地放進三欄卡片、流程與安全區。最接近上一版的氣質，但不再只有文字。</p>
+            <ul class="variant-points"><li>置中標題 + 大型 Claude 主視覺</li><li>三張並排插畫卡，資訊密度最低</li><li>深色安全區與保險箱插畫對照</li></ul>
+            <div class="variant-foot"><span>適合：想最穩妥、最克制</span><a class="open-btn" href="v1.html">打開 V1 <span aria-hidden="true">↗</span></a></div>
+          </div>
+        </article>
+        <article class="variant v2">
+          <a class="variant-preview" href="v2.html"><img src="assets/previews/v2-cover.webp" alt="V2 雜誌畫廊版首頁預覽"><span class="variant-label">V2 · Desktop preview</span></a>
+          <div class="variant-body">
+            <div class="variant-top"><b>V2 / EDITORIAL GALLERY</b><span>Warm cream · Expressive</span></div>
+            <h2>雜誌畫廊版</h2>
+            <p class="variant-desc">左文右圖的編輯式 Hero，配大圖場景、反白流程畫廊與深色結尾。層次最豐富，最有 STU-MCP 所說的「有配圖」感。</p>
+            <ul class="variant-points"><li>非對稱 Hero，Claude 視窗在右</li><li>大型圖文卡與橫向畫廊式場景</li><li>深色流程區、暖白安全區、深色頁尾</li></ul>
+            <div class="variant-foot"><span>適合：想最豐富、最像品牌站</span><a class="open-btn" href="v2.html">打開 V2 <span aria-hidden="true">↗</span></a></div>
+          </div>
+        </article>
+        <article class="variant v3">
+          <a class="variant-preview" href="v3.html"><img src="assets/previews/v3-cover.webp" alt="V3 產品 Bento 版首頁預覽"><span class="variant-label">V3 · Desktop preview</span></a>
+          <div class="variant-body">
+            <div class="variant-top"><b>V3 / PRODUCT BENTO</b><span>Soft gray · Playful</span></div>
+            <h2>產品 Bento 版</h2>
+            <p class="variant-desc">Claude 視窗旁漂浮兩張插畫卡，下面用 Bento 拼貼、數字卡與 .ics 小介面展示功能。最有產品感，也最接近 Notara。</p>
+            <ul class="variant-points"><li>置中 Hero + 漂浮插畫拼貼</li><li>Bento 功能牆：插畫、Claude、數據、.ics</li><li>圓角安全面板與流程卡片</li></ul>
+            <div class="variant-foot"><span>適合：想更新穎、更產品化</span><a class="open-btn" href="v3.html">打開 V3 <span aria-hidden="true">↗</span></a></div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="art-strip" id="illustrations">
+      <div class="container">
+        <div class="art-card">
+          <div><h2>七張原創插畫，一套視覺語言。</h2><p>全部在你電腦上的 Gemini 以 Nano Banana 3 生成：暖白與粉彩背景、啞光紙感與陶土質地、赤陶橙／鼠尾草綠／粉藍配色。三版共用，只在裁切與版位上變化。</p></div>
+          <div class="art-thumbs" aria-label="七張原創插畫縮圖">
+            <img src="assets/images/schedule.webp" alt="課表插畫"><img src="assets/images/courseware.webp" alt="課件插畫"><img src="assets/images/library.webp" alt="圖書館插畫"><img src="assets/images/vault.webp" alt="保險箱插畫"><img src="assets/images/flow-ask.webp" alt="提問插畫"><img src="assets/images/flow-local.webp" alt="本機橋接插畫"><img src="assets/images/flow-return.webp" alt="回傳結果插畫">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="compare-section" id="compare">
+      <div class="container">
+        <div class="compare-card" data-reveal>
+          <table class="compare-table">
+            <thead><tr><th>維度</th><th>V1 · 留白插畫版</th><th>V2 · 雜誌畫廊版</th><th>V3 · 產品 Bento 版</th></tr></thead>
+            <tbody>
+              <tr><th>Hero 結構</th><td>置中標題 + 大型 Claude 視窗</td><td><b>左文右圖</b>，編輯式非對稱</td><td>置中標題 + <b>漂浮插畫卡</b></td></tr>
+              <tr><th>插畫占比</th><td>中等，三欄卡片與深色安全區</td><td><b>最高</b>，大圖畫廊與整幅流程圖</td><td><b>高且碎片化</b>，Bento 拼貼</td></tr>
+              <tr><th>閱讀節奏</th><td>最安靜、最線性</td><td>暖白 → 深色畫廊 → 暖白 → 深色頁尾</td><td>淺灰 → 粉彩 Bento → 米色 → 深色面板</td></tr>
+              <tr><th>最像哪個參考</th><td>Notara 的乾淨置中 + Replay 的留白</td><td>Griffin 的深色與襯線 + 雜誌編輯</td><td>Notara 的產品拼貼 + Mistral 的明快層次</td></tr>
+              <tr><th>給人的感覺</th><td>克制、成熟、穩</td><td>有內容、有故事、品牌感強</td><td>新穎、產品化、年輕一點</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="notes">
+      <div class="container notes-grid">
+        <article class="note"><small>FACTS</small><h3>三版內容一致</h3><p>全部使用 v0.6.2、38 個工具、5 個校園來源與相同安全邊界；沒有為了視覺效果虛構數據。</p></article>
+        <article class="note"><small>INTERACTION</small><h3>三版都可操作</h3><p>Claude 最近對話可切換三種查詢，場景 Prompt 可複製，FAQ 可展開；手機端無橫向溢出。</p></article>
+        <article class="note"><small>ASSETS</small><h3>全部本地化</h3><p>插畫已轉成輕量 WebP，字體、圖片與腳本都在本地，不需建置或連網即可打開完整 Demo。</p></article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container"><span>CityU-Tronclass-MCP · 首頁方案 V1 / V2 / V3 · 2026.12</span><span><a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP" target="_blank" rel="noopener noreferrer">GitHub ↗</a> · 非澳門城市大學官方服務</span></div>
+  </footer>
+  <script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="CityU-Tronclass-MCP 首页方案 V2：杂志画廊版。把 CityU 接进你的 Agent。">
+  <meta name="theme-color" content="#f5f1e8">
+  <title>V2 · 雜誌畫廊版 — CityU-Tronclass-MCP</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23181916'/%3E%3Ccircle cx='16' cy='16' r='4.2' fill='%23e35b36'/%3E%3C/svg%3E">
+  <script>document.documentElement.classList.add('js');</script>
+  <link rel="stylesheet" href="assets/base.css">
+  <style>
+    :root{--bg:#f5f1e8;--container:1280px}
+    body{background:var(--bg)}
+    .site-header{background:rgba(245,241,232,.88)}
+    .site-header.is-scrolled{background:rgba(245,241,232,.95)}
+    .hero{padding:54px 0 66px;position:relative;overflow:hidden}
+    .hero::before{content:"";position:absolute;right:-200px;top:-260px;width:760px;height:700px;border-radius:50%;background:radial-gradient(closest-side,rgba(255,255,255,.8),transparent 75%);pointer-events:none}
+    .v2-hero-grid{display:grid;grid-template-columns:minmax(0,4.45fr) minmax(0,7.55fr);gap:46px;align-items:center;min-height:666px;position:relative;z-index:1}
+    .v2-kicker{display:inline-flex;align-items:center;gap:9px;font-size:11.5px;font-weight:520;color:var(--muted);letter-spacing:.02em}
+    .v2-kicker .claude-star{width:15px;height:15px}
+    .v2-hero-copy h1{font-family:var(--serif);font-size:clamp(3.4rem,5vw,4.85rem);line-height:1.12;letter-spacing:-.055em;font-weight:500;margin:19px 0 23px;text-wrap:balance}
+    .v2-hero-copy h1 span{display:block}
+    .v2-hero-copy h1 em{font-family:var(--latin);font-style:italic;font-weight:400;font-size:1.1em;letter-spacing:-.02em;line-height:.9}
+    .v2-hero-copy > p{font-size:15.5px;line-height:1.88;color:var(--muted);max-width:450px}
+    .v2-actions{display:flex;align-items:center;gap:22px;flex-wrap:wrap;margin-top:29px}
+    .v2-actions .btn{height:48px;padding:0 22px;font-size:13.5px}
+    .v2-proof{margin-top:25px;display:flex;flex-wrap:wrap;gap:6px 13px;font-size:10.5px;color:var(--muted-light)}
+    .v2-proof span{display:inline-flex;align-items:center;gap:13px}
+    .v2-proof span:not(:last-child)::after{content:"";width:3px;height:3px;border-radius:50%;background:#b8b4aa}
+
+    .v2-stage{height:562px;margin:0;border-radius:27px}
+    .v2-stage .claude-frame{top:24px;width:calc(100% - 40px);height:514px;border-radius:14px}
+    .v2-stage .claude-ui{grid-template-columns:206px minmax(0,1fr)}
+    .v2-stage .claude-sidebar{padding:10px 8px 8px}
+    .v2-stage .side-item{height:29px}
+    .v2-stage .recent-tab{height:27px}
+    .v2-stage .claude-brand-row{padding-bottom:7px}
+    .v2-stage .side-label{padding-top:8px}
+    .v2-stage .side-account{padding-top:6px}
+    .v2-stage .claude-turn{padding:12px 21px 112px}
+    .v2-stage .claude-inner{gap:10px}
+    .v2-stage .claude-reply{gap:8px}
+    .v2-stage .claude-reply p{font-size:14.5px;line-height:1.68}
+    .v2-stage .tool-use{font-size:9.5px}
+    .v2-stage .tool-chip{font-size:8.5px}
+    .v2-stage .md-table th{padding-bottom:5px;font-size:9px}
+    .v2-stage .md-table td{padding:7px 6px 7px 0;font-size:11.5px}
+    .v2-stage .md-table .num{font-size:9.5px}
+    .v2-stage .md-table .muted{font-size:9.5px}
+    .v2-stage .claude-composer-wrap{padding:0 20px 10px}
+    .v2-stage .claude-composer{height:72px;padding:10px 13px 8px 14px;border-radius:18px}
+    .v2-stage .composer-placeholder{font-size:11.5px}
+    .v2-stage .composer-disclaimer{font-size:7.5px;margin-top:4px}
+    .v2-stage .stage-caption{bottom:8px;font-size:9px}
+
+    .v2-ticker{border-top:1px solid var(--line);border-bottom:1px solid var(--line);background:rgba(255,255,255,.22)}
+    .v2-ticker .container{min-height:66px;display:flex;align-items:center;justify-content:space-between;gap:18px 28px;flex-wrap:wrap;padding:14px 0}
+    .v2-ticker small{font-size:10.5px;font-weight:520;color:var(--accent);white-space:nowrap}
+    .v2-ticker-list{display:flex;align-items:center;flex-wrap:wrap;gap:9px 22px}
+    .v2-ticker-list span{font-family:var(--latin);font-size:20px;line-height:1;color:#48483f;white-space:nowrap}
+    .v2-ticker-list i{width:3px;height:3px;border-radius:50%;background:#b8b4aa}
+
+    .v2-section{padding:126px 0 120px}
+    .v2-editorial-head{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(280px,.75fr);gap:66px;align-items:end;margin-bottom:48px}
+    .v2-tag{display:inline-flex;align-items:center;gap:10px;font-family:var(--latin);font-size:20px;font-style:italic;line-height:1;color:var(--accent);margin-bottom:13px}
+    .v2-tag::before{content:"";width:23px;height:1px;background:var(--accent)}
+    .v2-editorial-head h2{font-family:var(--serif);font-size:clamp(2.7rem,4.5vw,4rem);line-height:1.16;letter-spacing:-.05em;font-weight:500}
+    .v2-editorial-head > p{justify-self:end;font-size:15px;line-height:1.88;color:var(--muted);max-width:410px}
+    .v2-gallery-top{display:grid;grid-template-columns:1.27fr 1fr;gap:22px;margin-bottom:22px}
+    .v2-gallery-card{display:flex;flex-direction:column;height:650px;background:#fff;border:1px solid var(--line-soft);border-radius:28px;overflow:hidden;box-shadow:0 18px 50px rgba(31,31,24,.055)}
+    .v2-gallery-media{flex:1;min-height:0;margin:10px 10px 0;border-radius:20px;overflow:hidden;background:#e9e6df}
+    .v2-gallery-media img{width:100%;height:100%;object-fit:cover;transition:transform .8s cubic-bezier(.2,.7,.2,1)}
+    .v2-gallery-card:hover .v2-gallery-media img{transform:scale(1.025)}
+    .v2-gallery-copy{padding:22px 27px 24px}
+    .v2-gallery-copy small{display:block;font-size:10.5px;font-weight:540;color:var(--accent);margin-bottom:8px}
+    .v2-gallery-copy h3{font-family:var(--serif);font-size:clamp(1.55rem,2.15vw,2rem);line-height:1.3;letter-spacing:-.035em;font-weight:550;margin-bottom:8px}
+    .v2-gallery-copy p{font-size:13px;line-height:1.8;color:var(--muted);max-width:560px}
+    .v2-gallery-foot{margin-top:15px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+    .v2-gallery-foot > span{font-size:10.5px;color:var(--muted-light)}
+    .copy-pill{appearance:none;border:1px solid var(--line);border-radius:999px;background:transparent;min-height:30px;padding:0 11px;font-size:10.5px;font-weight:530;color:var(--ink-soft);cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;transition:background .2s,color .2s,border-color .2s}
+    .copy-pill:hover,.copy-pill.is-copied{background:var(--ink);color:var(--cream);border-color:var(--ink)}
+    .v2-wide{display:grid;grid-template-columns:minmax(0,5.1fr) minmax(0,6.9fr);min-height:390px;background:#fff;border:1px solid var(--line-soft);border-radius:28px;overflow:hidden;box-shadow:0 18px 50px rgba(31,31,24,.05)}
+    .v2-wide-media{margin:10px;border-radius:20px;overflow:hidden;min-height:340px;background:#e7ebe1}
+    .v2-wide-media img{width:100%;height:100%;object-fit:cover}
+    .v2-wide-copy{padding:40px 45px 38px 29px;display:flex;flex-direction:column;justify-content:center}
+    .v2-wide-copy small{font-size:10.5px;font-weight:540;color:var(--accent);margin-bottom:11px}
+    .v2-wide-copy h3{font-family:var(--serif);font-size:clamp(1.8rem,2.55vw,2.45rem);line-height:1.28;letter-spacing:-.04em;font-weight:550;margin-bottom:13px}
+    .v2-wide-copy > p{font-size:13.5px;line-height:1.85;color:var(--muted);max-width:530px}
+    .v2-wide-quotes{margin:19px 0 21px;display:flex;flex-direction:column;gap:6px;font-family:var(--serif);font-size:15px;color:#44443d}
+    .v2-wide-foot{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+    .v2-wide-foot > span{font-size:10.5px;color:var(--muted-light)}
+
+    .v2-how{background:#171812;color:var(--cream);padding:122px 0 118px}
+    .v2-how .v2-tag{color:#efb98b}
+    .v2-how .v2-tag::before{background:#efb98b}
+    .v2-how .v2-editorial-head h2{color:var(--cream)}
+    .v2-how .v2-editorial-head > p{color:var(--cream-muted)}
+    .v2-how-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:25px}
+    .v2-how-card{display:flex;flex-direction:column;gap:22px}
+    .v2-how-art{aspect-ratio:1.06/1;border-radius:24px;overflow:hidden;border:1px solid rgba(244,241,233,.09);background:#24251f}
+    .v2-how-art img{width:100%;height:100%;object-fit:cover}
+    .v2-how-copy{padding:0 5px}
+    .v2-how-copy .num{display:block;font-family:var(--latin);font-size:31px;font-style:italic;line-height:1;color:#efb98b;margin-bottom:10px}
+    .v2-how-copy h3{font-family:var(--serif);font-size:25px;line-height:1.3;letter-spacing:-.03em;font-weight:500;color:var(--cream);margin-bottom:8px}
+    .v2-how-copy p{font-size:13px;line-height:1.85;color:var(--cream-muted);max-width:330px}
+
+    .v2-safety{background:#f1ebe1;padding:122px 0 118px}
+    .v2-safety-grid{display:grid;grid-template-columns:minmax(0,6.4fr) minmax(0,5.6fr);gap:84px;align-items:center}
+    .v2-safety-copy h2{font-family:var(--serif);font-size:clamp(2.6rem,4.1vw,3.75rem);line-height:1.2;letter-spacing:-.045em;font-weight:500;margin-bottom:21px}
+    .v2-safety-copy > p{font-size:15px;line-height:1.88;color:var(--muted);max-width:520px}
+    .v2-safety-list{margin-top:31px;border-top:1px solid rgba(25,26,23,.3)}
+    .v2-safety-row{display:grid;grid-template-columns:53px 152px minmax(0,1fr);gap:18px;align-items:start;padding:17px 0 18px;border-bottom:1px solid rgba(25,26,23,.14)}
+    .v2-safety-row .n{font-family:var(--latin);font-size:21px;font-style:italic;line-height:1.3;color:var(--accent)}
+    .v2-safety-row h3{font-size:14px;line-height:1.7;font-weight:560}
+    .v2-safety-row p{font-size:12.5px;line-height:1.82;color:var(--muted)}
+    .v2-safety-foot{margin-top:24px;display:flex;justify-content:space-between;align-items:center;gap:15px;flex-wrap:wrap}
+    .v2-safety-foot > span{font-size:10.5px;line-height:1.7;color:var(--muted-light);max-width:310px}
+    .v2-safety-art{aspect-ratio:1/1;border-radius:28px;overflow:hidden;box-shadow:0 26px 64px rgba(31,31,24,.16);transform:rotate(1.2deg)}
+    .v2-safety-art img{width:100%;height:100%;object-fit:cover}
+
+    .v2-version{border-top:1px solid var(--line);border-bottom:1px solid var(--line);background:rgba(255,255,255,.2)}
+    .v2-version .container{min-height:72px;display:flex;align-items:center;justify-content:space-between;gap:18px 30px;flex-wrap:wrap;padding:16px 0}
+    .v2-version-left{display:flex;align-items:baseline;gap:15px;flex-wrap:wrap}
+    .v2-version-left small{font-size:11px;color:var(--muted-light)}
+    .v2-version-left strong{font-family:var(--latin);font-size:25px;font-style:italic;line-height:1;font-weight:400}
+    .v2-version-left span{font-size:12px;color:var(--muted)}
+
+    .v2-install{padding:124px 0 108px}
+    .v2-install-grid{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:82px;align-items:start}
+    .v2-install-copy h2{font-family:var(--serif);font-size:clamp(2.5rem,3.8vw,3.3rem);line-height:1.28;letter-spacing:-.045em;font-weight:500}
+    .v2-install-copy > p{margin-top:21px;max-width:420px;font-size:14.5px;line-height:1.9;color:var(--muted)}
+    .v2-install-links{margin-top:28px;display:flex;gap:23px;flex-wrap:wrap}
+    .prompt-card{background:#fff;border:1px solid var(--line);border-radius:22px;box-shadow:0 22px 55px rgba(31,31,24,.075);overflow:hidden;min-width:0}
+    .prompt-head{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:14px 18px 14px 22px;border-bottom:1px solid var(--line-soft)}
+    .prompt-head span{font-size:12px;color:var(--muted);font-weight:500}
+    .copy-button{appearance:none;border:1px solid #161712;border-radius:999px;height:34px;padding:0 13px;background:#191a17;color:#f8f6f0;font-size:11.5px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:7px;white-space:nowrap;transition:background .2s,transform .2s}
+    .copy-button:hover{transform:translateY(-1px);background:#292a25}
+    .copy-button.is-copied{background:var(--sage);border-color:var(--sage)}
+    .prompt-card pre{margin:0;padding:20px 22px 19px;font-family:var(--sans);font-size:11.5px;line-height:1.92;color:#55564f;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
+    .prompt-foot{padding:12px 22px 14px;border-top:1px solid var(--line-soft);font-size:10.5px;line-height:1.7;color:var(--muted-light)}
+    .v2-mini-steps{margin-top:74px;padding-top:25px;border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(3,1fr);gap:44px}
+    .v2-mini-step{display:grid;grid-template-columns:24px minmax(0,1fr);column-gap:8px}
+    .v2-mini-step > span{grid-row:1/3;font-family:var(--latin);font-size:22px;font-style:italic;line-height:1.1;color:var(--accent)}
+    .v2-mini-step h3{font-size:14px;line-height:1.5;font-weight:550;margin-bottom:4px}
+    .v2-mini-step p{font-size:12px;line-height:1.8;color:var(--muted)}
+    .v2-mini-step code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.92em;color:var(--ink-soft)}
+
+    .v2-faq{padding:94px 0 106px;border-top:1px solid var(--line-soft)}
+    .v2-faq-grid{display:grid;grid-template-columns:minmax(250px,4fr) minmax(0,7.5fr);gap:90px;align-items:start}
+    .v2-faq h2{font-family:var(--serif);font-size:clamp(2rem,3vw,2.65rem);line-height:1.25;letter-spacing:-.04em;font-weight:500}
+    .faq-list{border-top:1px solid var(--line)}
+    .faq-item{border-bottom:1px solid var(--line)}
+    .faq-item summary{list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:20px;padding:19px 0;font-size:15px;line-height:1.5;font-weight:530;letter-spacing:-.015em}
+    .faq-item summary::-webkit-details-marker{display:none}
+    .faq-plus{position:relative;width:17px;height:17px;flex:none;color:#77776f}
+    .faq-plus::before,.faq-plus::after{content:"";position:absolute;left:50%;top:50%;width:11px;height:1px;background:currentColor;transform:translate(-50%,-50%);transition:transform .2s}
+    .faq-plus::after{transform:translate(-50%,-50%) rotate(90deg)}
+    .faq-item[open] .faq-plus::after{transform:translate(-50%,-50%) rotate(0)}
+    .faq-answer{padding:0 36px 20px 0;font-size:13px;line-height:1.9;color:var(--muted);max-width:650px}
+    .faq-answer strong{font-weight:550;color:var(--ink-soft)}
+    .faq-answer code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.9em;color:#494a44;background:#eceae4;padding:2px 5px;border-radius:4px}
+
+    .v2-footer{background:#171812;color:var(--cream);padding:72px 0 27px}
+    .v2-footer-top{display:flex;align-items:flex-end;justify-content:space-between;gap:35px;padding-bottom:48px;border-bottom:1px solid rgba(244,241,233,.17)}
+    .v2-footer-top h2{font-family:var(--serif);font-size:clamp(2.5rem,4.5vw,4.1rem);line-height:1.18;letter-spacing:-.045em;font-weight:500;color:var(--cream)}
+    .v2-footer-top h2 em{font-family:var(--latin);font-style:italic;font-weight:400;color:#efb98b}
+    .v2-footer-cta{display:flex;flex-direction:column;align-items:flex-start;gap:16px}
+    .v2-footer-cta p{font-size:12px;line-height:1.75;color:var(--cream-muted);max-width:300px}
+    .v2-footer .btn-dark{background:var(--cream);color:var(--ink);border-color:var(--cream);box-shadow:none}
+    .v2-footer-mid{display:flex;align-items:center;justify-content:space-between;gap:24px;flex-wrap:wrap;padding:27px 0 31px}
+    .v2-footer .brand{color:var(--cream)}
+    .v2-footer .brand-mark{background:var(--cream)}
+    .v2-footer-links{display:flex;gap:20px;flex-wrap:wrap}
+    .v2-footer-links a{font-size:12px;color:rgba(244,241,233,.68);transition:color .2s}
+    .v2-footer-links a:hover{color:var(--cream)}
+    .v2-footer-bottom{display:flex;justify-content:space-between;gap:12px 30px;flex-wrap:wrap;padding-top:18px;border-top:1px solid rgba(244,241,233,.12);font-size:10.5px;line-height:1.7;color:rgba(244,241,233,.43)}
+    .v2-footer-bottom p{max-width:690px}
+
+    .version-switch{position:fixed;right:18px;bottom:18px;z-index:180;display:flex;align-items:center;padding:4px;border:1px solid var(--line);border-radius:999px;background:rgba(255,255,255,.9);backdrop-filter:blur(12px);box-shadow:0 9px 26px rgba(20,20,15,.15);font-size:10px;font-weight:530}
+    .version-switch a{height:28px;min-width:31px;padding:0 9px;display:inline-flex;align-items:center;justify-content:center;border-radius:999px;color:var(--muted);transition:background .2s,color .2s}
+    .version-switch a:hover{color:var(--ink)}
+    .version-switch a.is-active{background:var(--ink);color:var(--cream)}
+    .version-switch .compare{padding:0 10px 0 11px;margin-right:2px}
+
+    @media (max-width:1080px){
+      .v2-hero-grid{grid-template-columns:1fr;gap:42px;min-height:0}
+      .v2-hero-copy{max-width:760px}
+      .v2-hero-copy h1{font-size:clamp(3.5rem,7vw,5rem)}
+      .v2-stage{height:630px}
+      .v2-stage .claude-frame{top:34px;width:calc(100% - 76px);height:558px}
+      .v2-stage .claude-ui{grid-template-columns:226px minmax(0,1fr)}
+      .v2-stage .claude-turn{padding:15px 31px 130px}
+      .v2-stage .claude-inner{gap:15px}
+      .v2-stage .claude-reply p{font-size:16px}
+      .v2-stage .md-table td{padding:9px 8px 9px 0;font-size:12.5px}
+      .v2-stage .claude-composer-wrap{padding:0 24px 19px}
+      .v2-stage .claude-composer{height:84px;padding:12px 14px 9px 16px;border-radius:20px}
+      .v2-stage .composer-placeholder{font-size:13px}
+      .v2-stage .stage-caption{bottom:15px;font-size:10px}
+    }
+    @media (max-width:960px){
+      .v2-editorial-head,.v2-install-grid,.v2-faq-grid{grid-template-columns:1fr;gap:28px}
+      .v2-editorial-head > p{justify-self:start}
+      .v2-gallery-top{grid-template-columns:1fr}
+      .v2-gallery-card{height:auto}
+      .v2-gallery-media{aspect-ratio:4/3;flex:none}
+      .v2-wide{grid-template-columns:1fr}
+      .v2-wide-media{aspect-ratio:4/3;min-height:0}
+      .v2-wide-copy{padding:28px 27px 31px}
+      .v2-how{padding:95px 0}
+      .v2-how-grid{grid-template-columns:1fr}
+      .v2-how-card{display:grid;grid-template-columns:1fr 1.05fr;align-items:center;gap:28px}
+      .v2-how-art{aspect-ratio:1.12/1}
+      .v2-safety{padding:95px 0}
+      .v2-safety-grid{grid-template-columns:1fr;gap:45px}
+      .v2-safety-art{max-width:480px;width:100%;transform:none}
+      .v2-section,.v2-install{padding:96px 0}
+      .v2-faq{padding:80px 0 86px}
+      .v2-footer-top{flex-direction:column;align-items:flex-start}
+    }
+    @media (max-width:700px){
+      .hero{padding:48px 0 45px}
+      .v2-hero-grid{gap:35px}
+      .v2-hero-copy h1{font-size:clamp(2.8rem,12vw,3.8rem);margin:15px 0 19px}
+      .v2-hero-copy > p{font-size:14.5px}
+      .v2-actions{margin-top:24px}
+      .v2-stage{margin-top:0}
+      .v2-ticker .container{padding:15px 0;gap:11px}
+      .v2-ticker-list{gap:7px 14px}
+      .v2-ticker-list span{font-size:17px}
+      .v2-section,.v2-how,.v2-safety,.v2-install{padding:76px 0}
+      .v2-editorial-head{gap:16px;margin-bottom:35px}
+      .v2-editorial-head h2{font-size:clamp(2.1rem,9vw,2.75rem)}
+      .v2-editorial-head > p{font-size:14px}
+      .v2-gallery-top{gap:18px;margin-bottom:18px}
+      .v2-gallery-copy{padding:19px 19px 21px}
+      .v2-gallery-card{border-radius:23px}
+      .v2-gallery-media{border-radius:16px;margin:8px 8px 0}
+      .v2-wide{border-radius:23px}
+      .v2-wide-media{margin:8px 8px 0;border-radius:16px}
+      .v2-wide-copy{padding:23px 19px 25px}
+      .v2-wide-quotes{font-size:14px}
+      .v2-how-card{grid-template-columns:1fr;gap:18px}
+      .v2-how-art{aspect-ratio:1.2/1}
+      .v2-safety-row{grid-template-columns:37px 1fr;gap:5px 11px;padding:15px 0}
+      .v2-safety-row p{grid-column:2}
+      .v2-safety-foot{align-items:flex-start;flex-direction:column}
+      .v2-version .container{padding:17px 0;gap:9px}
+      .v2-install-copy > p{margin-top:18px;font-size:14px}
+      .prompt-head{padding:11px 11px 11px 15px}
+      .prompt-card pre{padding:17px 15px 16px;font-size:10px;line-height:1.88}
+      .prompt-foot{padding:10px 15px 12px;font-size:9.5px}
+      .v2-mini-steps{margin-top:52px;padding-top:22px;grid-template-columns:1fr;gap:23px}
+      .v2-faq{padding:70px 0 74px}
+      .faq-item summary{padding:17px 0;font-size:14.5px}
+      .faq-answer{padding-right:0;font-size:12.5px}
+      .v2-footer{padding:56px 0 23px}
+      .v2-footer-top{padding-bottom:35px}
+      .v2-footer-mid{align-items:flex-start;flex-direction:column}
+      .v2-footer-bottom{flex-direction:column;gap:7px}
+      .version-switch{right:10px;bottom:10px}
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要內容</a>
+  <header class="site-header" data-header>
+    <div class="container nav">
+      <a class="brand" href="#top" aria-label="CityU-Tronclass-MCP，回到頂部"><span class="brand-mark" aria-hidden="true"></span><span>CityU–Tronclass–MCP</span></a>
+      <nav class="nav-links" aria-label="主要導覽"><a href="#scenes">使用場景</a><a href="#how">如何運作</a><a href="#safety">本機安全</a><a href="#install">開始使用</a></nav>
+      <div class="nav-actions"><a class="github-link" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2.16c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.03 1.76 2.7 1.25 3.35.96.1-.75.4-1.25.73-1.54-2.55-.29-5.23-1.28-5.23-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .96-.31 3.15 1.18a10.9 10.9 0 0 1 5.74 0c2.19-1.49 3.15-1.18 3.15-1.18.62 1.58.23 2.75.11 3.04.73.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg><span>GitHub</span></a><a class="btn btn-dark" href="#install">開始使用</a></div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="container">
+        <div class="v2-hero-grid">
+          <div class="v2-hero-copy" data-reveal>
+            <span class="v2-kicker"><svg class="claude-star" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-star"/></svg>澳門城市大學 · 校園系統 MCP</span>
+            <h1><span>把 CityU，</span><span>接進你的 <em>Agent</em>。</span></h1>
+            <p>TronClass、URP、圖書館、教務處與官方校曆，現在都能在同一個對話裡查到。登入留在本機，校方端始終唯讀。</p>
+            <div class="v2-actions"><a class="btn btn-dark" href="#install">安裝到我的 Agent <span class="arr" aria-hidden="true">→</span></a><a class="quiet-link" href="#scenes">翻開使用場景 <span aria-hidden="true">↓</span></a></div>
+            <div class="v2-proof"><span>5 個校園來源</span><span>38 個 MCP 工具</span><span>v0.6.2</span><span>MIT</span></div>
+          </div>
+          <div class="v2-hero-visual" data-reveal>
+            <div class="stage v2-stage"><span class="stage-orb" aria-hidden="true"></span><div data-claude-embed></div><div class="stage-caption">Claude 網頁版介面示意 · 非官方截圖、非即時校務資料</div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="v2-ticker" aria-label="已接入的校園來源">
+      <div class="container"><small>已接入五個官方來源</small><div class="v2-ticker-list"><span>TronClass</span><i></i><span>URP</span><i></i><span>Primo VE</span><i></i><span>教務處</span><i></i><span>官方校曆</span></div></div>
+    </div>
+
+    <section class="v2-section" id="scenes">
+      <div class="container">
+        <div class="v2-editorial-head" data-reveal>
+          <div><span class="v2-tag">日常場景</span><h2>一句話，就能查完。</h2></div>
+          <p>不用學新指令。像平常問 Agent 一樣，把課表、截止日、課件與校園資訊一次問清楚。</p>
+        </div>
+        <div class="v2-gallery-top">
+          <article class="v2-gallery-card" data-reveal>
+            <figure class="v2-gallery-media"><img src="assets/images/schedule.webp" alt="打開的週計劃本、彩色課堂色塊、圓鐘與橙色圖釘的立體靜物插畫"></figure>
+            <div class="v2-gallery-copy">
+              <small>課表與截止日</small>
+              <h3>下一節、下一個 DDL，不用再翻兩個系統。</h3>
+              <p>直接問 URP 的真實課表與 TronClass 的待辦，整理成清楚的行事曆，也能匯出成 .ics。</p>
+              <div class="v2-gallery-foot"><span>URP · TronClass · .ics</span><button class="copy-pill" type="button" data-copy-text="幫我查本週 URP 課表，按星期列出時間、課程、教室和教師；再整理最近 14 天的作業 DDL。" data-toast="課表與 DDL Prompt 已複製"><span data-copy-label>複製 Prompt</span><span aria-hidden="true">↗</span></button></div>
+            </div>
+          </article>
+          <article class="v2-gallery-card" data-reveal>
+            <figure class="v2-gallery-media"><img src="assets/images/courseware.webp" alt="象牙色課件卡片、赤陶文件夾與黏土進度條的立體靜物插畫"></figure>
+            <div class="v2-gallery-copy">
+              <small>課件與成績</small>
+              <h3>課件、GPA 與選課清單，一次看清。</h3>
+              <p>確認教師允許下載後，由 Agent 透過短時連結領取課件；成績與學務資料也能一起整理。</p>
+              <div class="v2-gallery-foot"><span>課程附件 · GPA · Office Hours</span><button class="copy-pill" type="button" data-copy-text="整理我的歷年成績、學分與 GPA，再列出本學期選課清單。" data-toast="課件與學務 Prompt 已複製"><span data-copy-label>複製 Prompt</span><span aria-hidden="true">↗</span></button></div>
+            </div>
+          </article>
+        </div>
+        <article class="v2-wide" data-reveal>
+          <figure class="v2-wide-media"><img src="assets/images/library.webp" alt="三本疊書、拱形書架、放大鏡與赤陶書籤的立體靜物插畫"></figure>
+          <div class="v2-wide-copy">
+            <small>圖書館與教務</small>
+            <h3>館藏、表格與校曆，不必來回切換分頁。</h3>
+            <p>問一本書的索書號，查今天的開館時間，找緩考申請表，或直接讀官方校曆 PDF。</p>
+            <div class="v2-wide-quotes"><span>「圖書館有沒有這本書？」</span><span>「緩考表單在哪裡？」</span></div>
+            <div class="v2-wide-foot"><span>館藏 · 公告 · 官方表格 · 校曆</span><button class="copy-pill" type="button" data-copy-text="查教務處的緩考申請表與最新選課指引，再讀取 2026–2027 上課校曆。" data-toast="圖書館與教務 Prompt 已複製"><span data-copy-label>複製 Prompt</span><span aria-hidden="true">↗</span></button></div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="v2-how" id="how">
+      <div class="container">
+        <div class="v2-editorial-head" data-reveal>
+          <div><span class="v2-tag">運作方式</span><h2>只在中間，做該做的事。</h2></div>
+          <p>MCP 不替代你的 Agent，也不替你操作校園網站。它只負責安全地讀取官方資料，再把結果帶回對話。</p>
+        </div>
+        <div class="v2-how-grid">
+          <article class="v2-how-card" data-reveal>
+            <figure class="v2-how-art"><img src="assets/images/flow-ask.webp" alt="奶白與赤陶色對話氣泡的立體插畫"></figure>
+            <div class="v2-how-copy"><span class="num">01</span><h3>你照常提問</h3><p>在 Claude、Codex 或 Cursor 裡，說出你要查的課表、截止日或課件。</p></div>
+          </article>
+          <article class="v2-how-card" data-reveal>
+            <figure class="v2-how-art"><img src="assets/images/flow-local.webp" alt="象牙色方塊以線纜連接三個彩色圓點的本機橋接插畫"></figure>
+            <div class="v2-how-copy"><span class="num">02</span><h3>MCP 在本機讀取</h3><p>用加密保存的學校會話查官方來源，限速、脫敏，不交出憑據。</p></div>
+          </article>
+          <article class="v2-how-card" data-reveal>
+            <figure class="v2-how-art"><img src="assets/images/flow-return.webp" alt="象牙色勾選卡、橙色勾號與藍色紙飛機的立體插畫"></figure>
+            <div class="v2-how-copy"><span class="num">03</span><h3>結果回到對話</h3><p>回覆整理好的答案；需要時匯出 .ics，或簽發短時課件連結。</p></div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="v2-safety" id="safety">
+      <div class="container">
+        <div class="v2-safety-grid">
+          <div class="v2-safety-copy" data-reveal>
+            <span class="v2-tag">本機安全</span>
+            <h2>登入，留在你這裡。</h2>
+            <p>CityU-Tronclass-MCP 在本機保存學校會話。密碼不保存，Cookie 不進對話，工作 Agent 也不會拿到你的學校憑據。</p>
+            <div class="v2-safety-list">
+              <div class="v2-safety-row"><span class="n">i.</span><h3>只讀校方資料</h3><p>不交作業、不選退課、不簽到、不繳費，也不修改個人資料。</p></div>
+              <div class="v2-safety-row"><span class="n">ii.</span><h3>會話本機加密</h3><p>Fernet 加密、OS Keyring 保存金鑰；更新登入由你本人完成 Microsoft SSO。</p></div>
+              <div class="v2-safety-row"><span class="n">iii.</span><h3>課件短時授權</h3><p>120 秒、一次性、單一檔案。Agent 自行下載，不會接觸學校 Cookie。</p></div>
+            </div>
+            <div class="v2-safety-foot"><a class="quiet-link" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">閱讀安全模型與資料流 <span aria-hidden="true">↗</span></a><span>透明說明：查詢結果仍會送到你選用的 AI 服務商。</span></div>
+          </div>
+          <figure class="v2-safety-art" data-reveal><img src="assets/images/vault.webp" alt="深色靜物插畫：小型啞光保險箱、赤陶色鑰匙與磨砂盾牌"></figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="v2-version" aria-label="專案版本"><div class="container"><div class="v2-version-left"><small>持續更新</small><strong>v0.6.2</strong><span>38 個工具 · 5 個校園來源 · MIT License</span></div><a class="quiet-link" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">查看更新記錄 <span aria-hidden="true">↗</span></a></div></section>
+
+    <section class="v2-install" id="install">
+      <div class="container">
+        <div class="v2-install-grid">
+          <div class="v2-install-copy" data-reveal><span class="v2-tag">開始使用</span><h2>把下一個問題，<br>交給你的 Agent。</h2><p>複製安裝 Prompt，交給 Codex、Claude Desktop 或 Cursor。安裝完成後，登入由你本人在本機完成。</p><div class="v2-install-links"><a class="quiet-link" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP" target="_blank" rel="noopener noreferrer">在 GitHub 查看原始碼 <span aria-hidden="true">↗</span></a><a class="quiet-link" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP#quickstart" target="_blank" rel="noopener noreferrer">安裝與 CLI 文件 <span aria-hidden="true">↗</span></a></div></div>
+          <div class="prompt-card" data-reveal>
+            <div class="prompt-head"><span>安裝 Prompt</span><button class="copy-button" type="button" data-copy="install-prompt"><span data-copy-label>複製全文</span><span aria-hidden="true">↗</span></button></div>
+            <pre id="install-prompt">幫我安裝並接入 CityU-Tronclass-MCP（澳門城市大學 TronClass 與 URP 校園 MCP）：https://github.com/lychee61670-max/CityU-Tronclass-MCP
+1. 複製專案並建立 Python &gt;= 3.11 虛擬環境，執行 `pip install -e .`。
+2. 先執行 `cityu-tronclass-mcp calendar list` 驗證免登入公開校曆查詢是否正常。
+3. 使用 `cityu-tronclass-mcp connect &lt;我的客戶端名稱&gt;` 產生或寫入 MCP 設定（`claude-desktop` / `cursor` / `codex` 支援 `--apply`，其餘輸出片段），並保留我原有的其他 MCP 設定。
+4. 不要向我索取學號、密碼或 Cookie；安裝完成後，告訴我如何在本機終端執行 `cityu-tronclass-mcp login-browser` 完成微軟統一身份認證登入。</pre>
+            <div class="prompt-foot">來源：專案 install-prompt.txt。請只交給信任的 Agent 執行，不要在其中加入學號、密碼或 Cookie。</div>
+          </div>
+        </div>
+        <div class="v2-mini-steps" data-reveal>
+          <div class="v2-mini-step"><span>1</span><h3>複製安裝 Prompt</h3><p>已包含安裝、客戶端配置與保留既有 MCP 設定的步驟。</p></div>
+          <div class="v2-mini-step"><span>2</span><h3>交給你的 Agent</h3><p>沿用你目前的 Claude、Codex、Cursor 或任何 MCP 客戶端。</p></div>
+          <div class="v2-mini-step"><span>3</span><h3>本人完成登入</h3><p>在終端執行 <code>login-browser</code>，以 Microsoft SSO 驗證，憑據不經過 Agent。</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="v2-faq" id="faq">
+      <div class="container">
+        <div class="v2-faq-grid">
+          <aside data-reveal><span class="v2-tag">開始之前</span><h2>開始前，還有幾個問題。</h2></aside>
+          <div class="faq-list" data-single-details data-reveal>
+            <details class="faq-item"><summary><span>它會替我交作業、簽到或選課嗎？</span><span class="faq-plus" aria-hidden="true"></span></summary><div class="faq-answer">不會。對 TronClass 與 URP 的自動化介面全部<strong>唯讀</strong>：不交作業、不選退課、不雷達點名、不繳費、不上傳，也不修改個人資料。</div></details>
+            <details class="faq-item"><summary><span>密碼與 Cookie 會交給 Agent 嗎？</span><span class="faq-plus" aria-hidden="true"></span></summary><div class="faq-answer">不會。登入在本機完成，學校會話以 Fernet 加密並優先將金鑰存進 OS Keyring。MCP 工具不接受或回傳密碼、Cookie 與 Session Token。<strong>但課表、成績等查詢結果，仍會送到你選用的 AI 服務商。</strong></div></details>
+            <details class="faq-item"><summary><span>長效登入是否等於永遠不用再登入？</span><span class="faq-plus" aria-hidden="true"></span></summary><div class="faq-answer">不是。專用持久化瀏覽器配置會記住 Microsoft／CityU SSO，減少重複驗證；但校方撤銷會話、要求重驗 MFA 或 SSO 過期時，仍需由你本人重新執行 <code>login-browser</code>。</div></details>
+            <details class="faq-item"><summary><span>這是澳門城市大學的官方服務嗎？</span><span class="faq-plus" aria-hidden="true"></span></summary><div class="faq-answer">不是。這是一個個人開源學習與效率工具，與澳門城市大學及 TronClass 廠商沒有官方隸屬關係，採用 MIT License。請只用於個人合法學習與日程整理。</div></details>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="v2-footer">
+    <div class="container">
+      <div class="v2-footer-top"><h2>把時間，留給<br><em>真正想做的事。</em></h2><div class="v2-footer-cta"><p>少來回切換幾個入口，多留一點注意力給課堂、閱讀與生活。</p><a class="btn btn-dark" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP" target="_blank" rel="noopener noreferrer">從 GitHub 開始 <span class="arr" aria-hidden="true">↗</span></a></div></div>
+      <div class="v2-footer-mid"><a class="brand" href="#top"><span class="brand-mark" aria-hidden="true"></span><span>CityU–Tronclass–MCP</span></a><nav class="v2-footer-links" aria-label="頁尾連結"><a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP" target="_blank" rel="noopener noreferrer">GitHub ↗</a><a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/README.md" target="_blank" rel="noopener noreferrer">文件 ↗</a><a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">安全模型 ↗</a><a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/releases" target="_blank" rel="noopener noreferrer">Releases ↗</a><a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License ↗</a></nav></div>
+      <div class="v2-footer-bottom"><p>獨立開源專案，非澳門城市大學官方服務。校名、產品名與商標屬各自權利人所有；請依學校規範與教師下載權限使用。</p><span>© <span data-year>2026</span> CityU-Tronclass-MCP</span></div>
+    </div>
+  </footer>
+  <nav class="version-switch" aria-label="首頁方案切換"><a class="compare" href="index.html">比較</a><a href="v1.html">V1</a><a href="v2.html" class="is-active" aria-current="page">V2</a><a href="v3.html">V3</a></nav>
+  <div class="toast" role="status" aria-live="polite"></div>
+  <script src="assets/site.js"></script>
+</body>
+</html>

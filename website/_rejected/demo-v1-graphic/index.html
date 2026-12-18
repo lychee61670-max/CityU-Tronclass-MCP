@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="CityU-Tronclass-MCP 網站視覺方向提案：蘇黎世網格、夜間儀器、紙本索引三種首頁 Demo。">
+  <title>三個方向，同一份事實 — CityU-Tronclass-MCP 網站提案</title>
+  <style>
+    @font-face{font-family:'Inter Tight';src:url('assets/fonts/InterTight-Variable.woff2') format('woff2');font-weight:400 700;font-style:normal;font-display:swap}
+    @font-face{font-family:'IBM Plex Mono';src:url('assets/fonts/IBM-PlexMono-Regular.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+    @font-face{font-family:'IBM Plex Mono';src:url('assets/fonts/IBM-PlexMono-Medium.woff2') format('woff2');font-weight:500;font-style:normal;font-display:swap}
+    :root{
+      --bg:#ebe7de;
+      --paper:#f7f4ed;
+      --ink:#171815;
+      --muted:#6b6961;
+      --line:rgba(23,24,21,.18);
+      --accent:#c24a32;
+      --sans:'Inter Tight','Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif;
+      --serif:'Noto Serif SC','Songti SC','STSong',serif;
+      --mono:'IBM Plex Mono',Consolas,monospace;
+    }
+    *{box-sizing:border-box}
+    html{scroll-behavior:smooth}
+    body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:16px;line-height:1.65;-webkit-font-smoothing:antialiased;background-image:radial-gradient(circle at 1px 1px,rgba(23,24,21,.06) .55px,transparent .7px);background-size:7px 7px}
+    a{color:inherit;text-decoration:none}
+    img{display:block;max-width:100%}
+    h1,h2,h3,p,ol{margin:0}
+    ol{padding:0;list-style:none}
+    :focus-visible{outline:3px solid var(--accent);outline-offset:4px}
+    .skip-link{position:fixed;left:16px;top:-100px;z-index:100;background:var(--ink);color:var(--paper);padding:10px 16px}
+    .skip-link:focus{top:12px}
+    .container{width:min(1380px,calc(100% - 64px));margin-inline:auto}
+    .topline{height:5px;background:linear-gradient(90deg,#e03c49 0 19%,#ef8f3f 19% 37%,#d5ca55 37% 55%,#4e9d8a 55% 74%,#4765c4 74% 100%)}
+    .microbar{border-bottom:1px solid var(--line)}
+    .microbar .container{min-height:36px;display:flex;align-items:center;justify-content:space-between;gap:20px;font-family:var(--mono);font-size:9px;letter-spacing:.07em;color:var(--muted);text-transform:uppercase}
+    .microbar b{color:var(--ink);font-weight:500}
+    .hero{padding:74px 0 62px}
+    .hero-grid{display:grid;grid-template-columns:minmax(0,8fr) minmax(280px,4fr);gap:64px;align-items:end}
+    .kicker{display:inline-flex;align-items:center;gap:10px;font-family:var(--mono);font-size:10px;letter-spacing:.08em;color:var(--muted);text-transform:uppercase;margin-bottom:24px}
+    .kicker::before{content:"";width:29px;height:1px;background:var(--accent)}
+    h1{font-size:clamp(3.6rem,7.2vw,7rem);line-height:1.01;letter-spacing:-.065em;font-weight:650}
+    h1 em{font-family:var(--serif);font-style:normal;font-weight:600;color:var(--accent);letter-spacing:-.055em}
+    .hero-side{border-left:1px solid var(--line);padding-left:28px}
+    .hero-side p{font-size:15px;line-height:1.82;color:#4d4d46;margin-bottom:23px}
+    .hero-meta{display:flex;flex-wrap:wrap;gap:8px}
+    .hero-meta span{font-family:var(--mono);font-size:8px;letter-spacing:.04em;border:1px solid var(--line);padding:6px 8px;text-transform:uppercase}
+    .order{border-top:1px solid var(--line-strong);border-bottom:1px solid var(--line);padding:18px 0;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+    .order strong{font-family:var(--mono);font-size:9px;letter-spacing:.06em;color:var(--accent);font-weight:500;text-transform:uppercase;white-space:nowrap}
+    .order ol{display:flex;flex-wrap:wrap;gap:7px 0;font-size:11px;color:var(--muted)}
+    .order li{display:inline-flex;align-items:center;gap:8px}
+    .order li:not(:last-child)::after{content:"→";margin:0 8px;color:#9b978e;font-family:var(--mono)}
+    .variants{padding:58px 0 86px}
+    .variants-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:24px;align-items:start}
+    .variant{background:var(--paper);border:1px solid var(--ink);display:flex;flex-direction:column;min-width:0;box-shadow:6px 6px 0 rgba(23,24,21,.12)}
+    .variant-preview{display:block;aspect-ratio:16/10.5;overflow:hidden;border-bottom:1px solid var(--ink);background:#ddd;position:relative}
+    .variant-preview img{width:100%;height:100%;object-fit:cover;object-position:top center;transition:transform .55s cubic-bezier(.2,.7,.2,1)}
+    .variant-preview:hover img{transform:scale(1.025)}
+    .variant-label{position:absolute;left:13px;top:13px;background:var(--paper);border:1px solid var(--ink);font-family:var(--mono);font-size:8px;letter-spacing:.06em;padding:5px 7px;text-transform:uppercase}
+    .variant-body{padding:24px 24px 23px;display:flex;flex-direction:column;flex:1}
+    .variant-top{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:17px;font-family:var(--mono);font-size:8px;letter-spacing:.06em;color:var(--muted);text-transform:uppercase}
+    .variant-top b{color:var(--accent);font-weight:500}
+    .variant h2{font-family:var(--serif);font-size:32px;line-height:1.18;letter-spacing:-.04em;font-weight:600;margin-bottom:12px}
+    .variant-desc{font-size:13px;line-height:1.8;color:var(--muted);margin-bottom:22px;min-height:70px}
+    .swatches{display:flex;gap:6px;margin-bottom:17px}
+    .swatches span{width:17px;height:17px;border:1px solid rgba(23,24,21,.28)}
+    .variant-tags{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:24px}
+    .variant-tags span{font-family:var(--mono);font-size:7px;letter-spacing:.04em;border:1px solid var(--line);padding:4px 6px;text-transform:uppercase}
+    .variant-actions{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:16px;border-top:1px solid var(--line)}
+    .variant-actions a{font-size:12px;font-weight:600;border-bottom:1px solid currentColor;padding-bottom:2px;transition:color .2s}
+    .variant-actions a:hover{color:var(--accent)}
+    .variant-actions .open{display:inline-flex;align-items:center;gap:8px;border:0;background:var(--ink);color:var(--paper);padding:9px 11px;transition:background .2s}
+    .variant-actions .open:hover{background:var(--accent);color:#fff}
+    .recommend{padding:15px 17px;background:#e3ded3;border-top:1px solid var(--line);font-size:11px;line-height:1.65;color:#505047}
+    .recommend b{color:var(--ink);font-weight:600}
+    .notes{border-top:1px solid var(--line);padding:62px 0 82px}
+    .notes-head{display:flex;align-items:end;justify-content:space-between;gap:30px;margin-bottom:37px}
+    .notes-head h2{font-size:clamp(2rem,3.5vw,3.4rem);line-height:1.08;letter-spacing:-.05em;font-weight:600}
+    .notes-head a{font-size:12px;font-weight:600;border-bottom:1px solid var(--ink);padding-bottom:3px}
+    .notes-grid{display:grid;grid-template-columns:1fr 1fr 1.1fr;gap:1px;background:var(--line);border:1px solid var(--line)}
+    .note{background:var(--bg);padding:25px 25px 27px}
+    .note small{display:block;font-family:var(--mono);font-size:8px;letter-spacing:.06em;color:var(--accent);margin-bottom:25px;text-transform:uppercase}
+    .note h3{font-size:19px;line-height:1.3;letter-spacing:-.025em;margin-bottom:15px}
+    .note ul{display:flex;flex-direction:column;gap:9px}
+    .note li{padding-left:14px;position:relative;font-size:12px;line-height:1.72;color:var(--muted)}
+    .note li::before{content:"";position:absolute;left:0;top:8px;width:5px;height:5px;background:var(--ink)}
+    .note a{color:var(--ink);border-bottom:1px solid var(--line-strong)}
+    .footer{border-top:1px solid var(--line);padding:24px 0 27px}
+    .footer .container{display:flex;align-items:center;justify-content:space-between;gap:24px;flex-wrap:wrap;font-family:var(--mono);font-size:8px;letter-spacing:.05em;color:var(--muted);text-transform:uppercase}
+    .footer a:hover{color:var(--accent)}
+    @media (max-width:1050px){
+      .hero-grid{grid-template-columns:1fr;gap:30px}
+      .hero-side{border-left:0;border-top:1px solid var(--line);padding:23px 0 0;max-width:680px}
+      .variants-grid{grid-template-columns:1fr;gap:34px}
+      .variant{display:grid;grid-template-columns:1.12fr .88fr}
+      .variant-preview{height:100%;aspect-ratio:auto;min-height:440px;border-bottom:0;border-right:1px solid var(--ink)}
+      .variant-desc{min-height:0}
+      .notes-grid{grid-template-columns:1fr 1fr}
+      .note:last-child{grid-column:1/-1}
+    }
+    @media (max-width:700px){
+      .container{width:calc(100% - 32px)}
+      .microbar .container{justify-content:flex-start}
+      .microbar span:nth-child(2){display:none}
+      .hero{padding:52px 0 44px}
+      h1{font-size:clamp(3.1rem,14.4vw,4.6rem)}
+      .hero-side p{font-size:14px}
+      .order{padding:15px 0}
+      .variants{padding:40px 0 61px}
+      .variant{display:flex;box-shadow:5px 5px 0 rgba(23,24,21,.12)}
+      .variant-preview{aspect-ratio:16/11;min-height:0;border-right:0;border-bottom:1px solid var(--ink)}
+      .variant-body{padding:21px 19px 20px}
+      .variant h2{font-size:29px}
+      .notes{padding:47px 0 59px}
+      .notes-head{flex-direction:column;align-items:flex-start}
+      .notes-grid{grid-template-columns:1fr}
+      .note:last-child{grid-column:auto}
+      .note{padding:22px 19px 24px}
+      .footer .container{flex-direction:column;align-items:flex-start;gap:7px}
+    }
+    @media (prefers-reduced-motion:reduce){
+      html{scroll-behavior:auto}
+      *,*::before,*::after{transition:none!important}
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#variants">跳到三個 Demo</a>
+  <div class="topline" aria-hidden="true"></div>
+  <div class="microbar">
+    <div class="container">
+      <span><b>CityU–Tronclass–MCP</b> / Website directions</span>
+      <span>Concept review · 2026.12 · Not final production</span>
+    </div>
+  </div>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <div>
+            <div class="kicker">Three directions / One set of verified facts</div>
+            <h1>三個方向，<br><em>同一份事實。</em></h1>
+          </div>
+          <div class="hero-side">
+            <p>先只做首頁敘事骨架，不展開整站。三份 Demo 共用同一份內容、同一條參考順序，但以完全不同的視覺語言呈現。先選方向，再決定是否進入完整製作。</p>
+            <div class="hero-meta"><span>3 complete home demos</span><span>Desktop + mobile</span><span>v0.6.2 facts</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="order" aria-label="三份 Demo 共用的敘事順序">
+      <div class="container" style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">
+        <strong>Shared narrative order</strong>
+        <ol>
+          <li>Hero</li><li>Ask once</li><li>Scenes</li><li>How it works</li><li>Local boundary</li><li>Principles</li><li>Progress</li><li>Install prompt</li><li>FAQ</li><li>Footer</li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="variants" id="variants">
+      <div class="container">
+        <div class="variants-grid">
+          <article class="variant">
+            <a class="variant-preview" href="style-a.html" aria-label="打開風格 A：蘇黎世網格">
+              <img src="assets/previews/style-a-desktop.png" alt="風格 A 蘇黎世網格首頁預覽">
+              <span class="variant-label">Direction A / Desktop</span>
+            </a>
+            <div class="variant-body">
+              <div class="variant-top"><b>A / 01</b><span>Paper · Ink · Signal Red</span></div>
+              <h2>蘇黎世網格</h2>
+              <p class="variant-desc">最接近國際主義平面設計：嚴格 12 欄網格、無襯線大字、訊號紅與硬邊界。像一張資訊清楚、立場明確的校園海報。</p>
+              <div class="swatches" aria-label="色票：紙白、墨黑、訊號紅"><span style="background:#f1eee6"></span><span style="background:#11110f"></span><span style="background:#e43725"></span></div>
+              <div class="variant-tags"><span>Swiss / International</span><span>Hard grid</span><span>Bold sans</span><span>Editorial rules</span></div>
+              <div class="variant-actions"><a href="style-a.html">看設計說明</a><a class="open" href="style-a.html">打開完整 Demo <span aria-hidden="true">↗</span></a></div>
+            </div>
+            <div class="recommend"><b>如果你想要：</b>最克制、最像設計院校海報、辨識度最高，選 A。</div>
+          </article>
+
+          <article class="variant">
+            <a class="variant-preview" href="style-b.html" aria-label="打開風格 B：夜間儀器">
+              <img src="assets/previews/style-b-desktop.png" alt="風格 B 夜間儀器首頁預覽">
+              <span class="variant-label">Direction B / Desktop</span>
+            </a>
+            <div class="variant-body">
+              <div class="variant-top"><b>B / 02</b><span>Obsidian · Bone · Acid Lime</span></div>
+              <h2>夜間儀器</h2>
+              <p class="variant-desc">冷靜的開發者工具氣質：深色介面、精密系統圖、終端式查詢面板，以及一段反白的安全邊界。最有產品感與工程可信度。</p>
+              <div class="swatches" aria-label="色票：曜黑、骨白、酸性青檸"><span style="background:#090a0c"></span><span style="background:#f2f0e8"></span><span style="background:#d8ff52"></span></div>
+              <div class="variant-tags"><span>Dark instrument</span><span>System map</span><span>Console UI</span><span>High contrast</span></div>
+              <div class="variant-actions"><a href="style-b.html">看設計說明</a><a class="open" href="style-b.html">打開完整 Demo <span aria-hidden="true">↗</span></a></div>
+            </div>
+            <div class="recommend"><b>如果你想要：</b>最像現代開發者產品、最適合 GitHub 技術受眾，選 B。</div>
+          </article>
+
+          <article class="variant">
+            <a class="variant-preview" href="style-c.html" aria-label="打開風格 C：紙本索引">
+              <img src="assets/previews/style-c-desktop.png" alt="風格 C 紙本索引首頁預覽">
+              <span class="variant-label">Direction C / Desktop</span>
+            </a>
+            <div class="variant-body">
+              <div class="variant-top"><b>C / 03</b><span>Cream · Pine · Terracotta</span></div>
+              <h2>紙本索引</h2>
+              <p class="variant-desc">瑞士編輯設計遇上獨立雜誌：宋體標題、檔案索引卡、印刷燙色、細線與深松綠。最有人情味，也最像一份關於校園生活的刊物。</p>
+              <div class="swatches" aria-label="色票：暖紙、深松綠、赤陶"><span style="background:#f1ece2"></span><span style="background:#1d4138"></span><span style="background:#ad482f"></span><span style="background:#efbe85"></span></div>
+              <div class="variant-tags"><span>Editorial print</span><span>Serif display</span><span>Index cards</span><span>Warm paper</span></div>
+              <div class="variant-actions"><a href="style-c.html">看設計說明</a><a class="open" href="style-c.html">打開完整 Demo <span aria-hidden="true">↗</span></a></div>
+            </div>
+            <div class="recommend"><b>如果你想要：</b>最有溫度、最像獨立雜誌、適合學生讀者，選 C。</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="notes">
+      <div class="container">
+        <div class="notes-head">
+          <h2>這一輪做了什麼，<br>還沒做什麼。</h2>
+          <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP" target="_blank" rel="noopener noreferrer">對照 GitHub 專案 ↗</a>
+        </div>
+        <div class="notes-grid">
+          <article class="note">
+            <small>01 / Built for review</small>
+            <h3>三份可操作的首頁 Demo</h3>
+            <ul>
+              <li>共用 10 段敘事順序，但三套版式、字體、配色與元件語言完全不同。</li>
+              <li>支援桌面與手機；包含三個可切換查詢示例、可複製 Prompt、可展開 FAQ 與捲動回饋。</li>
+              <li>所有敘事規格都來自目前 repo 與 CHANGELOG，沒有虛構使用者數、stars 或 commit 數。</li>
+              <li>字體與圖片全部本地化，可直接離線開啟。</li>
+            </ul>
+          </article>
+          <article class="note">
+            <small>02 / Content source</small>
+            <h3>目前的事實基準</h3>
+            <ul>
+              <li><b>v0.6.2</b>、MIT、Python 3.11+、38 個 MCP 工具、5 個校園來源。</li>
+              <li>校方端唯讀；本機 Fernet 加密會話、金鑰優先 OS Keyring。</li>
+              <li>課件下載採 120 秒一次性 URL，領取時重新校驗 allow_download。</li>
+              <li>文案暫以專案原有的繁體中文為主，正式版可再決定繁／簡或雙語策略。</li>
+            </ul>
+          </article>
+          <article class="note">
+            <small>03 / Not built yet</small>
+            <h3>等你選完方向再做</h3>
+            <ul>
+              <li>選定一個方向後，再打磨完整文案、資訊架構與所有分頁（工具目錄、安全模型、文件指南等）。</li>
+              <li>正式站可接入 GitHub Releases／CHANGELOG 或 commit 活躍度，而不是在 Demo 放靜態假數據。</li>
+              <li>部署、網域、SEO／OG、favicon、無障礙與跨瀏覽器實測。</li>
+              <li>這一輪沒有修改原有 MCP 程式或 README，只新增本目錄的網站提案。</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container">
+      <span>CityU-Tronclass-MCP — Website direction review / 2026.12</span>
+      <span>Independent open-source project · Not affiliated with City University of Macau</span>
+    </div>
+  </footer>
+</body>
+</html>

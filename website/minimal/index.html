@@ -1,0 +1,857 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="CityU-Tronclass-MCP 把 TronClass、URP、圖書館、教務處與官方校曆接入你的 AI Agent。登入留在本機，校方端始終唯讀。">
+  <meta name="theme-color" content="#f7f6f2">
+  <title>CityU-Tronclass-MCP — 直接問你的 Agent。</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23181916'/%3E%3Ccircle cx='16' cy='16' r='4.2' fill='%23e35b36'/%3E%3C/svg%3E">
+  <script>document.documentElement.classList.add('js');</script>
+  <style>
+    @font-face{font-family:'Inter';src:url('assets/fonts/Inter-Variable.woff2') format('woff2');font-weight:400 650;font-style:normal;font-display:swap}
+    @font-face{font-family:'Instrument Serif';src:url('assets/fonts/InstrumentSerif-Regular.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+    @font-face{font-family:'Instrument Serif';src:url('assets/fonts/InstrumentSerif-Italic.woff2') format('woff2');font-weight:400;font-style:italic;font-display:swap}
+
+    :root{
+      --bg:#f7f6f2;
+      --bg-soft:#efede7;
+      --surface:#ffffff;
+      --ink:#191a17;
+      --ink-soft:#393a35;
+      --muted:#6e6e66;
+      --muted-light:#96968d;
+      --line:rgba(25,26,23,.13);
+      --line-soft:rgba(25,26,23,.075);
+      --accent:#e35b36;
+      --accent-soft:#fbf0eb;
+      --sage:#557b5c;
+      --dark:#12130f;
+      --cream:#f4f1e9;
+      --cream-muted:rgba(244,241,233,.62);
+      --sans:'Inter','Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif;
+      --serif:'Noto Serif SC','Songti SC','STSong','SimSun',serif;
+      --latin:'Instrument Serif',Georgia,'Times New Roman',serif;
+      --container:1220px;
+      --pad:24px;
+    }
+    *{box-sizing:border-box}
+    html{scroll-behavior:smooth;scroll-padding-top:86px}
+    body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:16px;line-height:1.65;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+    body::selection{background:#f1c8ba;color:var(--ink)}
+    a{color:inherit;text-decoration:none}
+    button{font:inherit;color:inherit}
+    svg{display:block}
+    h1,h2,h3,p,pre,figure{margin:0}
+    :focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+    .skip-link{position:fixed;left:16px;top:-80px;z-index:200;background:var(--ink);color:var(--cream);padding:10px 15px;border-radius:8px;font-size:13px}
+    .skip-link:focus{top:12px}
+    .container{width:min(var(--container),calc(100% - var(--pad)*2));margin-inline:auto}
+    .quiet-link{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:500;color:var(--ink-soft);border-bottom:1px solid rgba(25,26,23,.26);padding-bottom:2px;transition:color .2s,border-color .2s,gap .2s}
+    .quiet-link:hover{color:var(--accent);border-color:var(--accent);gap:10px}
+
+    /* Navigation */
+    .site-header{position:sticky;top:0;z-index:50;background:rgba(247,246,242,.88);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-bottom:1px solid transparent;transition:border-color .25s,background .25s}
+    .site-header.is-scrolled{border-bottom-color:var(--line-soft);background:rgba(247,246,242,.94)}
+    .nav{min-height:68px;display:flex;align-items:center;justify-content:space-between;gap:24px}
+    .brand{display:inline-flex;align-items:center;gap:10px;font-size:15px;font-weight:580;letter-spacing:-.02em;white-space:nowrap}
+    .brand-mark{position:relative;width:19px;height:19px;border-radius:6px;background:var(--ink);flex:none}
+    .brand-mark::after{content:"";position:absolute;left:50%;top:50%;width:6px;height:6px;border-radius:50%;background:var(--accent);transform:translate(-50%,-50%)}
+    .nav-links{display:flex;align-items:center;gap:30px;margin-left:auto}
+    .nav-links a{font-size:13px;color:#55564f;transition:color .2s}
+    .nav-links a:hover{color:var(--ink)}
+    .nav-actions{display:flex;align-items:center;gap:20px}
+    .github-link{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:#55564f;transition:color .2s}
+    .github-link:hover{color:var(--ink)}
+    .github-link svg{width:16px;height:16px;fill:currentColor}
+    .btn{display:inline-flex;align-items:center;justify-content:center;gap:9px;height:44px;padding:0 19px;border-radius:999px;border:1px solid transparent;font-size:13px;font-weight:530;line-height:1;white-space:nowrap;cursor:pointer;transition:transform .2s,box-shadow .2s,background .2s,border-color .2s,color .2s}
+    .btn-dark{color:#faf8f2;background:linear-gradient(180deg,#282924 0%,#171813 100%);border-color:#11120f;box-shadow:0 8px 20px rgba(21,22,18,.16),inset 0 1px 0 rgba(255,255,255,.13)}
+    .btn-dark:hover{transform:translateY(-1px);box-shadow:0 11px 25px rgba(21,22,18,.2),inset 0 1px 0 rgba(255,255,255,.15)}
+    .nav .btn{height:37px;padding:0 15px;font-size:12px}
+    .btn .arr{font-family:var(--sans);font-size:14px;line-height:1}
+
+    /* Hero */
+    .hero{padding:84px 0 50px;position:relative;overflow:hidden}
+    .hero,.hero *{-webkit-user-select:none;user-select:none}
+    .hero::before{content:"";position:absolute;left:50%;top:-350px;width:1000px;height:680px;transform:translateX(-50%);background:radial-gradient(closest-side,rgba(255,255,255,.92),transparent 78%);pointer-events:none}
+    .hero-copy{max-width:1020px;margin:0 auto;text-align:center;position:relative;z-index:1}
+    .hero h1{font-family:var(--serif);font-size:clamp(3.2rem,5.55vw,5rem);line-height:1.18;letter-spacing:-.045em;font-weight:500;color:var(--ink);text-wrap:balance}
+    .hero h1 span{display:block}
+    .hero h1 em{font-family:var(--latin);font-style:italic;font-weight:400;font-size:1.1em;letter-spacing:-.02em;line-height:.9;margin-left:.04em}
+    .hero-sub{max-width:650px;margin:25px auto 0;font-size:17px;line-height:1.78;color:var(--muted);letter-spacing:-.008em;text-wrap:balance}
+    .hero-actions{display:flex;align-items:center;justify-content:center;gap:12px 24px;margin-top:30px}
+    .hero-actions .btn{height:48px;padding:0 23px;font-size:13.5px}
+    .hero-note{margin-top:17px;font-size:11.5px;color:var(--muted-light);letter-spacing:.01em}
+
+    /* Claude web interface inside a browser window */
+    .stage{position:relative;max-width:1240px;height:638px;margin:58px auto 0;border-radius:28px;overflow:hidden;isolation:isolate;background:linear-gradient(145deg,#ecebe6 0%,#e6e4de 100%);border:1px solid rgba(25,26,23,.06)}
+    .stage::before{content:"";position:absolute;z-index:-2;width:680px;height:680px;border-radius:50%;left:-200px;top:-350px;background:radial-gradient(circle,rgba(187,211,245,.94) 0%,rgba(211,225,244,.32) 47%,transparent 71%);filter:blur(8px)}
+    .stage::after{content:"";position:absolute;z-index:-2;width:700px;height:560px;border-radius:50%;right:-170px;top:-160px;background:radial-gradient(circle,rgba(246,215,194,.91) 0%,rgba(246,215,194,.24) 49%,transparent 72%);filter:blur(9px)}
+    .stage-orb{position:absolute;z-index:-2;width:600px;height:450px;border-radius:50%;right:130px;bottom:-360px;background:radial-gradient(circle,rgba(201,221,201,.9) 0%,rgba(201,221,201,.16) 55%,transparent 73%);filter:blur(10px)}
+
+    .claude-frame{position:absolute;z-index:2;left:50%;top:34px;transform:translateX(-50%);width:min(930px,calc(100% - 150px));height:562px;overflow:hidden;text-align:left;background:#fbfaf7;border:1px solid rgba(25,26,23,.14);border-radius:15px;box-shadow:0 34px 78px rgba(31,31,24,.16),0 4px 12px rgba(31,31,24,.06)}
+    .browser-bar{height:38px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:0 14px;background:#efeee9;border-bottom:1px solid #dedbd4}
+    .browser-dots{display:flex;gap:6px;justify-self:start}
+    .browser-dots i{display:block;width:7px;height:7px;border-radius:50%;background:#e5a69b}
+    .browser-dots i:nth-child(2){background:#e6cb8b}
+    .browser-dots i:nth-child(3){background:#9fc4a4}
+    .address{justify-self:center;width:min(320px,100%);height:24px;border-radius:7px;background:#e4e2dc;display:flex;align-items:center;justify-content:center;gap:6px;font-size:10px;color:#66655e;letter-spacing:.01em}
+    .address .ico{width:10px;height:10px}
+    .browser-actions{justify-self:end;display:flex;align-items:center;gap:10px;color:#88877f}
+    .browser-actions .ico{width:13px;height:13px}
+
+    .claude-ui{height:calc(100% - 38px);display:grid;grid-template-columns:226px minmax(0,1fr);min-height:0;background:#fbfaf7;font-family:var(--sans)}
+    .ico{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;flex:none}
+    .claude-star{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:2.15;stroke-linecap:round;color:#d97757;flex:none}
+    .claude-sidebar{padding:12px 11px 10px;background:#f4f3ee;border-right:1px solid #e7e4dd;display:flex;flex-direction:column;min-height:0;color:#3f403b}
+    .claude-brand-row{display:flex;align-items:center;justify-content:space-between;padding:1px 5px 9px 8px}
+    .claude-wordmark{font-family:var(--latin);font-size:28px;line-height:1;letter-spacing:-.025em;color:#242521;font-weight:400}
+    .side-icon-btn{width:25px;height:25px;display:grid;place-items:center;color:#75746d}
+    .side-icon-btn .ico{width:15px;height:15px}
+    .side-primary{display:flex;flex-direction:column;gap:2px;margin-bottom:9px}
+    .side-item{height:31px;display:flex;align-items:center;gap:9px;padding:0 9px;border-radius:8px;font-size:12px;color:#464740;white-space:nowrap}
+    .side-item .ico{width:15px;height:15px;color:#686861}
+    .side-item.new{background:#ebe9e3;color:#2e2f2a}
+    .side-divider{height:1px;background:#e4e1da;margin:0 5px 9px}
+    .side-group{display:flex;flex-direction:column;gap:1px}
+    .side-label{padding:11px 9px 5px;font-size:10.5px;line-height:1.3;color:#8c8b83;font-weight:450}
+    .recents{display:flex;flex-direction:column;gap:2px}
+    .recent-tab{appearance:none;border:0;background:transparent;width:100%;height:29px;padding:0 8px 0 9px;border-radius:7px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;color:#585952;text-align:left;cursor:pointer;transition:background .15s,color .15s}
+    .recent-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .recent-more{font-size:14px;line-height:1;color:#7c7b74;letter-spacing:1px;opacity:0}
+    .recent-tab:hover{background:#eceae4}
+    .recent-tab[aria-selected="true"]{background:#e8e6e0;color:#252621;font-weight:500}
+    .recent-tab[aria-selected="true"] .recent-more{opacity:1}
+    .side-account{margin-top:auto;padding:9px 7px 0;border-top:1px solid #e2dfd8;display:flex;align-items:center;gap:8px;font-size:11px;color:#4c4d47}
+    .account-avatar{width:23px;height:23px;border-radius:50%;background:#c86449;color:#fff;display:grid;place-items:center;font-size:10px;font-weight:600;flex:none}
+    .side-account .chev{margin-left:auto;width:11px;height:11px;color:#898880}
+
+    .claude-main{position:relative;min-width:0;min-height:0;display:flex;flex-direction:column;background:#fbfaf7}
+    .conv-topbar{height:46px;flex:none;display:flex;align-items:center;gap:6px;padding:0 22px;border-bottom:1px solid rgba(231,228,221,.62);color:#7d7c74}
+    .mobile-menu{display:none}
+    .conv-title{font-size:12.5px;line-height:1.4;font-weight:520;letter-spacing:-.005em;color:#33342f;white-space:nowrap}
+    .conv-topbar > .ico,.conv-topbar .mobile-menu .ico{width:12px;height:12px;color:#8b8a82}
+    .conv-spacer{flex:1}
+    .conv-share{display:inline-flex;align-items:center;gap:6px;font-size:10.5px;color:#7b7a72}
+    .conv-share .ico{width:13px;height:13px}
+    .conv-scroll{position:relative;flex:1;min-height:0;overflow:hidden}
+    .claude-turn{position:absolute;inset:0;padding:15px 31px 130px;overflow:hidden}
+    .claude-turn[hidden]{display:none}
+    .claude-inner{width:min(640px,100%);height:100%;margin:0 auto;display:flex;flex-direction:column;gap:15px}
+    .user-msg{align-self:flex-end;max-width:84%;padding:10px 14px;border-radius:16px;background:#efede8;color:#2b2c27;font-size:13px;line-height:1.55}
+    .claude-reply{display:flex;flex-direction:column;gap:10px;min-width:0}
+    .tool-use{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:10.5px;line-height:1.45;color:#7d7c74}
+    .tool-use .star-mini{width:13px;height:13px}
+    .tool-chip{padding:2px 6px;border:1px solid #e5e2db;border-radius:5px;background:#f2f0ea;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:9.5px;color:#65655e}
+    .tool-ok{color:#66806b;font-size:10px}
+    .claude-reply p{margin:0;font-family:var(--serif);font-size:16px;line-height:1.74;letter-spacing:-.012em;color:#2f302b}
+    .claude-reply p code{padding:1px 4px;border-radius:4px;background:#efede7;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.82em;color:#55554f}
+    .md-table{width:100%;border-collapse:collapse;table-layout:auto;margin-top:1px;font-family:var(--serif)}
+    .md-table th{padding:0 8px 7px 0;border-bottom:1px solid #dedbd4;font-family:var(--sans);font-size:10px;line-height:1.5;font-weight:500;color:#898880;text-align:left;white-space:nowrap}
+    .md-table td{padding:9px 8px 9px 0;border-bottom:1px solid #eeebe5;font-size:12.5px;line-height:1.55;color:#393a34;vertical-align:top}
+    .md-table th:last-child,.md-table td:last-child{padding-right:0}
+    .md-table .num{font-family:var(--sans);font-size:10.5px;line-height:1.8;font-variant-numeric:tabular-nums;color:#6f6f67;white-space:nowrap}
+    .md-table .em{font-weight:500;color:#272823}
+    .md-table .muted{font-family:var(--sans);font-size:11px;color:#7d7c74;white-space:nowrap}
+    .md-file{display:inline-flex;align-items:center;gap:8px;width:max-content;max-width:100%;padding:7px 10px;border:1px solid #e4e1da;border-radius:8px;background:#f8f7f3;font-family:var(--sans);font-size:11.5px;color:#35362f}
+    .md-file .ico{width:14px;height:14px;color:#ad5a42}
+    .md-file small{margin-left:3px;font-size:10px;color:#85847c;white-space:nowrap}
+    .reply-actions{display:flex;align-items:center;gap:14px;padding-top:1px;color:#8d8c84}
+    .reply-actions .ico{width:14px;height:14px}
+    .claude-composer-wrap{position:absolute;z-index:3;left:0;right:0;bottom:0;padding:0 24px 19px;background:linear-gradient(to top,#fbfaf7 69%,rgba(251,250,247,0));pointer-events:none}
+    .claude-composer{width:min(646px,100%);height:84px;margin:0 auto;padding:12px 14px 9px 16px;display:flex;flex-direction:column;justify-content:space-between;border:1px solid #dedbd4;border-radius:20px;background:#fff;box-shadow:0 5px 18px rgba(35,34,29,.065),0 1px 2px rgba(35,34,29,.04)}
+    .composer-placeholder{font-size:13px;line-height:1.2;color:#8e8d85;letter-spacing:-.005em}
+    .composer-bottom{display:flex;align-items:center;justify-content:space-between;gap:12px}
+    .composer-left,.composer-right{display:flex;align-items:center;gap:11px}
+    .composer-plus{width:23px;height:23px;border:1px solid #e1ded7;border-radius:50%;display:grid;place-items:center;color:#686860}
+    .composer-plus .ico{width:12px;height:12px}
+    .model-select{display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:1;font-weight:500;color:#4d4e47}
+    .model-select .ico{width:10px;height:10px;color:#85847c}
+    .voice-icon{display:grid;place-items:center;color:#77766e}
+    .voice-icon .ico{width:16px;height:16px}
+    .composer-disclaimer{width:min(646px,100%);margin:6px auto 0;text-align:center;font-size:8.5px;line-height:1.3;color:#9f9e96}
+    .stage-caption{position:absolute;z-index:3;left:50%;bottom:15px;transform:translateX(-50%);font-size:10px;line-height:1.4;color:rgba(25,26,23,.45);white-space:nowrap}
+
+    .source-strip{margin-top:28px;display:flex;align-items:center;justify-content:center;gap:7px 20px;flex-wrap:wrap;font-size:12px;color:#8e8d85}
+    .source-strip span{display:inline-flex;align-items:center;gap:20px;white-space:nowrap}
+    .source-strip span:not(:last-child)::after{content:"";width:3px;height:3px;border-radius:50%;background:#c8c5bc}
+    .source-strip b{font-weight:530;color:#686860}
+
+    /* Shared section rhythm */
+    .section{padding:132px 0}
+    .split-intro{display:grid;grid-template-columns:minmax(0,6.2fr) minmax(280px,4fr);gap:64px;align-items:end;margin-bottom:62px}
+    h2{font-family:var(--serif);font-size:clamp(2.35rem,3.85vw,3.25rem);line-height:1.25;letter-spacing:-.04em;font-weight:500;color:var(--ink);text-wrap:balance}
+    .split-intro p{justify-self:end;max-width:410px;font-size:15px;line-height:1.88;color:var(--muted)}
+
+    /* Scenes */
+    .use-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:46px}
+    .use-item{padding-top:23px;border-top:1px solid var(--line)}
+    .use-item h3{font-size:20px;line-height:1.35;font-weight:560;letter-spacing:-.025em;margin-bottom:17px}
+    .use-prompts{font-size:15.5px;line-height:1.9;color:var(--muted)}
+    .use-prompts span{display:block}
+    .use-meta{margin-top:24px;font-size:11.5px;color:var(--muted-light);letter-spacing:.01em}
+    .scenes-foot{margin-top:45px;display:flex;justify-content:flex-start}
+
+    /* How */
+    .how-section{padding:128px 0 122px;background:var(--bg-soft);border-top:1px solid var(--line-soft);border-bottom:1px solid var(--line-soft)}
+    .flow{display:grid;grid-template-columns:repeat(3,1fr);gap:44px;position:relative}
+    .flow::before{content:"";position:absolute;left:0;right:0;top:4px;height:1px;background:var(--line);opacity:.85}
+    .flow-step{position:relative;padding-top:40px}
+    .flow-dot{position:absolute;left:0;top:0;width:9px;height:9px;border-radius:50%;background:var(--bg-soft);border:1px solid #77776f}
+    .flow-step.is-local .flow-dot{background:var(--accent);border-color:var(--accent);box-shadow:0 0 0 5px rgba(227,91,54,.11)}
+    .flow-step h3{font-size:19px;line-height:1.4;font-weight:560;letter-spacing:-.02em;margin-bottom:11px}
+    .flow-step p{font-size:13.5px;line-height:1.85;color:var(--muted);max-width:295px}
+
+    /* Safety */
+    .safety-section{background:var(--dark);color:var(--cream);padding:126px 0 124px}
+    .safety-grid{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6.4fr);gap:110px;align-items:start}
+    .safety-copy h2{color:var(--cream);font-size:clamp(2.35rem,3.7vw,3.25rem);line-height:1.28}
+    .safety-copy > p{margin-top:23px;max-width:430px;font-size:15px;line-height:1.9;color:var(--cream-muted)}
+    .safety-note{margin-top:30px;padding-top:18px;border-top:1px solid rgba(244,241,233,.14);max-width:430px;font-size:11.5px;line-height:1.8;color:rgba(244,241,233,.45)}
+    .safety-note strong{font-weight:520;color:rgba(244,241,233,.68)}
+    .safety-list{border-top:1px solid rgba(244,241,233,.2)}
+    .safety-row{display:grid;grid-template-columns:190px minmax(0,1fr);gap:28px;padding:24px 0 25px;border-bottom:1px solid rgba(244,241,233,.14);align-items:start}
+    .safety-row h3{font-size:16.5px;font-weight:530;line-height:1.55;color:var(--cream);letter-spacing:-.015em}
+    .safety-row p{font-size:13px;line-height:1.82;color:var(--cream-muted)}
+    .safety-foot{margin-top:28px;display:flex;justify-content:space-between;align-items:center;gap:22px;flex-wrap:wrap}
+    .safety-foot .quiet-link{color:rgba(244,241,233,.72);border-color:rgba(244,241,233,.24);font-size:12px}
+    .safety-foot .quiet-link:hover{color:var(--cream);border-color:var(--cream)}
+    .safety-foot span{font-size:11px;color:rgba(244,241,233,.37)}
+
+    /* Quiet version strip */
+    .version-strip{background:#f3f1ec;border-bottom:1px solid var(--line-soft)}
+    .version-strip .container{min-height:72px;display:flex;align-items:center;justify-content:space-between;gap:18px 30px;flex-wrap:wrap;padding:16px 0}
+    .version-left{display:flex;align-items:baseline;gap:15px;flex-wrap:wrap}
+    .version-left small{font-size:11px;color:var(--muted-light)}
+    .version-left strong{font-size:17px;font-weight:550;letter-spacing:-.02em}
+    .version-left span{font-size:12px;color:var(--muted)}
+    .version-strip .quiet-link{font-size:12px}
+
+    /* Install */
+    .install-section{padding:130px 0 108px}
+    .install-grid{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:82px;align-items:start}
+    .install-copy h2{font-size:clamp(2.35rem,3.6vw,3.15rem);line-height:1.32}
+    .install-copy > p{margin-top:22px;max-width:420px;font-size:14.5px;line-height:1.9;color:var(--muted)}
+    .install-links{margin-top:29px;display:flex;align-items:center;gap:23px;flex-wrap:wrap}
+    .prompt-card{background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:0 19px 48px rgba(31,31,24,.075);overflow:hidden;min-width:0}
+    .prompt-head{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:14px 18px 14px 22px;border-bottom:1px solid var(--line-soft)}
+    .prompt-head span{font-size:12px;color:var(--muted);font-weight:500}
+    .copy-button{appearance:none;border:1px solid #161712;border-radius:999px;height:34px;padding:0 13px;background:#191a17;color:#f8f6f0;font-size:11.5px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:7px;white-space:nowrap;transition:background .2s,transform .2s}
+    .copy-button:hover{transform:translateY(-1px);background:#292a25}
+    .copy-button.is-copied{background:var(--sage);border-color:var(--sage)}
+    .prompt-card pre{margin:0;padding:20px 22px 19px;font-family:var(--sans);font-size:11.5px;line-height:1.92;color:#55564f;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
+    .prompt-foot{padding:12px 22px 14px;border-top:1px solid var(--line-soft);font-size:10.5px;line-height:1.7;color:var(--muted-light)}
+    .mini-steps{margin-top:78px;padding-top:25px;border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(3,1fr);gap:44px}
+    .mini-step{display:grid;grid-template-columns:21px minmax(0,1fr);column-gap:8px}
+    .mini-step > span{grid-row:1/3;font-size:12px;color:var(--accent);font-variant-numeric:tabular-nums;padding-top:2px}
+    .mini-step h3{font-size:14px;line-height:1.5;font-weight:550;margin-bottom:4px}
+    .mini-step p{font-size:12px;line-height:1.8;color:var(--muted)}
+
+    /* FAQ */
+    .faq-section{padding:95px 0 112px;border-top:1px solid var(--line-soft)}
+    .faq-grid{display:grid;grid-template-columns:minmax(250px,4fr) minmax(0,7.5fr);gap:92px;align-items:start}
+    .faq-aside h2{font-size:clamp(2rem,3vw,2.65rem)}
+    .faq-list{border-top:1px solid var(--line)}
+    .faq-item{border-bottom:1px solid var(--line)}
+    .faq-item summary{list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:20px;padding:19px 0;font-size:15px;line-height:1.5;font-weight:530;letter-spacing:-.015em}
+    .faq-item summary::-webkit-details-marker{display:none}
+    .faq-plus{position:relative;width:17px;height:17px;flex:none;color:#77776f}
+    .faq-plus::before,.faq-plus::after{content:"";position:absolute;left:50%;top:50%;width:11px;height:1px;background:currentColor;transform:translate(-50%,-50%);transition:transform .2s}
+    .faq-plus::after{transform:translate(-50%,-50%) rotate(90deg)}
+    .faq-item[open] .faq-plus::after{transform:translate(-50%,-50%) rotate(0)}
+    .faq-answer{padding:0 36px 20px 0;font-size:13px;line-height:1.9;color:var(--muted);max-width:650px}
+    .faq-answer strong{font-weight:550;color:var(--ink-soft)}
+    .faq-answer code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.9em;color:#494a44;background:#eceae4;padding:2px 5px;border-radius:4px}
+
+    /* Footer */
+    .site-footer{border-top:1px solid var(--line);padding:35px 0 31px}
+    .footer-row{display:flex;align-items:center;justify-content:space-between;gap:22px;flex-wrap:wrap}
+    .footer-links{display:flex;align-items:center;gap:22px;flex-wrap:wrap}
+    .footer-links a{font-size:12px;color:var(--muted);transition:color .2s}
+    .footer-links a:hover{color:var(--ink)}
+    .footer-meta{margin-top:23px;padding-top:19px;border-top:1px solid var(--line-soft);display:flex;justify-content:space-between;gap:12px 30px;flex-wrap:wrap;font-size:10.5px;line-height:1.7;color:var(--muted-light)}
+    .footer-meta p{max-width:690px}
+
+    /* Restrained motion */
+    .js [data-reveal]{opacity:0;transform:translateY(17px);transition:opacity .75s ease,transform .75s cubic-bezier(.2,.7,.2,1)}
+    .js [data-reveal].is-visible{opacity:1;transform:none}
+
+    @media (max-width:1040px){
+      .claude-frame{width:calc(100% - 96px)}
+      .safety-grid{gap:68px}
+      .install-grid,.faq-grid{gap:60px}
+    }
+    @media (max-width:900px){
+      .nav-links{display:none}
+      .hero{padding-top:68px}
+      .stage{height:630px}
+      .claude-frame{width:calc(100% - 76px);height:558px}
+      .split-intro,.safety-grid,.install-grid,.faq-grid{grid-template-columns:1fr;gap:30px}
+      .split-intro p{justify-self:start}
+      .split-intro{margin-bottom:46px}
+      .section{padding:98px 0}
+      .use-grid{gap:30px}
+      .flow{gap:30px}
+      .safety-grid{gap:48px}
+      .faq-grid{gap:32px}
+      .faq-aside h2{max-width:380px}
+    }
+    @media (max-width:700px){
+      :root{--pad:16px}
+      .site-header{background:rgba(247,246,242,.94)}
+      .nav{min-height:61px;gap:12px}
+      .brand{font-size:13.5px;gap:8px}
+      .brand-mark{width:17px;height:17px;border-radius:5px}
+      .github-link{display:none}
+      .nav .btn{height:34px;padding:0 13px;font-size:11.5px}
+      .hero{padding:56px 0 36px}
+      .hero h1{font-size:clamp(2.35rem,10.5vw,3rem);line-height:1.23;letter-spacing:-.045em}
+      .hero-sub{font-size:15px;line-height:1.82;margin-top:21px}
+      .hero-actions{margin-top:26px;gap:12px 18px}
+      .hero-actions .btn{height:45px;padding:0 19px;font-size:12.5px}
+      .hero-note{font-size:10.5px;line-height:1.7;margin-top:15px}
+      .stage{height:auto;margin-top:40px;padding:12px 10px 14px;border-radius:22px}
+      .stage::before{width:430px;height:430px;left:-190px;top:-180px}
+      .stage::after{width:420px;height:380px;right:-160px;top:-130px}
+      .stage-orb{display:none}
+      .claude-frame{position:relative;left:auto;top:auto;transform:none;width:100%;height:558px;border-radius:14px;box-shadow:0 20px 46px rgba(31,31,24,.14)}
+      .browser-bar{height:34px;padding:0 10px;grid-template-columns:54px 1fr 54px}
+      .browser-dots{gap:5px}
+      .browser-dots i{width:6px;height:6px}
+      .address{height:22px;font-size:9.5px}
+      .browser-actions{display:none}
+      .claude-ui{height:calc(100% - 34px);grid-template-columns:1fr}
+      .claude-sidebar{display:none}
+      .claude-main{width:100%}
+      .conv-topbar{height:43px;padding:0 14px}
+      .mobile-menu{display:grid;place-items:center;margin-right:2px}
+      .conv-topbar .mobile-menu .ico{width:15px;height:15px;color:#686860}
+      .conv-share{display:none}
+      .claude-turn{padding:12px 13px 118px}
+      .claude-inner{gap:12px}
+      .user-msg{max-width:90%;padding:8px 11px;font-size:12px}
+      .claude-reply{gap:8px}
+      .tool-use{gap:5px;font-size:9.5px}
+      .tool-chip{font-size:8.5px;padding:2px 5px}
+      .claude-reply p{font-size:14px;line-height:1.7}
+      .md-table th{padding-bottom:6px;font-size:9px}
+      .md-table td{padding:7px 4px 7px 0;font-size:11px}
+      .md-table .num{font-size:9.5px;line-height:1.8}
+      .md-table .muted{font-size:9.5px}
+      .md-table .room{display:none}
+      .md-table .room-head{display:none}
+      .md-file{padding:6px 8px;font-size:10.5px;gap:6px}
+      .md-file small{font-size:9px}
+      .reply-actions{gap:12px}
+      .reply-actions .ico{width:13px;height:13px}
+      .claude-composer-wrap{padding:0 11px 12px}
+      .claude-composer{height:76px;padding:10px 11px 8px 13px;border-radius:18px}
+      .composer-placeholder{font-size:11.5px}
+      .model-select{font-size:10px}
+      .composer-disclaimer{font-size:7.5px;margin-top:5px}
+      .stage-caption{position:static;transform:none;margin-top:12px;text-align:center;font-size:9px;white-space:normal}
+      .source-strip{margin-top:22px;gap:7px 12px;font-size:11px}
+      .source-strip span{gap:12px}
+      .section{padding:80px 0}
+      .split-intro{gap:17px;margin-bottom:38px}
+      h2{font-size:clamp(2rem,8.8vw,2.6rem)}
+      .split-intro p{font-size:14px}
+      .use-grid{grid-template-columns:1fr;gap:0}
+      .use-item{padding:23px 0 25px}
+      .use-item:last-child{padding-bottom:0}
+      .use-item h3{font-size:18.5px;margin-bottom:12px}
+      .use-prompts{font-size:14.5px}
+      .use-meta{margin-top:17px}
+      .scenes-foot{margin-top:31px}
+      .how-section{padding:80px 0}
+      .flow{grid-template-columns:1fr;gap:33px}
+      .flow::before{left:4px;right:auto;top:0;bottom:0;width:1px;height:auto}
+      .flow-step{padding:0 0 0 30px}
+      .flow-dot{top:6px}
+      .flow-step h3{font-size:18px;margin-bottom:7px}
+      .flow-step p{font-size:13.5px;max-width:none}
+      .safety-section{padding:82px 0}
+      .safety-grid{gap:39px}
+      .safety-copy > p{font-size:14px;margin-top:19px}
+      .safety-row{grid-template-columns:1fr;gap:6px;padding:19px 0 20px}
+      .safety-row h3{font-size:16px}
+      .safety-row p{font-size:12.5px}
+      .safety-foot{margin-top:23px;gap:14px}
+      .version-strip .container{padding:17px 0;gap:9px}
+      .version-left{gap:4px 12px}
+      .version-left span{width:100%}
+      .install-section{padding:82px 0 72px}
+      .install-copy > p{margin-top:18px;font-size:14px}
+      .install-links{margin-top:23px;gap:18px}
+      .prompt-head{padding:11px 11px 11px 15px}
+      .prompt-card pre{padding:17px 15px 16px;font-size:10px;line-height:1.88}
+      .prompt-foot{padding:10px 15px 12px;font-size:9.5px}
+      .mini-steps{margin-top:54px;padding-top:22px;grid-template-columns:1fr;gap:23px}
+      .mini-step p{font-size:12px}
+      .faq-section{padding:71px 0 77px}
+      .faq-grid{gap:25px}
+      .faq-item summary{padding:17px 0;font-size:14.5px}
+      .faq-answer{padding-right:0;font-size:12.5px}
+      .site-footer{padding:29px 0 25px}
+      .footer-row{align-items:flex-start;flex-direction:column;gap:19px}
+      .footer-links{gap:13px 19px}
+      .footer-meta{margin-top:19px;padding-top:16px;flex-direction:column;gap:7px}
+    }
+    @media (max-width:360px){
+      .brand{font-size:12.5px}
+      .nav .btn{padding:0 11px}
+      .hero h1{font-size:2rem}
+      .claude-frame{height:568px}
+      .claude-turn{padding-inline:10px}
+      .md-table td{font-size:10.5px}
+      .md-file{flex-wrap:wrap;width:100%;row-gap:2px}
+      .md-file small{margin-left:0;width:100%;padding-left:20px}
+    }
+    @media (prefers-reduced-motion:reduce){
+      html{scroll-behavior:auto}
+      *,*::before,*::after{transition:none!important;animation:none!important}
+      .js [data-reveal]{opacity:1;transform:none}
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要內容</a>
+  <svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+    <symbol id="i-star" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+        <path d="M12 2.2v19.6M2.2 12h19.6"/>
+        <path d="M3.5 7.1l17 9.8M20.5 7.1l-17 9.8"/>
+        <path d="M7.1 3.5l9.8 17M16.9 3.5l-9.8 17"/>
+      </g>
+    </symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h7M15 7h5M4 17h3M11 17h9"/><circle cx="13" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 5.5h14v11H9.5L5 20z"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7h6l2-2h9v13h-17z"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8.5 8.5-4 3.5 4 3.5M15.5 8.5l4 3.5-4 3.5M13.5 5.5l-3 13"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="m7 9.5 5 5 5-5"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="6" y="10" width="12" height="10" rx="2"/><path d="M8.5 10V7.5a3.5 3.5 0 0 1 7 0V10"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V4M8 8l4-4 4 4M5 14v5h14v-5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="i-thumb-up" viewBox="0 0 24 24"><path d="M7 10v10H4V10h3Zm0 0 4-7c1.8 0 2.8 1.2 2.3 3L12.7 10H18a2 2 0 0 1 1.9 2.6l-2 6A2.2 2.2 0 0 1 15.8 20H7"/></symbol>
+    <symbol id="i-thumb-down" viewBox="0 0 24 24"><path d="M17 14V4h3v10h-3Zm0 0-4 7c-1.8 0-2.8-1.2-2.3-3l.6-4H6a2 2 0 0 1-1.9-2.6l2-6A2.2 2.2 0 0 1 8.2 4H17"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19 8a8 8 0 1 0 1 6M19 3v5h-5"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3.5h7l3 3V20.5H7z"/><path d="M14 3.5v3h3M9.5 12h5M9.5 15.5h5"/></symbol>
+    <symbol id="i-voice" viewBox="0 0 24 24"><path d="M5 10v4M9 7v10M13 4v16M17 8v8M21 11v2"/></symbol>
+  </svg>
+
+  <header class="site-header" data-header>
+    <div class="container nav">
+      <a class="brand" href="#top" aria-label="CityU-Tronclass-MCP，回到頂部">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>CityU–Tronclass–MCP</span>
+      </a>
+      <nav class="nav-links" aria-label="主要導覽">
+        <a href="#scenes">能做什麼</a>
+        <a href="#how">如何運作</a>
+        <a href="#safety">本機安全</a>
+        <a href="#install">開始使用</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="github-link" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看原始碼">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2.16c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.03 1.76 2.7 1.25 3.35.96.1-.75.4-1.25.73-1.54-2.55-.29-5.23-1.28-5.23-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .96-.31 3.15 1.18a10.9 10.9 0 0 1 5.74 0c2.19-1.49 3.15-1.18 3.15-1.18.62 1.58.23 2.75.11 3.04.73.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+          <span>GitHub</span>
+        </a>
+        <a class="btn btn-dark" href="#install">開始使用</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="container">
+        <div class="hero-copy" data-reveal>
+          <h1>
+            <span>CityU 的校園資料，</span>
+            <span>直接問你的 <em>Agent</em>。</span>
+          </h1>
+          <p class="hero-sub">連接 TronClass、URP、圖書館、教務處與官方校曆。登入與權限留在本機，校方端始終唯讀。</p>
+          <div class="hero-actions">
+            <a class="btn btn-dark" href="#install">安裝到我的 Agent <span class="arr" aria-hidden="true">→</span></a>
+            <a class="quiet-link" href="#scenes">看它能做什麼 <span aria-hidden="true">↓</span></a>
+          </div>
+          <p class="hero-note">免費開源 · MIT · 不需額外模型 API Key</p>
+        </div>
+
+        <div class="stage" data-reveal>
+          <span class="stage-orb" aria-hidden="true"></span>
+          <div class="claude-frame" aria-label="Claude 網頁版介面示意">
+            <div class="browser-bar" aria-hidden="true">
+              <span class="browser-dots"><i></i><i></i><i></i></span>
+              <span class="address"><svg class="ico"><use href="#i-lock"/></svg>claude.ai</span>
+              <span class="browser-actions">
+                <svg class="ico"><use href="#i-share"/></svg>
+                <svg class="ico"><use href="#i-plus"/></svg>
+              </span>
+            </div>
+
+            <div class="claude-ui">
+              <aside class="claude-sidebar" aria-label="Claude 側欄示意">
+                <div class="claude-brand-row">
+                  <span class="claude-wordmark">Claude</span>
+                  <span class="side-icon-btn" aria-hidden="true"><svg class="ico"><use href="#i-panel"/></svg></span>
+                </div>
+                <div class="side-primary" aria-hidden="true">
+                  <div class="side-item new"><svg class="ico"><use href="#i-plus"/></svg>New chat</div>
+                  <div class="side-item"><svg class="ico"><use href="#i-search"/></svg>Search</div>
+                  <div class="side-item"><svg class="ico"><use href="#i-sliders"/></svg>Customize</div>
+                </div>
+                <div class="side-divider" aria-hidden="true"></div>
+                <div class="side-group" aria-hidden="true">
+                  <div class="side-item"><svg class="ico"><use href="#i-chat"/></svg>Chats</div>
+                  <div class="side-item"><svg class="ico"><use href="#i-folder"/></svg>Projects</div>
+                  <div class="side-item"><svg class="ico"><use href="#i-grid"/></svg>Artifacts</div>
+                  <div class="side-item"><svg class="ico"><use href="#i-code"/></svg>Code</div>
+                </div>
+                <div class="side-label">Recents</div>
+                <div class="recents" role="tablist" aria-label="Claude 最近對話" data-tabs="assistant">
+                  <button class="recent-tab" type="button" role="tab" id="tab-time" aria-controls="panel-time" aria-selected="true" data-scenario="time" data-title="下週課表查詢">
+                    <span class="recent-title">下週課表查詢</span><span class="recent-more" aria-hidden="true">⋯</span>
+                  </button>
+                  <button class="recent-tab" type="button" role="tab" id="tab-ddl" aria-controls="panel-ddl" aria-selected="false" data-scenario="ddl" data-title="作業截止日" tabindex="-1">
+                    <span class="recent-title">作業截止日</span><span class="recent-more" aria-hidden="true">⋯</span>
+                  </button>
+                  <button class="recent-tab" type="button" role="tab" id="tab-file" aria-controls="panel-file" aria-selected="false" data-scenario="file" data-title="第 3 週課件" tabindex="-1">
+                    <span class="recent-title">第 3 週課件</span><span class="recent-more" aria-hidden="true">⋯</span>
+                  </button>
+                </div>
+                <div class="side-account" aria-hidden="true">
+                  <span class="account-avatar">C</span><span>校園工作區</span><svg class="ico chev"><use href="#i-chev"/></svg>
+                </div>
+              </aside>
+
+              <div class="claude-main">
+                <div class="conv-topbar">
+                  <span class="mobile-menu" aria-hidden="true"><svg class="ico"><use href="#i-menu"/></svg></span>
+                  <span class="conv-title">下週課表查詢</span>
+                  <svg class="ico" aria-hidden="true"><use href="#i-chev"/></svg>
+                  <span class="conv-spacer"></span>
+                  <span class="conv-share" aria-hidden="true"><svg class="ico"><use href="#i-share"/></svg>Share</span>
+                </div>
+
+                <div class="conv-scroll">
+                  <article class="claude-turn" id="panel-time" role="tabpanel" aria-labelledby="tab-time" data-panel="time">
+                    <div class="claude-inner">
+                      <div class="user-msg">我下週有哪些課？</div>
+                      <div class="claude-reply">
+                        <div class="tool-use">
+                          <svg class="claude-star star-mini" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-star"/></svg>
+                          <span>使用 CityU-Tronclass-MCP</span>
+                          <span class="tool-chip">get_my_timetable</span>
+                          <span class="tool-ok" aria-hidden="true">✓</span>
+                        </div>
+                        <p>這是下週的課表：</p>
+                        <table class="md-table">
+                          <thead><tr><th>星期</th><th>時間</th><th>課程</th><th class="room-head">教室</th></tr></thead>
+                          <tbody>
+                            <tr><td>週一</td><td class="num">10:00–11:40</td><td class="em">課程示例 A</td><td class="muted room">L209</td></tr>
+                            <tr><td>週二</td><td class="num">14:00–15:40</td><td class="em">課程示例 B</td><td class="muted room">G302</td></tr>
+                            <tr><td>週四</td><td class="num">09:00–10:40</td><td class="em">課程示例 C</td><td class="muted room">N105</td></tr>
+                          </tbody>
+                        </table>
+                        <div class="reply-actions" aria-hidden="true">
+                          <svg class="ico"><use href="#i-copy"/></svg>
+                          <svg class="ico"><use href="#i-thumb-up"/></svg>
+                          <svg class="ico"><use href="#i-thumb-down"/></svg>
+                          <svg class="ico"><use href="#i-refresh"/></svg>
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+
+                  <article class="claude-turn" id="panel-ddl" role="tabpanel" aria-labelledby="tab-ddl" data-panel="ddl" hidden>
+                    <div class="claude-inner">
+                      <div class="user-msg">最近有哪些作業要交？</div>
+                      <div class="claude-reply">
+                        <div class="tool-use">
+                          <svg class="claude-star star-mini" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-star"/></svg>
+                          <span>使用 CityU-Tronclass-MCP</span>
+                          <span class="tool-chip">list_todos</span>
+                          <span class="tool-ok" aria-hidden="true">✓</span>
+                        </div>
+                        <p>最近 14 天有 2 項未完成的待辦：</p>
+                        <table class="md-table">
+                          <thead><tr><th>截止</th><th>課程 / 作業</th><th>時間</th></tr></thead>
+                          <tbody>
+                            <tr><td>12月18日</td><td class="em">課程示例 A · 作業 01</td><td class="num">23:59</td></tr>
+                            <tr><td>12月21日</td><td class="em">課程示例 B · 課堂報告</td><td class="num">17:00</td></tr>
+                          </tbody>
+                        </table>
+                        <div class="reply-actions" aria-hidden="true">
+                          <svg class="ico"><use href="#i-copy"/></svg>
+                          <svg class="ico"><use href="#i-thumb-up"/></svg>
+                          <svg class="ico"><use href="#i-thumb-down"/></svg>
+                          <svg class="ico"><use href="#i-refresh"/></svg>
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+
+                  <article class="claude-turn" id="panel-file" role="tabpanel" aria-labelledby="tab-file" data-panel="file" hidden>
+                    <div class="claude-inner">
+                      <div class="user-msg">把第 3 週的 PPT 下載到工作區。</div>
+                      <div class="claude-reply">
+                        <div class="tool-use">
+                          <svg class="claude-star star-mini" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-star"/></svg>
+                          <span>使用 CityU-Tronclass-MCP</span>
+                          <span class="tool-chip">get_course_file_download_link</span>
+                          <span class="tool-ok" aria-hidden="true">✓</span>
+                        </div>
+                        <p>老師允許下載這份課件。我已建立一個短時連結，Agent 可以自行領取：</p>
+                        <div class="md-file">
+                          <svg class="ico" aria-hidden="true"><use href="#i-file"/></svg>
+                          <span>Week 03 — 課程講義.pptx</span>
+                          <small>120 秒 · 一次性 · 單一檔案</small>
+                        </div>
+                        <p>領取時會再次檢查 <code>allow_download</code>，不需要把學校 Cookie 交給 Agent。</p>
+                        <div class="reply-actions" aria-hidden="true">
+                          <svg class="ico"><use href="#i-copy"/></svg>
+                          <svg class="ico"><use href="#i-thumb-up"/></svg>
+                          <svg class="ico"><use href="#i-thumb-down"/></svg>
+                          <svg class="ico"><use href="#i-refresh"/></svg>
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+                </div>
+
+                <div class="claude-composer-wrap" aria-hidden="true">
+                  <div class="claude-composer">
+                    <div class="composer-placeholder">Reply...</div>
+                    <div class="composer-bottom">
+                      <div class="composer-left">
+                        <span class="composer-plus"><svg class="ico"><use href="#i-plus"/></svg></span>
+                      </div>
+                      <div class="composer-right">
+                        <span class="model-select">Sonnet 4.6 <svg class="ico"><use href="#i-chev"/></svg></span>
+                        <span class="voice-icon"><svg class="ico"><use href="#i-voice"/></svg></span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="composer-disclaimer">Claude is AI and can make mistakes. Please double-check responses.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="stage-caption">Claude 網頁版介面示意 · 非官方截圖、非即時校務資料</div>
+        </div>
+
+        <div class="source-strip" aria-label="已接入的校園來源">
+          <span><b>已接入</b></span>
+          <span>TronClass</span>
+          <span>URP</span>
+          <span>圖書館 Primo VE</span>
+          <span>教務處</span>
+          <span>官方校曆</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="scenes">
+      <div class="container">
+        <div class="split-intro" data-reveal>
+          <h2>一句話，就能查完。</h2>
+          <p>不用學新指令。像平常問 Agent 一樣，把課表、截止日、課件與校園資訊一次問清楚。</p>
+        </div>
+
+        <div class="use-grid" data-reveal>
+          <article class="use-item">
+            <h3>課表與截止日</h3>
+            <p class="use-prompts"><span>「我下週有哪些課？」</span><span>「最近有哪些作業要截止？」</span></p>
+            <div class="use-meta">URP · TronClass · 可匯出 .ics</div>
+          </article>
+          <article class="use-item">
+            <h3>課件與成績</h3>
+            <p class="use-prompts"><span>「把第 3 週的 PPT 下載到工作區。」</span><span>「我的 GPA 和選課清單？」</span></p>
+            <div class="use-meta">課程附件 · 學分 · GPA · Office Hours</div>
+          </article>
+          <article class="use-item">
+            <h3>圖書館與教務</h3>
+            <p class="use-prompts"><span>「圖書館有沒有這本書？」</span><span>「緩考表單在哪裡？」</span></p>
+            <div class="use-meta">館藏與開放時間 · 公告 · 官方表格 · 校曆</div>
+          </article>
+        </div>
+        <div class="scenes-foot" data-reveal>
+          <a class="quiet-link" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP#tools" target="_blank" rel="noopener noreferrer">查看 38 個工具與完整文件 <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+    </section>
+
+    <section class="how-section" id="how">
+      <div class="container">
+        <div class="split-intro" data-reveal>
+          <h2>只在中間，做該做的事。</h2>
+          <p>MCP 不替代你的 Agent，也不替你操作校園網站。它只負責安全地讀取官方資料，再把結果帶回對話。</p>
+        </div>
+        <div class="flow" data-reveal>
+          <article class="flow-step">
+            <span class="flow-dot" aria-hidden="true"></span>
+            <h3>你照常提問</h3>
+            <p>在 Claude、Codex 或 Cursor 裡，說出你要查的課表、截止日或課件。</p>
+          </article>
+          <article class="flow-step is-local">
+            <span class="flow-dot" aria-hidden="true"></span>
+            <h3>MCP 在本機讀取</h3>
+            <p>用加密保存的學校會話查官方來源，限速、脫敏，不交出憑據。</p>
+          </article>
+          <article class="flow-step">
+            <span class="flow-dot" aria-hidden="true"></span>
+            <h3>結果回到對話</h3>
+            <p>回覆整理好的答案；需要時匯出 .ics，或簽發短時課件連結。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="safety-section" id="safety">
+      <div class="container">
+        <div class="safety-grid">
+          <div class="safety-copy" data-reveal>
+            <h2>登入，留在你這裡。</h2>
+            <p>CityU-Tronclass-MCP 在本機保存學校會話。密碼不保存，Cookie 不進對話，工作 Agent 也不會拿到你的學校憑據。</p>
+            <p class="safety-note"><strong>透明說明：</strong> 查詢到的課表、成績等結果，仍會送到你選用的 AI 客戶端與模型服務商。</p>
+          </div>
+          <div data-reveal>
+            <div class="safety-list">
+              <div class="safety-row">
+                <h3>只讀校方資料</h3>
+                <p>不交作業、不選退課、不簽到、不繳費，也不修改個人資料。</p>
+              </div>
+              <div class="safety-row">
+                <h3>會話本機加密</h3>
+                <p>Fernet 加密、OS Keyring 保存金鑰；需要更新登入時，由你本人完成 Microsoft SSO。</p>
+              </div>
+              <div class="safety-row">
+                <h3>課件短時授權</h3>
+                <p>120 秒、一次性、單一檔案。Agent 自行下載，不會接觸學校 Cookie。</p>
+              </div>
+            </div>
+            <div class="safety-foot">
+              <a class="quiet-link" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">閱讀安全模型與資料流 <span aria-hidden="true">↗</span></a>
+              <span>完整威脅模型與權限預設值</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="version-strip" aria-label="專案版本">
+      <div class="container">
+        <div class="version-left">
+          <small>持續更新</small>
+          <strong>v0.6.2</strong>
+          <span>38 個工具 · 5 個校園來源 · MIT License</span>
+        </div>
+        <a class="quiet-link" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">查看更新記錄 <span aria-hidden="true">↗</span></a>
+      </div>
+    </section>
+
+    <section class="install-section" id="install">
+      <div class="container">
+        <div class="install-grid">
+          <div class="install-copy" data-reveal>
+            <h2>把下一個問題，<br>交給你的 Agent。</h2>
+            <p>複製安裝 Prompt，交給 Codex、Claude Desktop 或 Cursor。安裝完成後，登入由你本人在本機完成。</p>
+            <div class="install-links">
+              <a class="quiet-link" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP" target="_blank" rel="noopener noreferrer">在 GitHub 查看原始碼 <span aria-hidden="true">↗</span></a>
+              <a class="quiet-link" href="https://github.com/lychee61670-max/CityU-Tronclass-MCP#quickstart" target="_blank" rel="noopener noreferrer">安裝與 CLI 文件 <span aria-hidden="true">↗</span></a>
+            </div>
+          </div>
+
+          <div class="prompt-card" data-reveal>
+            <div class="prompt-head">
+              <span>安裝 Prompt</span>
+              <button class="copy-button" type="button" data-copy="install-prompt"><span data-copy-label>複製全文</span><span aria-hidden="true">↗</span></button>
+            </div>
+            <pre id="install-prompt">幫我安裝並接入 CityU-Tronclass-MCP（澳門城市大學 TronClass 與 URP 校園 MCP）：https://github.com/lychee61670-max/CityU-Tronclass-MCP
+1. 複製專案並建立 Python &gt;= 3.11 虛擬環境，執行 `pip install -e .`。
+2. 先執行 `cityu-tronclass-mcp calendar list` 驗證免登入公開校曆查詢是否正常。
+3. 使用 `cityu-tronclass-mcp connect &lt;我的客戶端名稱&gt;` 產生或寫入 MCP 設定（`claude-desktop` / `cursor` / `codex` 支援 `--apply`，其餘輸出片段），並保留我原有的其他 MCP 設定。
+4. 不要向我索取學號、密碼或 Cookie；安裝完成後，告訴我如何在本機終端執行 `cityu-tronclass-mcp login-browser` 完成微軟統一身份認證登入。</pre>
+            <div class="prompt-foot">來源：專案 install-prompt.txt。請只交給信任的 Agent 執行，不要在其中加入學號、密碼或 Cookie。</div>
+          </div>
+        </div>
+
+        <div class="mini-steps" data-reveal>
+          <div class="mini-step">
+            <span>1</span>
+            <h3>複製安裝 Prompt</h3>
+            <p>已包含安裝、客戶端配置與保留既有 MCP 設定的步驟。</p>
+          </div>
+          <div class="mini-step">
+            <span>2</span>
+            <h3>交給你的 Agent</h3>
+            <p>沿用你目前的 Claude、Codex、Cursor 或任何 MCP 客戶端。</p>
+          </div>
+          <div class="mini-step">
+            <span>3</span>
+            <h3>本人完成登入</h3>
+            <p>在終端執行 <code>login-browser</code>，以 Microsoft SSO 驗證，憑據不經過 Agent。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="faq-section" id="faq">
+      <div class="container">
+        <div class="faq-grid">
+          <div class="faq-aside" data-reveal>
+            <h2>開始前，還有幾個問題。</h2>
+          </div>
+          <div class="faq-list" data-reveal>
+            <details class="faq-item">
+              <summary><span>它會替我交作業、簽到或選課嗎？</span><span class="faq-plus" aria-hidden="true"></span></summary>
+              <div class="faq-answer">不會。對 TronClass 與 URP 的自動化介面全部<strong>唯讀</strong>：不交作業、不選退課、不雷達點名、不繳費、不上傳，也不修改個人資料。</div>
+            </details>
+            <details class="faq-item">
+              <summary><span>密碼與 Cookie 會交給 Agent 嗎？</span><span class="faq-plus" aria-hidden="true"></span></summary>
+              <div class="faq-answer">不會。登入在本機完成，學校會話以 Fernet 加密並優先將金鑰存進 OS Keyring。MCP 工具不接受或回傳密碼、Cookie 與 Session Token。<strong>但課表、成績等查詢結果，仍會送到你選用的 AI 服務商。</strong></div>
+            </details>
+            <details class="faq-item">
+              <summary><span>長效登入是否等於永遠不用再登入？</span><span class="faq-plus" aria-hidden="true"></span></summary>
+              <div class="faq-answer">不是。專用持久化瀏覽器配置會記住 Microsoft／CityU SSO，減少重複驗證；但校方撤銷會話、要求重驗 MFA 或 SSO 過期時，仍需由你本人重新執行 <code>login-browser</code>。</div>
+            </details>
+            <details class="faq-item">
+              <summary><span>這是澳門城市大學的官方服務嗎？</span><span class="faq-plus" aria-hidden="true"></span></summary>
+              <div class="faq-answer">不是。這是一個個人開源學習與效率工具，與澳門城市大學及 TronClass 廠商沒有官方隸屬關係，採用 MIT License。請只用於個人合法學習與日程整理。</div>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-row">
+        <a class="brand" href="#top" aria-label="回到頂部">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span>CityU–Tronclass–MCP</span>
+        </a>
+        <nav class="footer-links" aria-label="頁尾連結">
+          <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+          <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/README.md" target="_blank" rel="noopener noreferrer">文件 ↗</a>
+          <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">安全模型 ↗</a>
+          <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/releases" target="_blank" rel="noopener noreferrer">Releases ↗</a>
+          <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License ↗</a>
+        </nav>
+      </div>
+      <div class="footer-meta">
+        <p>獨立開源專案，非澳門城市大學官方服務。校名、產品名與商標屬各自權利人所有；請依學校規範與教師下載權限使用。</p>
+        <span>© <span data-year>2026</span> CityU-Tronclass-MCP</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="assets/minimal.js"></script>
+</body>
+</html>
