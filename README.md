@@ -59,27 +59,42 @@
 
 ```mermaid
 flowchart TD
-    USER["使用者 / AI Agent"] --> MCP["CityU-Tronclass-MCP<br/>本機 MCP Server"]
+    USER["使用者 / 工作 Agent<br/>提出需求"] --> ASK{"需要個人校園資料？"}
 
-    MCP --> PUBLIC["公開資源<br/>校曆・圖書館館藏・教務處"]
-    PUBLIC --> RESULT["整理後的文字 / JSON<br/>傳送至 AI 客戶端"]
+    ASK -->|"否｜公開資料"| PUBLIC["校曆 / 圖書館 / 教務處<br/>免登入查詢"]
+    PUBLIC --> OUT["MCP 回傳文字 / JSON<br/>進入你選用的 AI 客戶端與模型"]
 
-    MCP --> AUTH{"需要個人資料？<br/>本機已有會話？"}
-    AUTH -->|"否"| LOGIN["login-browser / login-library"]
-    LOGIN --> VAULT[("加密會話<br/>session.enc")]
-    VAULT --> QUERY
-    AUTH -->|"是"| QUERY["唯讀查詢<br/>TronClass・URP・圖書館個人帳戶"]
-    QUERY --> RESULT
+    ASK -->|"是｜TronClass / URP / 圖書館個人帳戶"| SESSION{"本機已有可用會話？"}
+    SESSION -->|"否 / 已過期"| BROWSER["login-browser / login-library<br/>專用持久化瀏覽器配置<br/>微軟 SSO + Authenticator"]
+    SESSION -->|"是"| MCP["MCP 工具層<br/>固定站點白名單 + 限速"]
+    BROWSER --> VAULT[("本機加密會話<br/>Fernet session.enc<br/>金鑰優先存 OS Keyring")]
+    VAULT --> MCP
 
-    MCP -->|"明確要求時"| WRITE["URP 研討室借用<br/>圖書館續借"]
-    MCP -->|"簽發一次性連結"| DOWNLOAD["Agent 自行下載課件"]
-    MCP -->|"匯出"| ICS[(".ics 檔案<br/>下載目錄或 EXPORT_DIR")]
+    MCP --> READ["TronClass / URP / 圖書館唯讀查詢<br/>課程、公告、功課、成績、出席率、討論區、課表、學籍、論文庫、借閱等"]
+    READ --> OUT
+
+    MCP -->|"僅明確要求"| WRITE["URP 研討室借用 / 圖書館續借<br/>提交後不自動重試"]
+    WRITE --> OUT
+
+    MCP --> ICS["3 個 .ics 匯出工具<br/>僅寫入 ~/Downloads 或 EXPORT_DIR<br/>預設 overwrite=false"]
+    ICS --> ICSFILE[("本機 .ics 檔案")]
+
+    MCP --> CHECK{"課件：課程歸屬正確<br/>且 allow_download 不為 false？"}
+    CHECK -->|"否"| DENY["拒絕，不簽發下載連結"]
+    CHECK -->|"是"| LINK["簽發 120 秒一次性 download_url<br/>不含學校 Cookie / 主 MCP Bearer Token"]
+    LINK --> AGENT["工作 Agent 自行 HTTP GET<br/>用自己權限存到工作目錄"]
+    AGENT --> FILE[("Agent 選擇的檔案位置")]
+
+    MCP -.->|"預設不會做"| NEVER["不交功課、不改選課、不簽到<br/>不繳費、不上傳、不改校方資料"]
 ```
 
-1. **公開資料**（校曆、圖書館館藏與公告、教務處公告與表格）不需要登入。
-2. **個人資料**（TronClass、URP、圖書館個人帳戶）需要本機會話；會話不存在或失效時，由使用者在本機執行登入命令。
-3. MCP 以固定站點白名單、HTTPS、限速與輸出脫敏存取資料；工具結果會傳送給所選用的 AI 客戶端與模型服務商。
-4. 除 `book_seminar_room`（URP 研討室借用）與 `renew_library_loans`（圖書館續借）外，其餘操作均為唯讀或只簽發下載連結。這兩項寫入操作只在使用者明確要求時執行，且不自動重試。
+**圖中的關鍵分界：**
+
+1. **公開資料**（校曆、圖書館、教務處）不需要登入。
+2. **個人校園資料**（TronClass、URP、圖書館個人帳戶）需要本機會話；會話不存在或失效時，由使用者在本機執行 `login-browser` 或 `login-library`，MCP 不會在背景開啟瀏覽器。
+3. **本地 `.ics` 匯出**是唯一可指定輸出路徑的 MCP 寫檔能力，且僅限允許目錄與 `.ics` 後綴。
+4. **課件下載**分為兩階段：MCP 負責定位、校驗權限與簽發短時連結；實際下載與保存位置由工作 Agent 決定。
+5. **校方／圖書館資料修改**只有 `book_seminar_room` 與 `renew_library_loans` 兩項，僅在使用者明確要求時執行，且不自動重試。
 
 ---
 
