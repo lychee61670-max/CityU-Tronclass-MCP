@@ -210,7 +210,7 @@ def build_server(
             "version": __version__,
             "auth": auth_status,
             "profile": normalized_profile,
-            "disabled_tools": sorted(disabled),
+            "disabled_tool_count": len(disabled),
             "public_tools": list(public_tool_names),
             "authenticated_tools": list(authenticated_tool_names),
             "login_instructions": (

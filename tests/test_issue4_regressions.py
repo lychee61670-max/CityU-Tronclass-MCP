@@ -416,7 +416,11 @@ def test_disable_tools_env_and_minimal_profile(
     assert denied.structured_content["error"]["code"] == "tool_disabled"
 
     caps = asyncio.run(srv.call_tool("get_capabilities", {})).structured_content or {}
-    assert caps["disabled_tools"] == ["get_academic_records", "get_tuition_bills"]
+    assert caps["disabled_tool_count"] == 2
+    assert "disabled_tools" not in caps
+    dumped_caps = json.dumps(caps, ensure_ascii=False)
+    assert "get_academic_records" not in dumped_caps
+    assert "get_tuition_bills" not in dumped_caps
     assert "get_academic_records" not in caps["authenticated_tools"]
     assert "get_tuition_bills" not in caps["authenticated_tools"]
     enumerated = {"get_capabilities"} | set(caps["public_tools"]) | set(caps["authenticated_tools"])

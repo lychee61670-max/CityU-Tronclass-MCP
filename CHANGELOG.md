@@ -4,6 +4,15 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.7.0] - 2026-12-18
+
+### Security & Reliability (Issue #6)
+- **Setup password endpoint lockout**: The legacy local `/api/login` endpoint now allows 5 consecutive failed attempts, then returns HTTP 429 with `too_many_attempts` and a `Retry-After` header for a 60-second local lockout; a successful login resets the counter.
+- **Rotating, expiring CSRF tokens**: Setup pages now issue a fresh CSRF token on every `GET /`; tokens are stored in a bounded pool and expire after 10 minutes instead of reusing one server-lifetime token.
+- **Local download helper rate limit**: The stdio loopback download server now enforces a 60-request / 10-second sliding window and closes excess connections instead of returning a body.
+- **Cache cleanup locking**: Expired material cache entries and orphan `.download` / `.part` files are purged under per-`upload_id` in-process and cross-process locks, and expiry/age is re-checked after locking to avoid TOCTOU races with active downloads or refreshes.
+- **Truly hidden disabled tools**: `get_capabilities` now returns `disabled_tool_count` instead of exposing the names of disabled tools; disabled tools remain absent from `tools/list` and direct calls still return `tool_disabled`.
+
 ## [0.6.3] - 2026-12-17
 
 ### Security & Docs
