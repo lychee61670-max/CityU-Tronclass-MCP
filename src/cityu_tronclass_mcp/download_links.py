@@ -7,8 +7,11 @@ import hmac
 import json
 import re
 import secrets
+import socket
 import threading
 import time
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,13 +21,16 @@ from urllib.parse import quote, urlparse
 
 from .errors import AppError
 from .http_client import TronClassHttpClient
-from .materials import download_upload_to_temp, require_downloadable_upload
+from .materials import download_upload_to_temp, require_downloadable_upload, upload_lock
 from .tronclass import TronClassClient
 from .vault import SessionVault
 
 DEFAULT_DOWNLOAD_TICKET_TTL_SECONDS = 120
 MAX_PENDING_DOWNLOAD_TICKETS = 128
 ORPHAN_AGENT_DOWNLOAD_MAX_AGE_SECONDS = 600
+DEFAULT_LOCAL_DOWNLOAD_MAX_REQUESTS = 60
+DEFAULT_LOCAL_DOWNLOAD_RATE_WINDOW_SECONDS = 10.0
+AGENT_ORPHAN_UPLOAD_RE = re.compile(r"^\.agent_(\d+)_.*\.part$")
 _DOWNLOAD_BROKERS: dict[int, tuple[Any, DownloadLinkBroker]] = {}
 
 
@@ -81,6 +87,34 @@ def _unlink_quiet(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+class SlidingWindowLimiter:
+    """Simple in-memory sliding-window limiter for the local download helper."""
+
+    def __init__(
+        self,
+        *,
+        max_requests: int = DEFAULT_LOCAL_DOWNLOAD_MAX_REQUESTS,
+        window_seconds: float = DEFAULT_LOCAL_DOWNLOAD_RATE_WINDOW_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_requests = max(1, int(max_requests))
+        self.window_seconds = max(0.001, float(window_seconds))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._timestamps: deque[float] = deque()
+
+    def allow(self) -> bool:
+        now = self._clock()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            while self._timestamps and self._timestamps[0] <= cutoff:
+                self._timestamps.popleft()
+            if len(self._timestamps) >= self.max_requests:
+                return False
+            self._timestamps.append(now)
+            return True
+
+
 class DownloadLinkBroker:
     """Issue and consume short-lived, one-time courseware download capabilities."""
 
@@ -96,6 +130,9 @@ class DownloadLinkBroker:
         ttl_seconds: int = DEFAULT_DOWNLOAD_TICKET_TTL_SECONDS,
         max_pending: int = MAX_PENDING_DOWNLOAD_TICKETS,
         clock: Any = time.time,
+        local_max_requests: int = DEFAULT_LOCAL_DOWNLOAD_MAX_REQUESTS,
+        local_rate_window_seconds: float = DEFAULT_LOCAL_DOWNLOAD_RATE_WINDOW_SECONDS,
+        local_rate_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.vault = vault
         self.http_client = http_client
@@ -113,6 +150,15 @@ class DownloadLinkBroker:
         self._tickets: dict[str, DownloadTicket] = {}
         self._local_server: ThreadingHTTPServer | None = None
         self._local_base_url = ""
+        self._local_rate_limiter = SlidingWindowLimiter(
+            max_requests=local_max_requests,
+            window_seconds=local_rate_window_seconds,
+            clock=local_rate_clock,
+        )
+
+    def allow_local_request(self) -> bool:
+        """Return whether the local download server may accept another request."""
+        return self._local_rate_limiter.allow()
 
     def _purge_expired_tickets_locked(self, now: float) -> None:
         expired = [token for token, ticket in self._tickets.items() if ticket.expires_at <= now]
@@ -196,11 +242,19 @@ class DownloadLinkBroker:
     def _purge_orphan_downloads(self) -> None:
         if not self.cache_dir.exists():
             return
-        now = time.time()
-        for path in self.cache_dir.glob(".agent_*.part"):
+
+        def _unlink_if_stale(path: Path) -> None:
             with contextlib.suppress(OSError):
-                if (now - path.stat().st_mtime) >= ORPHAN_AGENT_DOWNLOAD_MAX_AGE_SECONDS:
+                if (time.time() - path.stat().st_mtime) >= ORPHAN_AGENT_DOWNLOAD_MAX_AGE_SECONDS:
                     path.unlink(missing_ok=True)
+
+        for path in list(self.cache_dir.glob(".agent_*.part")):
+            match = AGENT_ORPHAN_UPLOAD_RE.match(path.name)
+            if match:
+                with upload_lock(self.cache_dir, int(match.group(1))):
+                    _unlink_if_stale(path)
+            else:
+                _unlink_if_stale(path)
 
     def consume_and_prepare(self, token: str) -> PreparedDownload:
         ticket = self.consume(token)
@@ -253,6 +307,11 @@ def _make_local_download_handler(broker: DownloadLinkBroker) -> type[BaseHTTPReq
                 self.wfile.write(body)
 
         def do_GET(self) -> None:  # noqa: N802
+            if not broker.allow_local_request():
+                self.close_connection = True
+                with contextlib.suppress(OSError):
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                return
             parsed = urlparse(self.path)
             parts = parsed.path.strip("/").split("/")
             if parsed.query or len(parts) != 2 or parts[0] != "downloads" or not parts[1]:

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hmac
 import html
 import json
 import logging
+import math
 import secrets
+import threading
+import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +24,111 @@ from .tronclass import TronClassClient
 from .vault import SessionVault
 
 logger = logging.getLogger(__name__)
+CSRF_TOKEN_TTL_SECONDS = 600.0
+MAX_ACTIVE_CSRF_TOKENS = 128
+LOGIN_MAX_FAILURES = 5
+LOGIN_LOCKOUT_SECONDS = 60.0
+
+
+class CsrfTokenStore:
+    """Issue per-page CSRF tokens with a bounded time-to-live."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = CSRF_TOKEN_TTL_SECONDS,
+        max_tokens: int = MAX_ACTIVE_CSRF_TOKENS,
+        clock: Any = time.monotonic,
+    ) -> None:
+        self.ttl_seconds = max(1.0, float(ttl_seconds))
+        self.max_tokens = max(1, int(max_tokens))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._tokens: dict[str, float] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [token for token, expires_at in self._tokens.items() if expires_at <= now]
+        for token in expired:
+            self._tokens.pop(token, None)
+
+    def issue(self) -> str:
+        now = self._clock()
+        token = secrets.token_urlsafe(24)
+        with self._lock:
+            self._prune_locked(now)
+            if len(self._tokens) >= self.max_tokens:
+                oldest = min(self._tokens, key=self._tokens.get)
+                self._tokens.pop(oldest, None)
+            self._tokens[token] = now + self.ttl_seconds
+        return token
+
+    def validate(self, token: str) -> bool:
+        if not token:
+            return False
+        now = self._clock()
+        provided = token.encode("utf-8", errors="surrogatepass")
+        with self._lock:
+            self._prune_locked(now)
+            for candidate in self._tokens:
+                if hmac.compare_digest(candidate.encode("ascii"), provided):
+                    return True
+        return False
+
+
+class LoginAttemptLimiter:
+    """In-memory local lockout for the legacy setup password endpoint."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = LOGIN_MAX_FAILURES,
+        lockout_seconds: float = LOGIN_LOCKOUT_SECONDS,
+        clock: Any = time.monotonic,
+    ) -> None:
+        self.max_failures = max(1, int(max_failures))
+        self.lockout_seconds = max(1.0, float(lockout_seconds))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._failures = 0
+        self._locked_until = 0.0
+
+    def _refresh_locked(self, now: float) -> None:
+        if self._locked_until and now >= self._locked_until:
+            self._locked_until = 0.0
+            self._failures = 0
+
+    def check(self) -> None:
+        with self._lock:
+            now = self._clock()
+            self._refresh_locked(now)
+            if self._locked_until > now:
+                remaining = max(1, math.ceil(self._locked_until - now))
+                raise AppError(
+                    "too_many_attempts",
+                    f"密碼登入嘗試過於頻繁，已暫停 {remaining} 秒。",
+                    hint="請稍後再試，或改用瀏覽器完成 Microsoft SSO 登入。",
+                )
+
+    def record_failure(self) -> None:
+        with self._lock:
+            now = self._clock()
+            self._refresh_locked(now)
+            self._failures += 1
+            if self._failures >= self.max_failures:
+                self._locked_until = now + self.lockout_seconds
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+            self._locked_until = 0.0
+
+    def retry_after_seconds(self) -> int:
+        with self._lock:
+            now = self._clock()
+            self._refresh_locked(now)
+            if self._locked_until > now:
+                return max(1, math.ceil(self._locked_until - now))
+            return 0
 
 
 def _validate_local_headers(
@@ -242,27 +351,37 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
 </html>"""
 
 
-def run_setup_server(
+def _make_setup_server(
     *,
     vault: SessionVault | None = None,
     auth: KeycloakCasAuth | None = None,
     port: int = 0,
-    open_browser: bool = True,
-) -> None:
-    """Start a local-only setup HTTP server on 127.0.0.1."""
+    csrf_store: CsrfTokenStore | None = None,
+    login_limiter: LoginAttemptLimiter | None = None,
+) -> ThreadingHTTPServer:
+    """Build the local-only setup HTTP server without starting its event loop."""
     session_vault = vault or SessionVault()
     cas_auth = auth or KeycloakCasAuth()
-    csrf_token = secrets.token_urlsafe(24)
+    csrf_tokens = csrf_store or CsrfTokenStore()
+    login_attempts = login_limiter or LoginAttemptLimiter()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_json(self, payload: dict[str, Any], code: int = 200) -> None:
+        def _send_json(
+            self,
+            payload: dict[str, Any],
+            code: int = 200,
+            *,
+            headers: dict[str, str] | None = None,
+        ) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -280,6 +399,7 @@ def run_setup_server(
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             csp_nonce = secrets.token_urlsafe(16)
+            csrf_token = csrf_tokens.issue()
             body = _render_page(
                 csrf_token=csrf_token,
                 status=session_vault.status(include_local_path=False),
@@ -326,7 +446,7 @@ def run_setup_server(
 
             raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
             form = {k: v[0] for k, v in parse_qs(raw_body, keep_blank_values=True).items()}
-            if not secrets.compare_digest(form.get("csrf_token", ""), csrf_token):
+            if not csrf_tokens.validate(form.get("csrf_token", "")):
                 self._send_json({"ok": False, "error": {"message": "CSRF token 無效，請重新整理頁面。"}}, code=403)
                 return
 
@@ -339,7 +459,21 @@ def run_setup_server(
                     self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
                     return
                 if self.path == "/api/login":
-                    record = cas_auth.login_with_password(form.get("username", ""), form.get("password", ""))
+                    try:
+                        login_attempts.check()
+                    except AppError as exc:
+                        self._send_json(
+                            {**exc.to_result(), "status": session_vault.status(include_local_path=False)},
+                            code=429,
+                            headers={"Retry-After": str(login_attempts.retry_after_seconds())},
+                        )
+                        return
+                    try:
+                        record = cas_auth.login_with_password(form.get("username", ""), form.get("password", ""))
+                    except Exception:
+                        login_attempts.record_failure()
+                        raise
+                    login_attempts.record_success()
                     session_vault.save(record)
                     self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
                     return
@@ -380,7 +514,18 @@ def run_setup_server(
                     code=500,
                 )
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def run_setup_server(
+    *,
+    vault: SessionVault | None = None,
+    auth: KeycloakCasAuth | None = None,
+    port: int = 0,
+    open_browser: bool = True,
+) -> None:
+    """Start a local-only setup HTTP server on 127.0.0.1."""
+    server = _make_setup_server(vault=vault, auth=auth, port=port)
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"CityU-Tronclass-MCP 本地私密設定頁已啟動：{url}")

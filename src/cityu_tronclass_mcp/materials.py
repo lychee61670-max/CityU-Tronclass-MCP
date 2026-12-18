@@ -47,6 +47,8 @@ MAX_ARCHIVE_ENTRY_BYTES = 40 * 1024 * 1024
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 80 * 1024 * 1024
 TEXT_EXTENSIONS = frozenset({".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm", ".py", ".sql", ".js", ".ts"})
 CD_FILENAME_RE = re.compile(r"""filename\*?=(?:UTF-8''|"?)([^";]+)""", re.IGNORECASE)
+UPLOAD_ORPHAN_RE = re.compile(r"^\.?upload_(\d+)(?:_.*)?\.download$")
+UPLOAD_CACHE_META_RE = re.compile(r"^upload_(\d+)\.meta\.json$")
 
 _UPLOAD_LOCKS_GUARD = threading.Lock()
 _UPLOAD_LOCKS: dict[tuple[Path, int], threading.Lock] = {}
@@ -67,6 +69,14 @@ def _get_upload_lock(target_dir: Path, upload_id: int) -> threading.Lock:
             lock = threading.Lock()
             _UPLOAD_LOCKS[key] = lock
         return lock
+
+
+@contextlib.contextmanager
+def upload_lock(target_dir: Path, upload_id: int):
+    """Serialize cache/download work for one upload across threads and processes."""
+    lock_file = target_dir / f".upload_{upload_id}.lock"
+    with _get_upload_lock(target_dir, upload_id), _cross_process_lock(lock_file):
+        yield
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
@@ -452,46 +462,59 @@ def purge_expired_material_cache(
     if not target_dir.exists():
         return 0
     removed = 0
-    now = time.time()
 
-    for orphan in target_dir.glob("*.download"):
+    def _unlink_orphan_if_stale(path: Path) -> int:
         try:
-            if (now - orphan.stat().st_mtime) >= max(0, orphan_max_age_seconds):
-                orphan.unlink()
-                removed += 1
+            if (time.time() - path.stat().st_mtime) >= max(0, orphan_max_age_seconds):
+                path.unlink()
+                return 1
         except OSError:
             pass
+        return 0
+
+    for orphan in list(target_dir.glob("*.download")):
+        match = UPLOAD_ORPHAN_RE.match(orphan.name)
+        if match:
+            with upload_lock(target_dir, int(match.group(1))):
+                removed += _unlink_orphan_if_stale(orphan)
+        else:
+            removed += _unlink_orphan_if_stale(orphan)
 
     if cache_ttl_seconds <= 0:
         return removed
 
-    for meta_path in target_dir.glob("upload_*.meta.json"):
-        expired = False
-        cached_name = ""
-        extracted_name = ""
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            cached_name = str(meta.get("cached_file") or "")
-            extracted_name = str(meta.get("extracted_file") or "")
-            cached_at = float(meta.get("cached_at") or 0)
-            if (now - cached_at) >= cache_ttl_seconds:
-                expired = True
-        except Exception:
-            expired = True
-
-        if not expired:
+    for meta_path in list(target_dir.glob("upload_*.meta.json")):
+        match = UPLOAD_CACHE_META_RE.match(meta_path.name)
+        if match is None:
             continue
+        with upload_lock(target_dir, int(match.group(1))):
+            expired = False
+            cached_name = ""
+            extracted_name = ""
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                cached_name = str(meta.get("cached_file") or "")
+                extracted_name = str(meta.get("extracted_file") or "")
+                cached_at = float(meta.get("cached_at") or 0)
+                if (time.time() - cached_at) >= cache_ttl_seconds:
+                    expired = True
+            except Exception:
+                expired = True
 
-        for name in (cached_name, extracted_name):
-            if name:
-                rel = target_dir / Path(name).name
-                if rel.exists():
+            if not expired:
+                continue
+
+            for name in (cached_name, extracted_name):
+                if name:
+                    rel = target_dir / Path(name).name
                     with contextlib.suppress(OSError):
-                        rel.unlink()
-                        removed += 1
-        with contextlib.suppress(OSError):
-            meta_path.unlink()
-            removed += 1
+                        if rel.exists():
+                            rel.unlink()
+                            removed += 1
+            with contextlib.suppress(OSError):
+                if meta_path.exists():
+                    meta_path.unlink()
+                    removed += 1
 
     return removed
 
@@ -688,23 +711,24 @@ def download_upload_to_temp(
     if upload_id <= 0:
         raise AppError("invalid_upload_id", "upload_id 必須為正整數。")
     target_dir.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".agent_{upload_id}_", suffix=".part", dir=str(target_dir))
-    os.close(fd)
-    staged_path = Path(tmp_name)
-    try:
-        resolved_name, _, _ = _download_upload_to_staged_path(
-            vault,
-            upload_id,
-            staged_path,
-            filename_hint=filename_hint,
-            http_client=http_client,
-            media_transport=media_transport,
-        )
-        return staged_path, resolved_name
-    except Exception:
-        with contextlib.suppress(OSError):
-            staged_path.unlink(missing_ok=True)
-        raise
+    with upload_lock(target_dir, upload_id):
+        fd, tmp_name = tempfile.mkstemp(prefix=f".agent_{upload_id}_", suffix=".part", dir=str(target_dir))
+        os.close(fd)
+        staged_path = Path(tmp_name)
+        try:
+            resolved_name, _, _ = _download_upload_to_staged_path(
+                vault,
+                upload_id,
+                staged_path,
+                filename_hint=filename_hint,
+                http_client=http_client,
+                media_transport=media_transport,
+            )
+            return staged_path, resolved_name
+        except Exception:
+            with contextlib.suppress(OSError):
+                staged_path.unlink(missing_ok=True)
+            raise
 
 
 def download_and_read_upload(
@@ -742,8 +766,7 @@ def download_and_read_upload(
         "",
     )
 
-    lock_file = target_dir / f".upload_{upload_id}.lock"
-    with _get_upload_lock(target_dir, upload_id), _cross_process_lock(lock_file):
+    with upload_lock(target_dir, upload_id):
         cached = (
             None
             if refresh

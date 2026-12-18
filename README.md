@@ -129,7 +129,7 @@ flowchart TD
 | **課件定位與下載** | `list_course_files` 回傳章節／活動位置、`course_url`、`upload_id`、`allow_download`；`get_course_file_download_link` 校驗課程歸屬與下載權限後，簽發 120 秒、一次性的 `download_url` | 簽發時與實際使用連結時都會重新檢查 `allow_download`；由工作 Agent 自己用 HTTP GET 下載；單檔上限 25 MB；暫存檔傳完即刪；不把學校 Cookie 或主 MCP Token 給 Agent |
 | **本地 `.ics` 匯出** | 只有 3 個匯出工具可指定 `.ics` 輸出路徑；預設 `overwrite=false`；副檔名必須是 `.ics`；相對路徑放在下載目錄；成功寫檔後預設省略 `ics_content` 以節省上下文 | 只允許 `~/Downloads`（含系統下載目錄）或 `CITYU_TRONCLASS_MCP_EXPORT_DIR`；不信任客戶端啟動目錄 `cwd`；不允許檔案系統根目錄 |
 | **請求限速與快取** | TronClass 與 URP 各自預設 **120 RPM**，即每次請求至少間隔 0.5 秒；公開校園站點預設 30 RPM；連續 3 次收到 HTTP 429／403 會熔斷 60 秒，期間拒絕再發請求；課件列表快取 30 秒、章節結構快取 10 分鐘 | 可用 `CITYU_TRONCLASS_MCP_RPM`、`CITYU_TRONCLASS_MCP_URP_RPM` 調整為 1–600 RPM；熔斷狀態會出現在 `status`／`get_capabilities` 的 `circuit_breakers`；快取可用 `cache clear` 清除 |
-| **stdio 模式** | 預設只在本機使用 stdio；只有在第一次簽發課件下載連結時，才臨時啟動只綁定 `127.0.0.1` 的本地下載入口 | 不會監聽外部網卡；MCP Server 結束或程序退出後入口消失 |
+| **stdio 模式** | 預設只在本機使用 stdio；只有在第一次簽發課件下載連結時，才臨時啟動只綁定 `127.0.0.1` 的本地下載入口 | 不會監聽外部網卡；本地下載入口預設每 10 秒最多 60 次請求，超限直接斷線；MCP Server 結束或程序退出後入口消失 |
 | **Streamable HTTP 模式** | 即使綁定 `127.0.0.1` 也預設要求 Bearer Token：未設定時自動生成本次臨時 Token；非本機綁定必須同時有 `--allow-remote`、高熵 Token、TLS 或明確的 `--trust-proxy` | 非本機明文 HTTP 會被拒絕，除非操作者明確傳入 `--insecure-http`；`--no-auth` 只適合完全隔離的本機測試 |
 | **資料脫敏** | 回傳內容會移除憑據、學號等精確識別欄位及學生／發布者姓名；保留課程查詢需要的授課教師姓名；公告與作業 HTML 會轉純文字並標記為不可信外部內容 | 教務與學習資料仍會進入你選擇的 AI 客戶端與模型服務商，請只使用你信任的服務 |
 
@@ -158,7 +158,7 @@ export CITYU_TRONCLASS_MCP_DISABLE_TOOLS="get_academic_records,get_tuition_bills
 cityu-tronclass-mcp serve --profile minimal
 ```
 
-- 被停用的工具不會出現在 `tools/list`，`get_capabilities` 會把它們列在 `disabled_tools`，直接呼叫會返回 `tool_disabled`。
+- 被停用的工具不會出現在 `tools/list`，`get_capabilities` 只返回被停用工具的數量 `disabled_tool_count`，不會列出工具名稱；直接呼叫已停用工具會返回 `tool_disabled`。
 - `get_capabilities` 永遠保留，方便排查目前實際開放哪些工具。
 - `minimal` 目前停用：`get_academic_records`、`get_course_selection_list`、`get_study_map`、`get_tuition_bills`、`list_course_grades`、`list_course_exams`。
 
@@ -283,6 +283,8 @@ cityu-tronclass-mcp serve --profile minimal
 | `cityu-tronclass-mcp cache clear` | 只清除本機課件與校曆 PDF 快取，不動登入狀態 |
 
 > 舊的 `login`（Cookie 匯入或舊 Keycloak 登入）和 `setup` 本地設定頁仍然保留作相容用途，但通常只取得 TronClass 會話；若想同時使用 URP 課表／成績並保留長效 SSO，優先使用 `login-browser`。
+>
+> 設定頁的舊版密碼登入 `/api/login` 連續失敗 5 次會在本機鎖定 60 秒（HTTP 429 `too_many_attempts`）；CSRF token 每次開頁輪換，10 分鐘後失效。
 
 ### 隱私與資料流向
 
@@ -311,7 +313,7 @@ cityu-tronclass-mcp serve --profile minimal
 到 [GitHub Releases](https://github.com/lychee61670-max/CityU-Tronclass-MCP/releases) 下載最新的 `.whl` 與 `SHA256SUMS.txt`，核對校驗值後安裝：
 
 ```bash
-pip install cityu_tronclass_mcp-0.6.3-py3-none-any.whl
+pip install cityu_tronclass_mcp-0.7.0-py3-none-any.whl
 ```
 
 ### 方式三：原始碼 / `uv` 安裝
