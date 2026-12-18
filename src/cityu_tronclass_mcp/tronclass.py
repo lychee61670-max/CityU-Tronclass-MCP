@@ -47,6 +47,27 @@ PERSONAL_NAME_KEYS = frozenset({"name", "real_name", "nickname", "username"})
 RICH_TEXT_KEYS = frozenset(
     {"content", "description", "body", "course_outline", "syllabus", "announcement_content"}
 )
+ROLLCALL_SAFE_FIELDS = (
+    "rollcall_id",
+    "id",
+    "course_id",
+    "course_name",
+    "course_code",
+    "title",
+    "name",
+    "status",
+    "is_active",
+    "active",
+    "start_time",
+    "started_at",
+    "started_time",
+    "start_at",
+    "end_time",
+    "ended_at",
+    "created_at",
+    "updated_at",
+)
+ROLLCALL_SAFE_COURSE_FIELDS = ("id", "course_id", "name", "course_name", "code", "course_code")
 DEFAULT_APP_CACHE_TTL_SECONDS = 1800
 
 
@@ -130,6 +151,26 @@ def _scrub_sensitive_fields(
                 )
         return cleaned
     return obj
+
+
+def _sanitize_rollcall(item: Any) -> dict[str, Any]:
+    """Return only non-signin metadata from a TronClass active rollcall row."""
+    if not isinstance(item, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for key in ROLLCALL_SAFE_FIELDS:
+        if key in item:
+            cleaned[key] = _scrub_sensitive_fields(item[key])
+    course = item.get("course")
+    if isinstance(course, dict):
+        safe_course = {
+            k: _scrub_sensitive_fields(course[k])
+            for k in ROLLCALL_SAFE_COURSE_FIELDS
+            if k in course
+        }
+        if safe_course:
+            cleaned["course"] = safe_course
+    return cleaned
 
 
 class TronClassClient:
@@ -582,5 +623,5 @@ class TronClassClient:
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(rollcalls),
-            "rollcalls": _scrub_sensitive_fields(rollcalls),
+            "rollcalls": [_sanitize_rollcall(item) for item in rollcalls],
         }

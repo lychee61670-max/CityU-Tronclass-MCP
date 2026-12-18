@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hmac
 import json
 import re
 import secrets
@@ -171,9 +172,19 @@ class DownloadLinkBroker:
 
     def consume(self, token: str) -> DownloadTicket:
         now = self._clock()
+        matched_key: str | None = None
+        ticket: DownloadTicket | None = None
+        provided = token.encode("utf-8", errors="surrogatepass")
         with self._lock:
             self._purge_expired_tickets_locked(now)
-            ticket = self._tickets.pop(token, None)
+            # Compare pending high-entropy tokens with the constant-time helper
+            # so even a timing probe cannot learn a token prefix.
+            for candidate in self._tickets:
+                if hmac.compare_digest(candidate.encode("ascii"), provided):
+                    matched_key = candidate
+                    break
+            if matched_key is not None:
+                ticket = self._tickets.pop(matched_key, None)
         if ticket is None or ticket.expires_at <= now:
             raise AppError(
                 "download_ticket_invalid",

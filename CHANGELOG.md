@@ -2,6 +2,18 @@
 
 All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
+> Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
+
+## [0.6.3] - 2026-12-17
+
+### Security & Docs
+- **Persistent browser-profile transparency and controls**: README and SECURITY now state explicitly that the default `browser-profile` contains Microsoft/CityU SSO session data protected only by OS account permissions and browser storage, not by the project's Fernet/Keyring vault, and is weaker than `session.enc`. The first persistent `login-browser` run prints a one-time risk warning to stderr, and `CITYU_TRONCLASS_MCP_EPHEMERAL=1` (or `--ephemeral`) uses a temporary profile deleted after login. `logout` continues to remove the persistent profile.
+- **One-time download capability hardening**: Download tokens are compared with `hmac.compare_digest` under lock; invalid, expired, and already-used tokens share the same 404 response. Added tests for the default 120s expiry at 121s, concurrent single-use redemption, and token absence from logs. Uvicorn access logging is disabled by default so `/downloads/<token>` paths are not recorded.
+- **Active rollcall whitelist**: `list_active_rollcalls` now returns only safe metadata fields (course, status/active, timing) and drops numeric codes, PINs, QR payloads, location, coordinates, and other unexpected upstream fields.
+- **Rate-limit circuit breaker and URP retry**: Added process-wide per-host circuit breakers that open for 60 seconds after 3 consecutive HTTP 429/403 responses and expose `已熔斷` / `正常` state via `status` and `get_capabilities` (`circuit_breakers`). URP GET and POST requests now use the same 429/5xx retry/backoff path as TronClass and public modules.
+- **Optional tool disabling**: Added `CITYU_TRONCLASS_MCP_DISABLE_TOOLS` and `serve --profile minimal` to hide high-sensitivity tools (grades, exams, tuition, study map, course selection) from `tools/list`; `get_capabilities` reports `disabled_tools`, and direct calls return `tool_disabled`.
+- **Documentation and release hygiene**: Added the unofficial-tool / school IT policy / own-account disclaimer to README, documented `CITYU_TRONCLASS_MCP_EPHEMERAL` and session-passphrase env handling, added a loopback-only warning comment to `docker-compose.yml`, and added `CDP` dynamic-port/timeout-cleanup tests.
+
 ## [0.6.2] - 2026-12-17
 
 ### Long-Lived Browser SSO

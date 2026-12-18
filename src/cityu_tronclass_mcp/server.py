@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import traceback
+from collections.abc import Iterable
 from functools import wraps
 from typing import Any
 
@@ -42,6 +43,17 @@ from .vault import SessionVault
 logger = logging.getLogger(__name__)
 
 DEBUG_ENV = "CITYU_TRONCLASS_MCP_DEBUG"
+DISABLE_TOOLS_ENV = "CITYU_TRONCLASS_MCP_DISABLE_TOOLS"
+MINIMAL_PROFILE_DISABLED_TOOLS = frozenset(
+    {
+        "get_academic_records",
+        "get_course_selection_list",
+        "get_study_map",
+        "get_tuition_bills",
+        "list_course_grades",
+        "list_course_exams",
+    }
+)
 DEBUG_SECRET_RE = re.compile(r"(?i)(cookie|authorization|token|signature|sig|secret|password)([=:]\s*)([^\s,;]+)")
 
 SERVER_INSTRUCTIONS = (
@@ -64,6 +76,35 @@ def _debug_enabled() -> bool:
     return os.environ.get(DEBUG_ENV, "").strip().lower() in {"1", "true", "yes"}
 
 
+def parse_disabled_tool_names(raw: str) -> set[str]:
+    """Parse comma/whitespace-separated tool names from an environment value."""
+    return {part.strip() for part in re.split(r"[,;\s]+", raw) if part.strip()}
+
+
+def resolve_disabled_tools(
+    *,
+    disabled_tools: Iterable[str] | None = None,
+    profile: str = "full",
+) -> frozenset[str]:
+    """Resolve disabled tools from explicit names, environment, and minimal profile."""
+    requested: set[str] = set()
+    if disabled_tools is None:
+        requested.update(parse_disabled_tool_names(os.environ.get(DISABLE_TOOLS_ENV, "")))
+    else:
+        requested.update(str(name).strip() for name in disabled_tools if str(name).strip())
+    normalized_profile = (profile or "full").strip().lower()
+    if normalized_profile == "minimal":
+        requested.update(MINIMAL_PROFILE_DISABLED_TOOLS)
+    elif normalized_profile != "full":
+        raise AppError(
+            "invalid_profile",
+            f"不支援的工具設定檔：{profile}",
+            hint="請使用 `--profile full` 或 `--profile minimal`。",
+        )
+    requested.discard("get_capabilities")
+    return frozenset(requested)
+
+
 def _to_call_result(payload: dict[str, Any], *, is_error: bool) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
@@ -82,9 +123,13 @@ def build_server(
     urp_services: UrpServicesClient | None = None,
     download_base_url: str = "",
     allow_local_download_server: bool = True,
+    profile: str = "full",
+    disabled_tools: Iterable[str] | None = None,
 ) -> MCPServer:
     """Create and configure the CityU-Tronclass-MCP server."""
     resolved_paths = paths or resolve_paths()
+    normalized_profile = (profile or "full").strip().lower()
+    disabled = resolve_disabled_tools(disabled_tools=disabled_tools, profile=normalized_profile)
     session_vault = vault or SessionVault(resolved_paths)
     client_http = http_client or TronClassHttpClient(session_vault)
     tc = tronclass or TronClassClient(client_http)
@@ -119,6 +164,8 @@ def build_server(
         auth_required: bool | None = True,
     ):
         def decorate(fn):
+            if fn.__name__ in disabled:
+                return fn
             if auth_required is False:
                 public_tool_names.append(fn.__name__)
             elif auth_required is True:
@@ -162,6 +209,8 @@ def build_server(
             "ok": True,
             "version": __version__,
             "auth": auth_status,
+            "profile": normalized_profile,
+            "disabled_tools": sorted(disabled),
             "public_tools": list(public_tool_names),
             "authenticated_tools": list(authenticated_tool_names),
             "login_instructions": (
@@ -559,5 +608,27 @@ def build_server(
         else:
             payload["ics_content_omitted"] = True
         return payload
+
+    if disabled:
+        original_call_tool = server.call_tool
+
+        async def _call_tool_with_disabled_guard(
+            name: str,
+            arguments: dict[str, Any],
+            context: Any = None,
+        ) -> Any:
+            if name in disabled:
+                err = AppError(
+                    "tool_disabled",
+                    f"工具 `{name}` 已被停用，不會向模型開放。",
+                    hint=(
+                        f"請從環境變數 {DISABLE_TOOLS_ENV} 移除此工具，"
+                        "或改用 `--profile full`。"
+                    ),
+                ).to_result()
+                return _to_call_result(err, is_error=True)
+            return await original_call_tool(name, arguments, context)
+
+        server.call_tool = _call_tool_with_disabled_guard  # type: ignore[method-assign]
 
     return server

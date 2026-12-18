@@ -25,6 +25,7 @@ from .config import (
 from .errors import AppError
 from .http_client import (
     ensure_allowed_url,
+    get_shared_circuit_breaker,
     get_shared_rate_limiter,
     request_get_with_retry,
     stream_download_verified,
@@ -117,8 +118,14 @@ def _fetch_verified_html(url: str, *, transport: httpx.BaseTransport | None = No
             ensure_allowed_url(current, allowed_hosts=ALLOWED_CALENDAR_HOSTS, error_code="disallowed_calendar_host")
             host = (urlparse(current).hostname or "cityu.edu.mo").lower()
             limiter = get_shared_rate_limiter(host, rpm=30)
+            breaker = get_shared_circuit_breaker(host)
             try:
-                resp = request_get_with_retry(client, current, rate_limiter=limiter)
+                resp = request_get_with_retry(
+                    client,
+                    current,
+                    rate_limiter=limiter,
+                    circuit_breaker=breaker,
+                )
             except httpx.HTTPError as exc:
                 raise AppError(
                     "calendar_fetch_failed",

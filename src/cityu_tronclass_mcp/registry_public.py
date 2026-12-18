@@ -18,7 +18,12 @@ from .config import (
     build_ssl_context,
 )
 from .errors import AppError
-from .http_client import ensure_allowed_url, get_shared_rate_limiter, request_get_with_retry
+from .http_client import (
+    ensure_allowed_url,
+    get_shared_circuit_breaker,
+    get_shared_rate_limiter,
+    request_get_with_retry,
+)
 
 REGISTRY_CATEGORY_BY_LANG: dict[str, int | None] = {
     "zh": 22,  # 通知公告
@@ -101,6 +106,7 @@ def _get_verified_registry(
 
     current = url
     limiter = get_shared_rate_limiter(ALLOWED_REGISTRY_HOSTS and "registry.cityu.edu.mo", rpm=30)
+    breaker = get_shared_circuit_breaker("registry.cityu.edu.mo")
     with httpx.Client(**kwargs) as client:
         for hop in range(6):
             ensure_allowed_url(
@@ -112,6 +118,7 @@ def _get_verified_registry(
                     current,
                     params=params if hop == 0 else None,
                     rate_limiter=limiter,
+                    circuit_breaker=breaker,
                 )
             except httpx.HTTPError as exc:
                 raise AppError(

@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 
+import httpx
 from bs4 import BeautifulSoup, Tag
 from pydantic import BaseModel
 
@@ -366,6 +367,7 @@ class UrpTimetableClient(UrpBaseClient):
         transport: Any = None,
         tronclass: Any = None,
         rate_limiter: Any = None,
+        circuit_breaker: Any = None,
     ) -> None:
         super().__init__(
             vault,
@@ -374,6 +376,7 @@ class UrpTimetableClient(UrpBaseClient):
             transport=transport,
             tronclass=tronclass,
             rate_limiter=rate_limiter,
+            circuit_breaker=circuit_breaker,
         )
 
     def _open_schedule_page(self, client: Any) -> tuple[BeautifulSoup, str]:
@@ -402,7 +405,10 @@ class UrpTimetableClient(UrpBaseClient):
             data.update(overrides)
         data["__EVENTTARGET"] = event_target
         data["__EVENTARGUMENT"] = event_argument
-        resp = client.post(page_url, data=data)
+        try:
+            resp = self._request_post(client, page_url, data=data)
+        except httpx.HTTPError as exc:
+            raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
         if 300 <= resp.status_code < 400 and resp.headers.get("location"):
             resp = self._follow_urp_url(client, urljoin(page_url, resp.headers["location"]))
         if resp.status_code >= 400:
