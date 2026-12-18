@@ -17,7 +17,7 @@ import pytest
 
 from cityu_tronclass_mcp import materials, setup_web
 from cityu_tronclass_mcp.config import resolve_paths
-from cityu_tronclass_mcp.download_links import DownloadLinkBroker
+from cityu_tronclass_mcp.download_links import AGENT_ORPHAN_UPLOAD_RE, DownloadLinkBroker
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.http_client import TronClassHttpClient
 from cityu_tronclass_mcp.setup_web import CsrfTokenStore, LoginAttemptLimiter, _make_setup_server
@@ -87,32 +87,38 @@ def test_setup_server_rotates_csrf_and_limits_password_failures(isolated_env: Pa
             return True
 
     class FakeAuth:
-        def __init__(self) -> None:
+        def __init__(self, limiter: LoginAttemptLimiter) -> None:
             self.calls = 0
+            self.limiter = limiter
 
         def login_with_password(self, username: str, password: str) -> object:
+            self.limiter.check()
             self.calls += 1
             if password == "correct-password":
+                self.limiter.record_success()
                 return SimpleRecord()
+            self.limiter.record_failure()
             raise AppError("invalid_credentials", "帳號或密碼錯誤。")
 
         def import_cookie_header(self, cookie_header: str, *, verify: bool = True) -> object:
             raise AssertionError("not used")
+
+        def login_retry_after_seconds(self) -> int:
+            return self.limiter.retry_after_seconds()
 
     class SimpleRecord:
         auth_method = "keycloak_cas"
 
     now = [0.0]
     vault = FakeVault()
-    auth = FakeAuth()
     csrf_store = CsrfTokenStore(ttl_seconds=600.0, clock=lambda: now[0])
     limiter = LoginAttemptLimiter(max_failures=5, lockout_seconds=60.0, clock=lambda: now[0])
+    auth = FakeAuth(limiter)
     server = _make_setup_server(
         vault=vault,  # type: ignore[arg-type]
         auth=auth,  # type: ignore[arg-type]
         port=0,
         csrf_store=csrf_store,
-        login_limiter=limiter,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -291,6 +297,26 @@ def test_agent_orphan_purge_waits_for_upload_lock(isolated_env: Path) -> None:
     worker.join(timeout=5.0)
     assert not worker.is_alive()
     assert not orphan.exists()
+
+
+def test_agent_orphan_regex_matches_generated_staging_name(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    vault = SessionVault(resolve_paths())
+
+    def fake_download(vault, upload_id, staged_path, **kwargs):  # type: ignore[no-untyped-def]
+        staged_path.write_bytes(b"ok")
+        return "notes.txt", {}, "https://tronclass.cityu.edu.mo/api/uploads/7/blob"
+
+    monkeypatch.setattr(materials, "_download_upload_to_staged_path", fake_download)
+    staged_path, filename = materials.download_upload_to_temp(vault, 7, tmp_path)
+    match = AGENT_ORPHAN_UPLOAD_RE.match(staged_path.name)
+    assert match is not None
+    assert match.group(1) == "7"
+    assert filename == "notes.txt"
+    staged_path.unlink()
 
 
 def test_setup_web_exports_expected_names() -> None:

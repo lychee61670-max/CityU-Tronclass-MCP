@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 from collections import Counter
 from pathlib import Path
@@ -14,7 +15,7 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 
-from cityu_tronclass_mcp import browser_login, config, http_server, materials, urp_base
+from cityu_tronclass_mcp import browser_login, config, download_links, http_server, materials, urp_base
 from cityu_tronclass_mcp import vault as vault_mod
 from cityu_tronclass_mcp.download_links import DownloadLinkBroker
 from cityu_tronclass_mcp.errors import AppError
@@ -316,6 +317,56 @@ def test_download_ticket_expires_and_rejects_public_placeholders(tmp_path: Path)
             has_tls=True,
         )
     assert placeholder.value.code == "http_auth_required"
+
+
+def test_download_ticket_compare_count_is_fixed(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault = SessionVault(config.resolve_paths())
+    _seed_vault(vault)
+    http_cli = TronClassHttpClient(vault, rpm=6000, transport=httpx.MockTransport(lambda _r: httpx.Response(404)))
+    broker = DownloadLinkBroker(
+        vault,
+        http_client=http_cli,
+        tronclass=TronClassClient(http_cli),
+        cache_dir=config.resolve_paths().cache_dir,
+        public_base_url="https://mcp.example.com",
+        allow_local_server=False,
+        max_pending=8,
+    )
+    compare_calls: list[tuple[bytes, bytes]] = []
+    real_compare = hmac.compare_digest
+
+    def counting_compare(left: bytes, right: bytes) -> bool:
+        compare_calls.append((left, right))
+        return real_compare(left, right)
+
+    monkeypatch.setattr(
+        download_links,
+        "hmac",
+        SimpleNamespace(compare_digest=counting_compare),
+    )
+
+    def issue_token() -> str:
+        issued = broker.issue(upload_id=1, course_id=2, filename="a.txt")
+        return urlparse(issued["download_url"]).path.rsplit("/", 1)[-1]
+
+    first = issue_token()
+    broker.consume(first)
+    assert len(compare_calls) == 8
+
+    compare_calls.clear()
+    tokens = [issue_token() for _ in range(3)]
+    broker.consume(tokens[1])
+    assert len(compare_calls) == 8
+
+    compare_calls.clear()
+    with pytest.raises(AppError) as invalid:
+        broker.consume("not-a-real-token")
+    assert invalid.value.code == "download_ticket_invalid"
+    assert len(compare_calls) == 8
+    broker.close()
 
 
 def test_cdp_call_ignores_http_proxy_and_rejects_remote_targets(monkeypatch: pytest.MonkeyPatch) -> None:

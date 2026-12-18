@@ -6,7 +6,6 @@ import hmac
 import html
 import json
 import logging
-import math
 import secrets
 import threading
 import time
@@ -16,7 +15,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .auth import KeycloakCasAuth
+from .auth import (
+    LOGIN_LOCKOUT_SECONDS,
+    LOGIN_MAX_FAILURES,
+    KeycloakCasAuth,
+    LoginAttemptLimiter,
+)
 from .browser_login import is_ephemeral_env, login_via_browser, maybe_warn_profile_risk
 from .errors import AppError
 from .http_client import TronClassHttpClient
@@ -26,8 +30,6 @@ from .vault import SessionVault
 logger = logging.getLogger(__name__)
 CSRF_TOKEN_TTL_SECONDS = 600.0
 MAX_ACTIVE_CSRF_TOKENS = 128
-LOGIN_MAX_FAILURES = 5
-LOGIN_LOCKOUT_SECONDS = 60.0
 
 
 class CsrfTokenStore:
@@ -73,62 +75,6 @@ class CsrfTokenStore:
                 if hmac.compare_digest(candidate.encode("ascii"), provided):
                     return True
         return False
-
-
-class LoginAttemptLimiter:
-    """In-memory local lockout for the legacy setup password endpoint."""
-
-    def __init__(
-        self,
-        *,
-        max_failures: int = LOGIN_MAX_FAILURES,
-        lockout_seconds: float = LOGIN_LOCKOUT_SECONDS,
-        clock: Any = time.monotonic,
-    ) -> None:
-        self.max_failures = max(1, int(max_failures))
-        self.lockout_seconds = max(1.0, float(lockout_seconds))
-        self._clock = clock
-        self._lock = threading.Lock()
-        self._failures = 0
-        self._locked_until = 0.0
-
-    def _refresh_locked(self, now: float) -> None:
-        if self._locked_until and now >= self._locked_until:
-            self._locked_until = 0.0
-            self._failures = 0
-
-    def check(self) -> None:
-        with self._lock:
-            now = self._clock()
-            self._refresh_locked(now)
-            if self._locked_until > now:
-                remaining = max(1, math.ceil(self._locked_until - now))
-                raise AppError(
-                    "too_many_attempts",
-                    f"密碼登入嘗試過於頻繁，已暫停 {remaining} 秒。",
-                    hint="請稍後再試，或改用瀏覽器完成 Microsoft SSO 登入。",
-                )
-
-    def record_failure(self) -> None:
-        with self._lock:
-            now = self._clock()
-            self._refresh_locked(now)
-            self._failures += 1
-            if self._failures >= self.max_failures:
-                self._locked_until = now + self.lockout_seconds
-
-    def record_success(self) -> None:
-        with self._lock:
-            self._failures = 0
-            self._locked_until = 0.0
-
-    def retry_after_seconds(self) -> int:
-        with self._lock:
-            now = self._clock()
-            self._refresh_locked(now)
-            if self._locked_until > now:
-                return max(1, math.ceil(self._locked_until - now))
-            return 0
 
 
 def _validate_local_headers(
@@ -361,9 +307,17 @@ def _make_setup_server(
 ) -> ThreadingHTTPServer:
     """Build the local-only setup HTTP server without starting its event loop."""
     session_vault = vault or SessionVault()
-    cas_auth = auth or KeycloakCasAuth()
+    login_attempts = login_limiter or LoginAttemptLimiter(
+        max_failures=LOGIN_MAX_FAILURES,
+        lockout_seconds=LOGIN_LOCKOUT_SECONDS,
+    )
+    if auth is None:
+        cas_auth: Any = KeycloakCasAuth(login_limiter=login_attempts)
+    else:
+        cas_auth = auth
+        if isinstance(cas_auth, KeycloakCasAuth) and login_limiter is not None:
+            cas_auth.login_limiter = login_attempts
     csrf_tokens = csrf_store or CsrfTokenStore()
-    login_attempts = login_limiter or LoginAttemptLimiter()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -460,20 +414,26 @@ def _make_setup_server(
                     return
                 if self.path == "/api/login":
                     try:
-                        login_attempts.check()
-                    except AppError as exc:
-                        self._send_json(
-                            {**exc.to_result(), "status": session_vault.status(include_local_path=False)},
-                            code=429,
-                            headers={"Retry-After": str(login_attempts.retry_after_seconds())},
-                        )
-                        return
-                    try:
                         record = cas_auth.login_with_password(form.get("username", ""), form.get("password", ""))
-                    except Exception:
-                        login_attempts.record_failure()
+                    except AppError as exc:
+                        if exc.code == "too_many_attempts":
+                            retry_after_fn = getattr(cas_auth, "login_retry_after_seconds", None)
+                            retry_after = int(retry_after_fn()) if callable(retry_after_fn) else 0
+                            headers = (
+                                {"Retry-After": str(max(1, retry_after))}
+                                if retry_after > 0
+                                else None
+                            )
+                            self._send_json(
+                                {
+                                    **exc.to_result(),
+                                    "status": session_vault.status(include_local_path=False),
+                                },
+                                code=429,
+                                headers=headers,
+                            )
+                            return
                         raise
-                    login_attempts.record_success()
                     session_vault.save(record)
                     self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
                     return

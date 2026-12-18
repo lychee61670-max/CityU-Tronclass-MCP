@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import hmac
 import json
 import re
@@ -31,6 +32,7 @@ ORPHAN_AGENT_DOWNLOAD_MAX_AGE_SECONDS = 600
 DEFAULT_LOCAL_DOWNLOAD_MAX_REQUESTS = 60
 DEFAULT_LOCAL_DOWNLOAD_RATE_WINDOW_SECONDS = 10.0
 AGENT_ORPHAN_UPLOAD_RE = re.compile(r"^\.agent_(\d+)_.*\.part$")
+EMPTY_TOKEN_DIGEST = b"\x00" * hashlib.sha256().digest_size
 _DOWNLOAD_BROKERS: dict[int, tuple[Any, DownloadLinkBroker]] = {}
 
 
@@ -220,15 +222,25 @@ class DownloadLinkBroker:
         now = self._clock()
         matched_key: str | None = None
         ticket: DownloadTicket | None = None
-        provided = token.encode("utf-8", errors="surrogatepass")
+        provided_digest = hashlib.sha256(
+            token.encode("utf-8", errors="surrogatepass")
+        ).digest()
         with self._lock:
             self._purge_expired_tickets_locked(now)
-            # Compare pending high-entropy tokens with the constant-time helper
-            # so even a timing probe cannot learn a token prefix.
-            for candidate in self._tickets:
-                if hmac.compare_digest(candidate.encode("ascii"), provided):
+            entries = [
+                (candidate, hashlib.sha256(candidate.encode("ascii")).digest())
+                for candidate in self._tickets
+            ]
+            # Always perform the same number of constant-time digest comparisons
+            # so the loop length does not reveal the current pending-ticket count.
+            for index in range(self.max_pending):
+                if index < len(entries):
+                    candidate, candidate_digest = entries[index]
+                else:
+                    candidate, candidate_digest = "", EMPTY_TOKEN_DIGEST
+                is_match = hmac.compare_digest(candidate_digest, provided_digest)
+                if is_match and candidate:
                     matched_key = candidate
-                    break
             if matched_key is not None:
                 ticket = self._tickets.pop(matched_key, None)
         if ticket is None or ticket.expires_at <= now:

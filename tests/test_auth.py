@@ -5,7 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from cityu_tronclass_mcp.auth import KeycloakCasAuth, parse_cookie_header
+from cityu_tronclass_mcp.auth import KeycloakCasAuth, LoginAttemptLimiter, parse_cookie_header
 from cityu_tronclass_mcp.config import resolve_paths
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.http_client import TronClassHttpClient
@@ -85,6 +85,38 @@ def test_keycloak_cas_login_flow() -> None:
     assert record.auth_method == "keycloak_cas"
     assert record.account_hint == "B22****34"
     assert any(c.name == "session" and c.value == "tc-sess-999" for c in record.cookies)
+
+
+def test_keycloak_cas_login_with_password_enforces_builtin_lockout() -> None:
+    now = [0.0]
+    limiter = LoginAttemptLimiter(max_failures=2, lockout_seconds=60.0, clock=lambda: now[0])
+    auth = KeycloakCasAuth(login_limiter=limiter)
+    attempts = 0
+
+    def fail(username: str, password: str) -> SessionRecord:
+        nonlocal attempts
+        attempts += 1
+        raise AppError("auth_failed", "bad credentials")
+
+    auth._login_with_password_once = fail  # type: ignore[method-assign]
+    for _ in range(2):
+        with pytest.raises(AppError) as failure:
+            auth.login_with_password("B22091234", "wrong")
+        assert failure.value.code == "auth_failed"
+    with pytest.raises(AppError) as blocked:
+        auth.login_with_password("B22091234", "correct")
+    assert blocked.value.code == "too_many_attempts"
+    assert attempts == 2
+    assert auth.login_retry_after_seconds() == 60
+
+    now[0] = 61.0
+    expected = SessionRecord(
+        cookies=[StoredCookie(name="session", value="tc", domain="tronclass.cityu.edu.mo")],
+        auth_method="keycloak_cas",
+    )
+    auth._login_with_password_once = lambda username, password: expected  # type: ignore[method-assign]
+    assert auth.login_with_password("B22091234", "correct") is expected
+    assert auth.login_retry_after_seconds() == 0
 
 
 def test_http_client_blocks_disallowed_hosts_and_detects_expiry() -> None:

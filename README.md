@@ -158,7 +158,7 @@ cityu-tronclass-mcp export-session \
       cityu-tronclass-mcp cityu-tronclass-mcp import-session --in -
 ```
 
-> 口令僅透過環境變數傳遞，請勿寫入命令參數或 shell history；匯入完成後可執行 `unset CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE`。容器預設只綁定 loopback；對外部署請設定 TLS 或受信任的 HTTPS 反向代理，詳見 [SECURITY.md](SECURITY.md)。
+> 口令僅透過環境變數傳遞，請勿寫入命令參數或 shell history；匯入完成後可執行 `unset CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE`。容器預設停用 OS Keyring；若未設定 `CITYU_TRONCLASS_MCP_VAULT_KEY`，金鑰會以明文 `.vault.key` 與 `session.enc` 一起存放在資料卷中，建議透過環境變數或 Docker secret 注入金鑰。容器預設只綁定 loopback；對外部署請設定 TLS 或受信任的 HTTPS 反向代理，詳見 [SECURITY.md](SECURITY.md)。
 
 ### 首次登入
 
@@ -318,7 +318,7 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 | :--- | :--- |
 | **資料存取** | TronClass、URP、圖書館個人帳戶與公開資源均只連線至官方站點；所有查詢均為唯讀，資訊會傳送給所選用的 AI 客戶端與模型服務商。 |
 | **寫入操作** | 僅 `book_seminar_room`（URP 研討室借用）與 `renew_library_loans`（圖書館續借）會向校方或圖書館提交資料；僅在使用者明確要求時執行，不自動重試，提交結果仍需學校或圖書館審批。 |
-| **登入與憑據** | MCP 工具不接受或回傳密碼、Cookie 或 Session Token。會話 Cookie 以 Fernet 加密保存於 `session.enc`，金鑰優先存於 OS Keyring；`browser-profile` 內含 Microsoft SSO，僅依賴系統帳號權限保護，不在加密範圍內，共用電腦建議使用 `--ephemeral`。 |
+| **登入與憑據** | MCP 工具不接受或回傳密碼、Cookie 或 Session Token。會話 Cookie 以 Fernet 加密保存於 `session.enc`，金鑰優先存於 OS Keyring；沒有 OS Keyring 時會以明文 `.vault.key` 存在 `session.enc` 旁，建議改用 `CITYU_TRONCLASS_MCP_VAULT_KEY` 注入金鑰。`browser-profile` 內含 Microsoft SSO，僅依賴系統帳號權限保護，不在加密範圍內，共用電腦建議使用 `--ephemeral`。 |
 | **課件下載** | `list_course_files` 僅提供檔案位置與下載權限；`get_course_file_download_link` 簽發 120 秒有效、限用一次的下載連結（上限 25 MB），由 Agent 自行下載，不接觸學校 Cookie。 |
 | **本機寫入** | `.ics` 匯出僅能寫入 `~/Downloads` 或 `CITYU_TRONCLASS_MCP_EXPORT_DIR`；不修改其他本機檔案。 |
 | **限速與快取** | TronClass／URP 各預設 120 RPM，公開站點 30 RPM；連續 3 次 HTTP 429／403 會熔斷 60 秒；清單快取 30 秒、章節快取 10 分鐘。 |

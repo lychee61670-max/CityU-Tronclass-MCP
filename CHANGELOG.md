@@ -4,6 +4,15 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.8.1] - 2026-12-19
+
+### Security & Documentation (Issue #9)
+- **Built-in password login throttle**: Moved `LoginAttemptLimiter` into `auth.py` and wired it into `KeycloakCasAuth.login_with_password()` itself, so the legacy 5-consecutive-failure / 60-second lockout protects the setup page `/api/login`, CLI, and any future direct caller. The setup endpoint maps `too_many_attempts` to HTTP 429 with `Retry-After`; a successful login resets the counter. `setup_web` still re-exports the limiter and constants for compatibility.
+- **Accurate password wording**: `SECURITY.md` now states that legacy Keycloak CAS passwords are ordinary in-memory Python strings used only for the HTTPS POST, never written to disk or logs, and not actively zeroed in memory.
+- **Fallback key warning**: README now highlights that containers without OS Keyring write `.vault.key` in plaintext beside `session.enc` unless `CITYU_TRONCLASS_MCP_VAULT_KEY` is injected (recommended via environment variable or Docker secret).
+- **Fixed-count download ticket comparison**: `DownloadLinkBroker.consume()` hashes the provided token and always performs `max_pending` constant-time digest comparisons under lock, so timing does not reveal the pending-ticket count. Added tests for fixed comparison count and for keeping the orphan `.agent_<upload_id>_*.part` naming synchronized with the orphan-cleanup regex.
+- Confirmed `book_seminar_room` uses the non-retrying single-submission POST path (`_request_post_once`, `max_retries=0`).
+
 ## [0.8.0] - 2026-12-19
 
 ### Added

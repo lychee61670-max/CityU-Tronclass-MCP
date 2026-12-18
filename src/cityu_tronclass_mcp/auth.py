@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+import threading
+import time
 from http.cookiejar import Cookie
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -20,6 +23,65 @@ from .config import (
 )
 from .errors import AppError
 from .vault import SessionRecord, StoredCookie, mask_account
+
+LOGIN_MAX_FAILURES = 5
+LOGIN_LOCKOUT_SECONDS = 60.0
+
+
+class LoginAttemptLimiter:
+    """In-memory lockout for repeated password login failures."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = LOGIN_MAX_FAILURES,
+        lockout_seconds: float = LOGIN_LOCKOUT_SECONDS,
+        clock: Any = time.monotonic,
+    ) -> None:
+        self.max_failures = max(1, int(max_failures))
+        self.lockout_seconds = max(1.0, float(lockout_seconds))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._failures = 0
+        self._locked_until = 0.0
+
+    def _refresh_locked(self, now: float) -> None:
+        if self._locked_until and now >= self._locked_until:
+            self._locked_until = 0.0
+            self._failures = 0
+
+    def check(self) -> None:
+        with self._lock:
+            now = self._clock()
+            self._refresh_locked(now)
+            if self._locked_until > now:
+                remaining = max(1, math.ceil(self._locked_until - now))
+                raise AppError(
+                    "too_many_attempts",
+                    f"密碼登入嘗試過於頻繁，已暫停 {remaining} 秒。",
+                    hint="請稍後再試，或改用瀏覽器完成 Microsoft SSO 登入。",
+                )
+
+    def record_failure(self) -> None:
+        with self._lock:
+            now = self._clock()
+            self._refresh_locked(now)
+            self._failures += 1
+            if self._failures >= self.max_failures:
+                self._locked_until = now + self.lockout_seconds
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+            self._locked_until = 0.0
+
+    def retry_after_seconds(self) -> int:
+        with self._lock:
+            now = self._clock()
+            self._refresh_locked(now)
+            if self._locked_until > now:
+                return max(1, math.ceil(self._locked_until - now))
+            return 0
 
 
 def _extract_cookies_from_client(client: httpx.Client) -> list[StoredCookie]:
@@ -96,11 +158,13 @@ class KeycloakCasAuth:
         login_url: str = LOGIN_URL,
         timeout: float = 20.0,
         transport: httpx.BaseTransport | None = None,
+        login_limiter: LoginAttemptLimiter | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.login_url = login_url
         self.timeout = timeout
         self._transport = transport
+        self.login_limiter = login_limiter or LoginAttemptLimiter()
 
     def _make_client(self, cookies: httpx.Cookies | None = None) -> httpx.Client:
         kwargs: dict[str, Any] = {
@@ -176,6 +240,20 @@ class KeycloakCasAuth:
         )
 
     def login_with_password(self, username: str, password: str) -> SessionRecord:
+        self.login_limiter.check()
+        try:
+            record = self._login_with_password_once(username, password)
+        except Exception:
+            self.login_limiter.record_failure()
+            raise
+        self.login_limiter.record_success()
+        return record
+
+    def login_retry_after_seconds(self) -> int:
+        """Return remaining password-login lockout seconds for HTTP Retry-After."""
+        return self.login_limiter.retry_after_seconds()
+
+    def _login_with_password_once(self, username: str, password: str) -> SessionRecord:
         clean_user = username.strip()
         if not clean_user or not password:
             raise AppError("invalid_input", "學號與密碼不可為空。")
