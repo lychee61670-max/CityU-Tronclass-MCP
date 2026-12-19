@@ -953,12 +953,14 @@ def test_p2_mcp_contract_optional_cli_docs_semver_redirect_and_stdio_e2e(
     # Real subprocess stdio MCP initialize + tools/call e2e handshake
     env = os.environ.copy()
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONUTF8"] = "1"
     proc = subprocess.Popen(
         [sys.executable, "-m", "cityu_tronclass_mcp", "serve", "--transport", "stdio"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         env=env,
     )
     try:

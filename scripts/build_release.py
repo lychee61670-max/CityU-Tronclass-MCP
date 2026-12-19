@@ -122,6 +122,7 @@ def _verify_stdio_mcp_handshake(cli_exe: Path, env: dict[str, str]) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         env=env,
     )
     try:
@@ -186,17 +187,47 @@ def _verify_single_artifact_install(artifact_path: Path, *, run_handshake: bool)
         env = os.environ.copy()
         env["CITYU_TRONCLASS_MCP_HOME"] = str(mcp_home)
         env["CITYU_TRONCLASS_MCP_DISABLE_KEYRING"] = "1"
+        env["PYTHONUTF8"] = "1"
 
-        v1 = subprocess.run([str(cli_exe), "--version"], capture_output=True, text=True, check=True, env=env)
-        v2 = subprocess.run([str(alias_exe), "--version"], capture_output=True, text=True, check=True, env=env)
+        v1 = subprocess.run(
+            [str(cli_exe), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+            env=env,
+        )
+        v2 = subprocess.run(
+            [str(alias_exe), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+            env=env,
+        )
         status_proc = subprocess.run(
-            [str(cli_exe), "status"], capture_output=True, text=True, check=True, env=env
+            [str(cli_exe), "status"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+            env=env,
         )
         doc_proc = subprocess.run(
-            [str(cli_exe), "doctor"], capture_output=True, text=True, check=True, env=env
+            [str(cli_exe), "doctor"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+            env=env,
         )
         skill_proc = subprocess.run(
-            [str(cli_exe), "skill", "export"], capture_output=True, text=True, check=True, env=env
+            [str(cli_exe), "skill", "export"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+            env=env,
         )
 
         status_json = json.loads(status_proc.stdout)
