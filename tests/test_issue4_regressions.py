@@ -108,7 +108,11 @@ def test_ephemeral_env_login_leaves_no_persistent_browser_profile(
         "_cdp_get_cookies",
         lambda _ws: [{"name": "session", "value": "tc", "domain": config.TRONCLASS_HOST, "path": "/"}],
     )
-    monkeypatch.setattr(browser_login, "_verify_and_find_timetable_url", lambda _cookies: ("B22****34", None))
+    monkeypatch.setattr(
+        browser_login,
+        "_verify_and_find_timetable_url",
+        lambda _cookies: ("B22****34", None, ""),
+    )
     monkeypatch.setattr(browser_login, "_cdp_close_browser", lambda *_a, **_k: None)
     monkeypatch.setattr(browser_login, "_terminate_browser_tree", lambda _proc: None)
 

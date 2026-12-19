@@ -54,6 +54,7 @@ from cityu_tronclass_mcp.vault import (
     SessionRecord,
     SessionVault,
     StoredCookie,
+    account_key_from_identifier,
     export_portable_session,
 )
 
@@ -600,6 +601,8 @@ def test_p1_2_setup_fragment_cookie_handshake_and_import_session_preserves_libra
         SessionRecord(
             cookies=[StoredCookie(name="session", value="imported-tc", domain=config.TRONCLASS_HOST)],
             auth_method="browser_sso",
+            account_hint="B22****01",
+            account_key=account_key_from_identifier("B22000001"),
         )
     )
     bundle_file = tmp_path / "session.bundle"
@@ -609,6 +612,8 @@ def test_p1_2_setup_fragment_cookie_handshake_and_import_session_preserves_libra
         SessionRecord(
             cookies=[StoredCookie(name="JSESSIONID", value="keep-primo", domain=config.PRIMO_HOST)],
             auth_method="browser_sso",
+            account_hint="B22****01",
+            account_key=account_key_from_identifier("B22000001"),
         )
     )
     monkeypatch.setenv("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "strong-passphrase-123")

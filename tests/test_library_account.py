@@ -20,7 +20,12 @@ from cityu_tronclass_mcp.library_login import (
     attach_existing_library_cookies,
     merge_library_cookies,
 )
-from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
+from cityu_tronclass_mcp.vault import (
+    SessionRecord,
+    SessionVault,
+    StoredCookie,
+    account_key_from_identifier,
+)
 
 
 def _seed_vault(*, with_primo: bool = True) -> SessionVault:
@@ -268,9 +273,21 @@ def test_library_cookie_merge_and_filter() -> None:
 
 def test_login_browser_refresh_preserves_existing_library_cookies(isolated_env: Path) -> None:
     vault = _seed_vault(with_primo=True)
+    existing = vault.load()
+    assert existing is not None
+    vault.save(
+        existing.model_copy(
+            update={
+                "account_hint": "B22****01",
+                "account_key": account_key_from_identifier("B22000001"),
+            }
+        )
+    )
     refreshed = SessionRecord(
         cookies=[StoredCookie(name="session", value="tc-new", domain="tronclass.cityu.edu.mo")],
         auth_method="browser_sso",
+        account_hint="B22****01",
+        account_key=account_key_from_identifier("B22000001"),
     )
     merged = attach_existing_library_cookies(vault, refreshed)
     by_host = {c.domain: c.value for c in merged.cookies}

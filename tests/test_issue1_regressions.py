@@ -476,10 +476,11 @@ def test_issue1_item11_browser_login_resilient_permissions_and_cdp_suppress_orig
             return FakeResp(200, text="<html>maintenance</html>", json_err=True)
 
     monkeypatch.setattr(browser_login.httpx, "Client", FakeHttpClient)
-    hint, timetable_url = browser_login._verify_and_find_timetable_url(
+    hint, timetable_url, account_key = browser_login._verify_and_find_timetable_url(
         [StoredCookie(name="session", value="abc", domain="tronclass.cityu.edu.mo")]
     )
     assert hint.startswith("UID")
+    assert account_key
     assert timetable_url is None
 
 

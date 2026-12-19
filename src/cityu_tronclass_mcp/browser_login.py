@@ -43,6 +43,7 @@ from .vault import (
     SessionVault,
     StoredCookie,
     _cross_process_lock,
+    account_key_from_identifier,
     mask_account,
     new_login_lineage_id,
 )
@@ -109,6 +110,11 @@ def find_system_browser(override: str = "") -> Path:
                 [
                     base / "Microsoft" / "Edge" / "Application" / "msedge.exe",
                     base / "Google" / "Chrome" / "Application" / "chrome.exe",
+                    base
+                    / "BraveSoftware"
+                    / "Brave-Browser"
+                    / "Application"
+                    / "brave.exe",
                 ]
             )
     elif sys.platform == "darwin":
@@ -184,7 +190,7 @@ def filter_allowed_cdp_cookies(
             exp_int = int(raw_exp)
             if exp_int <= 0:
                 # CDP uses expires=0 + session=false for deleted cookie tombstones.
-                if raw_session is False:
+                if not raw_session:
                     continue
             else:
                 if exp_int <= now:
@@ -397,7 +403,9 @@ def _prepare_browser_profile(
     return profile_dir, False
 
 
-def _verify_and_find_timetable_url(cookies: list[StoredCookie]) -> tuple[str, str | None]:
+def _verify_and_find_timetable_url(
+    cookies: list[StoredCookie],
+) -> tuple[str, str | None, str]:
     jar = httpx.Cookies()
     for c in cookies:
         jar.set(c.name, c.value, domain=c.domain, path=c.path)
@@ -418,6 +426,7 @@ def _verify_and_find_timetable_url(cookies: list[StoredCookie]) -> tuple[str, st
             )
 
         account_hint = ""
+        account_key = ""
         timetable_url: str | None = None
         with contextlib.suppress(Exception):
             idx = client.get(f"{BASE_URL}/user/index", headers={"Accept": "text/html"})
@@ -426,6 +435,7 @@ def _verify_and_find_timetable_url(cookies: list[StoredCookie]) -> tuple[str, st
                 if m:
                     uid = m.group(1).strip()
                     account_hint = mask_account(uid)
+                    account_key = account_key_from_identifier(uid)
                     perms = client.get(f"https://{TRONCLASS_HOST}:8082/api/users/{uid}/permissions")
                     if perms.status_code == 200:
                         data = perms.json()
@@ -461,7 +471,7 @@ def _verify_and_find_timetable_url(cookies: list[StoredCookie]) -> tuple[str, st
                             if timetable_url:
                                 break
 
-        return account_hint, timetable_url
+        return account_hint, timetable_url, account_key
 
 
 def login_via_browser(
@@ -541,7 +551,7 @@ def login_via_browser(
             if not cookies:
                 raise AppError("auth_no_cookies", "未擷取到有效的 TronClass 會話 Cookie。")
 
-            account_hint, timetable_url = _verify_and_find_timetable_url(cookies)
+            account_hint, timetable_url, account_key = _verify_and_find_timetable_url(cookies)
             urp_warning = ""
 
             if include_urp_sso:
@@ -580,6 +590,7 @@ def login_via_browser(
                 cookies=cookies,
                 auth_method="browser_sso",
                 account_hint=account_hint,
+                account_key=account_key,
                 base_url=BASE_URL,
                 urp_warning=urp_warning,
                 login_lineage_id=new_login_lineage_id(),

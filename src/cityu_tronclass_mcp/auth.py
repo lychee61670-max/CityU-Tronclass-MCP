@@ -23,7 +23,13 @@ from .config import (
 )
 from .errors import AppError
 from .http_client import ensure_allowed_url
-from .vault import SessionRecord, StoredCookie, mask_account, new_login_lineage_id
+from .vault import (
+    SessionRecord,
+    StoredCookie,
+    account_key_from_identifier,
+    mask_account,
+    new_login_lineage_id,
+)
 
 LOGIN_MAX_FAILURES = 5
 LOGIN_LOCKOUT_SECONDS = 60.0
@@ -221,7 +227,7 @@ class KeycloakCasAuth:
         raise AppError("too_many_redirects", "登入重導向次數過多。")
 
     def _verify_session(self, client: httpx.Client) -> dict[str, Any]:
-        for path in ("/api/my-semesters", "/api/user"):
+        for path in ("/api/user", "/api/my-semesters"):
             try:
                 resp = client.get(f"{self.base_url}{path}", headers={"Accept": "application/json"})
             except httpx.HTTPError as exc:
@@ -315,13 +321,13 @@ class KeycloakCasAuth:
             if not cookies:
                 raise AppError("auth_no_cookies", "登入完成但未取得可用的 TronClass 會話 Cookie。")
 
-            account_hint = mask_account(
-                str(profile.get("user_no") or profile.get("username") or clean_user)
-            )
+            raw_account = str(profile.get("user_no") or profile.get("username") or clean_user)
+            account_hint = mask_account(raw_account)
             return SessionRecord(
                 cookies=cookies,
                 auth_method="keycloak_cas",
                 account_hint=account_hint,
+                account_key=account_key_from_identifier(raw_account),
                 base_url=self.base_url,
                 login_lineage_id=new_login_lineage_id(),
             )
@@ -333,10 +339,12 @@ class KeycloakCasAuth:
             jar.set(c.name, c.value, domain=c.domain, path=c.path)
 
         account_hint = ""
+        raw_account = ""
         if verify:
             with self._make_client(cookies=jar) as client:
                 profile = self._verify_session(client)
-                account_hint = mask_account(str(profile.get("user_no") or profile.get("username") or ""))
+                raw_account = str(profile.get("user_no") or profile.get("username") or "")
+                account_hint = mask_account(raw_account)
                 extracted = _extract_cookies_from_client(client)
                 if extracted:
                     cookies = extracted
@@ -345,6 +353,7 @@ class KeycloakCasAuth:
             cookies=cookies,
             auth_method="cookie_import",
             account_hint=account_hint,
+            account_key=account_key_from_identifier(raw_account),
             base_url=self.base_url,
             login_lineage_id=new_login_lineage_id(),
         )

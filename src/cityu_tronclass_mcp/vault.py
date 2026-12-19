@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from pydantic import BaseModel, Field
 
 from .config import (
+    ALLOWED_SESSION_COOKIE_HOSTS,
     APP_NAME,
     BASE_URL,
     PRIMO_HOST,
@@ -161,6 +162,7 @@ class SessionRecord(BaseModel):
     saved_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     auth_method: str
     account_hint: str = ""
+    account_key: str = ""
     base_url: str = BASE_URL
     urp_warning: str = ""
     login_lineage_id: str = ""
@@ -169,6 +171,14 @@ class SessionRecord(BaseModel):
 def new_login_lineage_id() -> str:
     """Return an immutable lineage identifier for a new login/import event."""
     return secrets.token_urlsafe(16)
+
+
+def account_key_from_identifier(identifier: str) -> str:
+    """Return an irreversible exact-account key (avoids masked-hint collisions)."""
+    cleaned = str(identifier or "").strip().lower()
+    if not cleaned:
+        return ""
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
 
 
 def _derive_env_fernet_key(raw: str) -> bytes:
@@ -710,7 +720,6 @@ class SessionVault:
 
     def clear(self, *, clear_cache: bool = True) -> bool:
         with self._locked():
-            meta_payload = self._read_meta_payload()
             self._cached_key = None
             self._cached_key_stamp = None
             self._cached_record = None
@@ -749,15 +758,10 @@ class SessionVault:
                 if backend is not None:
                     allow_legacy = self._allow_legacy_keyring_account()
                     accounts = {self._keyring_account}
-                    meta_account = str(meta_payload.get("keyring_account") or "")
-                    if meta_account and (meta_account != KEYRING_ACCOUNT or allow_legacy):
-                        accounts.add(meta_account)
-                    if self._used_keyring_account and (
-                        self._used_keyring_account != KEYRING_ACCOUNT or allow_legacy
-                    ):
-                        accounts.add(self._used_keyring_account)
                     if allow_legacy:
                         accounts.add(KEYRING_ACCOUNT)
+                    if self._used_keyring_account and self._used_keyring_account in accounts:
+                        accounts.add(self._used_keyring_account)
                     for account in accounts:
                         with contextlib.suppress(Exception):
                             if backend.get_password(APP_NAME, account) is not None:
@@ -832,6 +836,21 @@ class SessionVault:
         }
 
 
+def _valid_session_cookies(cookies: list[StoredCookie]) -> list[StoredCookie]:
+    now = time.time()
+    valid: list[StoredCookie] = []
+    for cookie in cookies:
+        name = str(cookie.name or "").strip()
+        value = str(cookie.value or "")
+        domain = (cookie.domain or "").lstrip(".").lower()
+        if not name or not value or domain not in ALLOWED_SESSION_COOKIE_HOSTS:
+            continue
+        if cookie.expires is not None and cookie.expires <= now:
+            continue
+        valid.append(cookie.model_copy(update={"name": name, "domain": domain}))
+    return valid
+
+
 def export_portable_session(vault: SessionVault, passphrase: str) -> str:
     """Export the encrypted vault session into a passphrase-protected portable bundle."""
     if len(passphrase.strip()) < 8:
@@ -839,6 +858,10 @@ def export_portable_session(vault: SessionVault, passphrase: str) -> str:
     record = vault.load()
     if record is None or not record.cookies:
         raise AppError("not_authenticated", "目前沒有可匯出的本地登入會話。")
+    valid_cookies = _valid_session_cookies(record.cookies)
+    if not valid_cookies:
+        raise AppError("not_authenticated", "目前沒有未過期的有效登入會話可匯出。")
+    record = record.model_copy(update={"cookies": valid_cookies})
 
     salt = os.urandom(16)
     token = Fernet(_derive_passphrase_fernet_key(passphrase.strip(), salt)).encrypt(
@@ -875,4 +898,15 @@ def import_portable_session(bundle_text: str, passphrase: str) -> SessionRecord:
 
     if not record.cookies:
         raise AppError("invalid_session_bundle", "會話套件中不包含任何 Cookie。")
-    return record.model_copy(update={"login_lineage_id": new_login_lineage_id()})
+    valid_cookies = _valid_session_cookies(record.cookies)
+    if not valid_cookies:
+        raise AppError(
+            "invalid_session_bundle",
+            "會話套件不包含有效且未過期的 Cookie。",
+        )
+    return record.model_copy(
+        update={
+            "cookies": valid_cookies,
+            "login_lineage_id": new_login_lineage_id(),
+        }
+    )

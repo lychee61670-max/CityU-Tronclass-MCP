@@ -109,6 +109,11 @@ def _merge_preserving_existing_library(
     record: SessionRecord,
 ) -> SessionRecord:
     incoming = _sanitize_session_cookies(record)
+    if not incoming.cookies:
+        raise AppError(
+            "invalid_session_bundle",
+            "沒有有效且未過期的 Cookie 可儲存，已保留原有會話。",
+        )
     if not incoming.login_lineage_id.strip():
         incoming = incoming.model_copy(update={"login_lineage_id": new_login_lineage_id()})
     if existing is None:
@@ -133,9 +138,12 @@ def _merge_preserving_existing_library(
     ]
     if not library_cookies:
         return incoming
-    existing_account = (existing.account_hint or "").strip().lower()
-    incoming_account = (incoming.account_hint or "").strip().lower()
-    if existing_account and incoming_account and existing_account != incoming_account:
+    existing_key = (existing.account_key or "").strip()
+    incoming_key = (incoming.account_key or "").strip()
+    # Only inherit library cookies when exact hashed account identity is proven.
+    # Masked hints collide and identity-less legacy records cannot be trusted.
+    same_account = bool(existing_key and incoming_key and existing_key == incoming_key)
+    if not same_account:
         # Never carry another student's library session into a different account.
         return incoming
     return merge_library_cookies(incoming, library_cookies)

@@ -14,7 +14,7 @@ from bs4 import BeautifulSoup
 
 from .config import DEFAULT_TIMEZONE
 from .errors import AppError
-from .privacy import html_to_plain_text, scrub_sensitive_fields
+from .privacy import html_to_plain_text, scrub_sensitive_fields, strip_hidden_html
 from .urp_base import extract_js_json_value
 
 
@@ -825,15 +825,7 @@ def extract_booking_html_error_message(
     """Extract visible validation/rejection messages from an HTML error response."""
     if not html or "<" not in html:
         return ""
-    soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style", "noscript", "template"]):
-        tag.decompose()
-    for node in list(soup.find_all(True)):
-        if getattr(node, "decomposed", False) or node.attrs is None:
-            continue
-        style = str(node.get("style") or "").lower().replace(" ", "")
-        if node.has_attr("hidden") or "display:none" in style or "visibility:hidden" in style:
-            node.decompose()
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
     for selector in (
         ".validation-summary-errors",
         ".field-validation-error",

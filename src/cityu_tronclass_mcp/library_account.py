@@ -149,13 +149,9 @@ def _sanitize_record(value: Any, *, depth: int = 0) -> Any:
 
 def _primo_truthy(value: Any) -> bool:
     """Parse Primo's mixed bool/string flags without treating ``"N"`` or ``"false"`` as true."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return value != 0
-    if isinstance(value, str):
-        return value.strip().lower() in {"y", "yes", "true", "1"}
-    return False
+    if value is None:
+        return False
+    return value is True or str(value).strip().lower() in {"y", "yes", "true", "1"}
 
 
 def _lookup_ci(mapping: dict[str, Any], key: str) -> tuple[bool, Any]:
@@ -173,6 +169,24 @@ def _pick_first(mapping: dict[str, Any], *keys: str) -> Any:
         if found and val not in (None, ""):
             return val
     return None
+
+
+def _has_alerts_in(value: Any, *, depth: int = 0) -> bool:
+    """Find a truthy hasAlerts flag at any shallow response layer."""
+    if depth > 3:
+        return False
+    if isinstance(value, list):
+        return any(_has_alerts_in(item, depth=depth + 1) for item in value)
+    if not isinstance(value, dict):
+        return False
+    found, raw = _lookup_ci(value, "hasAlerts")
+    if found and _primo_truthy(raw):
+        return True
+    return any(
+        _has_alerts_in(item, depth=depth + 1)
+        for item in value.values()
+        if isinstance(item, (dict, list))
+    )
 
 
 def _extract_items(data: Any, candidate_keys: tuple[str, ...], *, depth: int = 0) -> list[Any]:
@@ -295,7 +309,9 @@ class LibraryAccountClient:
         self.circuit_breaker = get_shared_circuit_breaker(PRIMO_HOST)
 
     def _build_client(self) -> httpx.Client:
-        record = self.vault.load()
+        return self._build_client_for_record(self.vault.load())
+
+    def _build_client_for_record(self, record: Any) -> httpx.Client:
         jar = (
             build_valid_cookies(record, allowed_hosts={PRIMO_HOST})
             if record is not None
@@ -337,7 +353,7 @@ class LibraryAccountClient:
         if params:
             merged_params.update({k: v for k, v in params.items() if v is not None})
         record = self.vault.load()
-        with self._build_client() as client:
+        with self._build_client_for_record(record) as client:
             sent_keys = collect_jar_keys(client.cookies)
             try:
                 if method == "GET":
@@ -450,11 +466,6 @@ class LibraryAccountClient:
             else (False, None)
         )
         historic_loans_available = found_historic and _primo_truthy(historic_value)
-        found_node_alerts, node_alerts = (
-            _lookup_ci(loans_node, "hasAlerts")
-            if isinstance(loans_node, dict)
-            else (False, None)
-        )
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
@@ -465,10 +476,7 @@ class LibraryAccountClient:
                 _pick_first(loans_node, "timezone") if isinstance(loans_node, dict) else ""
             ),
             "historic_loans_available": historic_loans_available,
-            "has_alerts": (
-                _primo_truthy(_pick_first(payload, "hasAlerts") if isinstance(payload, dict) else None)
-                or (found_node_alerts and _primo_truthy(node_alerts))
-            ),
+            "has_alerts": _has_alerts_in(payload),
             "loans": loans,
             "source_path": path,
         }
@@ -490,7 +498,7 @@ class LibraryAccountClient:
             "count": len(sanitized_items),
             "items": sanitized_items,
             "details": _sanitize_record(data),
-            "has_alerts": bool(payload.get("hasAlerts")) if isinstance(payload, dict) else False,
+            "has_alerts": _has_alerts_in(payload),
             "source_path": path,
         }
 

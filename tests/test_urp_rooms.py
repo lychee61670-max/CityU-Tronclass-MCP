@@ -330,7 +330,10 @@ class RoomMockServer:
             return httpx.Response(
                 200,
                 text=(
-                    "<html><body><table><tbody>"
+                    "<html><body><table><thead><tr>"
+                    "<th>標題</th><th>表單名稱</th><th>遞交人</th>"
+                    "<th>所屬部門</th><th>狀態</th><th>提交時間</th>"
+                    "</tr></thead><tbody>"
                     + "".join(rows)
                     + "</tbody></table></body></html>"
                 ),

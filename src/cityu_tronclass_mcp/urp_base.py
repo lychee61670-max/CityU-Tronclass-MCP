@@ -35,6 +35,7 @@ from .http_client import (
     request_get_with_retry,
     request_post_with_retry,
 )
+from .privacy import strip_hidden_html
 from .tronclass import TronClassClient
 from .vault import SessionRecord, SessionVault
 
@@ -143,7 +144,8 @@ class UrpBaseClient:
         if host == URP_HOST and any(token in path for token in ("/login", "/signin")):
             return True
         sample = resp.text[:50000] if resp.text else ""
-        return bool(LOGIN_PASSWORD_RE.search(sample) and "<form" in sample.lower())
+        visible = strip_hidden_html(sample)
+        return bool(LOGIN_PASSWORD_RE.search(visible) and "<form" in visible.lower())
 
     def _follow_urp_url(self, client: httpx.Client, url: str, *, max_hops: int = 12) -> httpx.Response:
         current = url

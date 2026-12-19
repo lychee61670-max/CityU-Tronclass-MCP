@@ -523,17 +523,37 @@ def persist_cookie_jar_updates(
     removed_keys = (sent_keys - set(jar_map.keys())) if sent_keys else set()
     if not jar_map and not removed_keys:
         return
+    initial_map: dict[tuple[str, str, str], StoredCookie] = {}
+    for cookie in record.cookies:
+        key = normalize_cookie_key(cookie.name, cookie.domain, cookie.path)
+        initial_map[key] = StoredCookie(
+            name=cookie.name,
+            value=cookie.value,
+            domain=cookie.domain.lstrip(".").lower(),
+            path=cookie.path or "/",
+            expires=cookie.expires,
+        )
 
     def _merge(latest: SessionRecord) -> SessionRecord | None:
-        if latest.saved_at != record.saved_at or latest.auth_method != record.auth_method:
+        if (
+            latest.saved_at != record.saved_at
+            or latest.auth_method != record.auth_method
+            or latest.login_lineage_id != record.login_lineage_id
+        ):
             return None
         merged: dict[tuple[str, str, str], StoredCookie] = {}
         changed = False
         for existing in latest.cookies:
             norm_key = normalize_cookie_key(existing.name, existing.domain, existing.path)
             if norm_key in removed_keys:
-                changed = True
-                continue
+                baseline = initial_map.get(norm_key)
+                if (
+                    baseline is not None
+                    and baseline.value == existing.value
+                    and baseline.expires == existing.expires
+                ):
+                    changed = True
+                    continue
             normalized_domain = norm_key[1] or existing.domain
             if existing.domain != normalized_domain and norm_key in merged:
                 changed = True
@@ -548,7 +568,19 @@ def persist_cookie_jar_updates(
 
         for key, upd in jar_map.items():
             prev = merged.get(key)
-            if prev is None or prev.value != upd.value or prev.expires != upd.expires:
+            baseline = initial_map.get(key)
+            if baseline is None:
+                if prev is None:
+                    merged[key] = upd
+                    changed = True
+                continue
+            if prev is None:
+                # Do not resurrect a cookie deleted by a newer request.
+                continue
+            if prev.value != baseline.value or prev.expires != baseline.expires:
+                # A newer request already rotated this cookie; never roll it back.
+                continue
+            if prev.value != upd.value or prev.expires != upd.expires:
                 merged[key] = upd
                 changed = True
         if not changed:

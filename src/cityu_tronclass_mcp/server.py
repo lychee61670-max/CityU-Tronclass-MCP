@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import traceback
 from collections.abc import Iterable
 from functools import wraps
@@ -167,6 +168,7 @@ def build_server(
     urp_svc = urp_services or UrpServicesClient(session_vault, tronclass=tc)
     lib_acct = library_account or LibraryAccountClient(session_vault)
     confirmations = ConfirmationStore()
+    renewal_lock = threading.Lock()
 
     def _session_identity_digest(*domains: str) -> str:
         try:
@@ -234,6 +236,17 @@ def build_server(
                 "loan_id": cleaned_id,
                 "renew_all": bool(renew_all),
                 "target_loan_ids": targets,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+
+    def _renewal_precheck_fingerprint(loan_id: str, renew_all: bool) -> str:
+        return json.dumps(
+            {
+                "session": _session_identity_digest("cityumo.primo.exlibrisgroup.com"),
+                "loan_id": loan_id.strip(),
+                "renew_all": bool(renew_all),
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -643,6 +656,7 @@ def build_server(
         token_info = confirmations.issue(
             "renew_library_loans",
             _renewal_fingerprint(loan_id, renew_all, target_ids),
+            precheck_payload=_renewal_precheck_fingerprint(loan_id, renew_all),
         )
         return {**preview, **token_info}
 
@@ -656,21 +670,26 @@ def build_server(
         ] = "",
     ) -> dict[str, Any]:
         """續借 CityU 圖書館個人帳戶的一筆借閱（loan_id）或全部可續借項目（renew_all=true）。必須先呼叫 preview_library_renewal 並取得 confirmation_token；僅在用戶明確要求時提交；提交不自動重試。"""
-        confirmations.ensure_present(confirmation_token, "renew_library_loans")
-        target_ids: list[str] | None = None
-        if renew_all:
-            current_preview = lib_acct.renew_loans(loan_id=loan_id, renew_all=True, submit=False)
-            target_ids = [
-                str(item.get("loan_id") or "")
-                for item in (current_preview.get("loans") or [])
-                if isinstance(item, dict)
-            ]
-        confirmations.consume(
-            confirmation_token,
-            "renew_library_loans",
-            _renewal_fingerprint(loan_id, renew_all, target_ids),
-        )
-        return lib_acct.renew_loans(loan_id=loan_id, renew_all=renew_all)
+        with renewal_lock:
+            confirmations.ensure_present(
+                confirmation_token,
+                "renew_library_loans",
+                precheck_payload=_renewal_precheck_fingerprint(loan_id, renew_all),
+            )
+            target_ids: list[str] | None = None
+            if renew_all:
+                current_preview = lib_acct.renew_loans(loan_id=loan_id, renew_all=True, submit=False)
+                target_ids = [
+                    str(item.get("loan_id") or "")
+                    for item in (current_preview.get("loans") or [])
+                    if isinstance(item, dict)
+                ]
+            confirmations.consume(
+                confirmation_token,
+                "renew_library_loans",
+                _renewal_fingerprint(loan_id, renew_all, target_ids),
+            )
+            return lib_acct.renew_loans(loan_id=loan_id, renew_all=renew_all)
 
     @tool(read=True, world=True, auth_required=False)
     def list_registry_notices(

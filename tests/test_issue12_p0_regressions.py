@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import json
+import os
 import subprocess
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet
 
 from cityu_tronclass_mcp import (
     browser_login,
@@ -27,7 +31,11 @@ from cityu_tronclass_mcp import server as server_mod
 from cityu_tronclass_mcp import vault as vault_mod
 from cityu_tronclass_mcp.download_links import DownloadLinkBroker
 from cityu_tronclass_mcp.errors import AppError
-from cityu_tronclass_mcp.http_client import TronClassHttpClient
+from cityu_tronclass_mcp.http_client import (
+    TronClassHttpClient,
+    build_valid_cookies,
+    persist_cookie_jar_updates,
+)
 from cityu_tronclass_mcp.library_account import LibraryAccountClient, _format_loan
 from cityu_tronclass_mcp.library_login import save_preserving_library
 from cityu_tronclass_mcp.tronclass import TronClassClient
@@ -36,6 +44,7 @@ from cityu_tronclass_mcp.vault import (
     SessionRecord,
     SessionVault,
     StoredCookie,
+    account_key_from_identifier,
 )
 
 
@@ -64,17 +73,71 @@ def _seed_vault(cookies: list[StoredCookie], **kwargs: Any) -> SessionVault:
     return vault
 
 
-def test_p0_1_docker_compose_supplies_download_public_url_and_vault_key() -> None:
+def test_p0_1_docker_compose_supplies_download_public_url_and_vault_key(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     compose = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text(encoding="utf-8")
     assert "CITYU_TRONCLASS_MCP_PUBLIC_URL" in compose
     assert "http://127.0.0.1:8765" in compose
     assert "CITYU_TRONCLASS_MCP_VAULT_KEY" in compose
     assert "image: cityu-tronclass-mcp:0.9.1" in compose
 
+    monkeypatch.setenv("CITYU_TRONCLASS_MCP_PUBLIC_URL", "http://127.0.0.1:8765")
+    token = "http-security-strong-token-987654"
+    monkeypatch.setenv(http_server.HTTP_TOKEN_ENV, token)
+    monkeypatch.setattr("uvicorn.run", lambda *_a, **_k: None)
+    captured: dict[str, Any] = {}
+    vault = _seed_vault([StoredCookie(name="session", value="tc", domain=config.TRONCLASS_HOST)])
+    srv = server_mod.build_server(paths=config.resolve_paths(), vault=vault)
+
+    def fake_build_server(**kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return srv
+
+    monkeypatch.setattr(cli, "build_server", fake_build_server)
+    rc = cli.main(
+        [
+            "serve",
+            "--transport",
+            "streamable-http",
+            "--host",
+            "0.0.0.0",
+            "--allow-remote",
+            "--insecure-http",
+            "--allowed-hosts",
+            "127.0.0.1,localhost,[::1]",
+        ]
+    )
+    assert rc == 0
+    assert captured["download_base_url"] == "http://127.0.0.1:8765"
+    assert captured["allow_insecure_http"] is True
+
+    monkeypatch.setenv("CITYU_TRONCLASS_MCP_DISABLE_KEYRING", "1")
+    monkeypatch.setenv(
+        "CITYU_TRONCLASS_MCP_VAULT_KEY",
+        "operator-supplied-strong-vault-key-123456",
+    )
+    env_vault = SessionVault(
+        config.AppPaths(
+            data_dir=isolated_env / "env_home",
+            cache_dir=isolated_env / "env_cache",
+        )
+    )
+    env_vault.save(
+        SessionRecord(
+            cookies=[StoredCookie(name="session", value="env", domain=config.TRONCLASS_HOST)],
+            auth_method="browser_sso",
+        )
+    )
+    assert env_vault.status()["key_backend"] == "env_key"
+    assert not env_vault.paths.fallback_key_file.exists()
+
 
 def test_p0_2_insecure_http_public_url_is_explicitly_allowed(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     vault = _seed_vault([StoredCookie(name="session", value="tc", domain=config.TRONCLASS_HOST)])
     http_cli = TronClassHttpClient(vault, rpm=6000, transport=httpx.MockTransport(lambda _r: httpx.Response(404)))
@@ -104,6 +167,8 @@ def test_p0_2_insecure_http_public_url_is_explicitly_allowed(
         assert issued["download_url"].startswith("http://192.168.1.10:8765/downloads/")
     finally:
         broker.close()
+    warning = capsys.readouterr().err
+    assert "WARNING" in warning and "--insecure-http" in warning
 
     token = "http-security-strong-token-987654"
     monkeypatch.setenv(http_server.HTTP_TOKEN_ENV, token)
@@ -256,9 +321,156 @@ def test_p0_3_fingerprints_use_stable_lineage_not_rolling_cookies(isolated_env: 
     assert bogus.structured_content["error"]["code"] == "confirmation_invalid"  # type: ignore[index]
     assert len(fake_lib.calls) == calls_before
 
+    # A valid token for different static parameters or an older lineage must also fail
+    # before any network preview.
+    single_prev = asyncio.run(srv.call_tool("preview_library_renewal", {"loan_id": "L1"}))
+    single_token = single_prev.structured_content["confirmation_token"]  # type: ignore[index]
+    calls_before = len(fake_lib.calls)
+    wrong_mode = asyncio.run(
+        srv.call_tool(
+            "renew_library_loans",
+            {"renew_all": True, "confirmation_token": single_token},
+        )
+    )
+    assert wrong_mode.is_error is True
+    assert wrong_mode.structured_content["error"]["code"] == "confirmation_mismatch"  # type: ignore[index]
+    assert len(fake_lib.calls) == calls_before
+
+    stale_prev = asyncio.run(srv.call_tool("preview_library_renewal", {"loan_id": "L1"}))
+    stale_token = stale_prev.structured_content["confirmation_token"]  # type: ignore[index]
+    vault.update_cookies(
+        lambda current: current.model_copy(update={"login_lineage_id": "lineage-B"})
+    )
+    calls_before = len(fake_lib.calls)
+    stale = asyncio.run(
+        srv.call_tool(
+            "renew_library_loans",
+            {"loan_id": "L1", "confirmation_token": stale_token},
+        )
+    )
+    assert stale.is_error is True
+    assert stale.structured_content["error"]["code"] == "confirmation_mismatch"  # type: ignore[index]
+    assert len(fake_lib.calls) == calls_before
+
+
+def test_p0_3_concurrent_renewal_does_not_reach_network_twice(isolated_env: Path) -> None:
+    class SlowLibrary:
+        def __init__(self) -> None:
+            self.preview_calls = 0
+            self.submit_calls = 0
+            self.lock = threading.Lock()
+
+        def renew_loans(
+            self,
+            *,
+            loan_id: str = "",
+            renew_all: bool = False,
+            submit: bool = True,
+        ) -> dict[str, Any]:
+            if not submit:
+                with self.lock:
+                    self.preview_calls += 1
+                time.sleep(0.05)
+                return {"ok": True, "status": "preview", "loans": [{"loan_id": "L1"}]}
+            self.submit_calls += 1
+            return {"ok": True, "status": "submitted", "renewed_count": 1}
+
+    vault = _seed_vault(
+        [StoredCookie(name="JSESSIONID", value="p1", domain=config.PRIMO_HOST)],
+        login_lineage_id="lineage-concurrent",
+    )
+    lib = SlowLibrary()
+    srv = server_mod.build_server(
+        paths=config.resolve_paths(),
+        vault=vault,
+        library_account=lib,  # type: ignore[arg-type]
+    )
+    preview = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
+    token = preview.structured_content["confirmation_token"]  # type: ignore[index]
+    assert lib.preview_calls == 1
+
+    async def _call_twice() -> tuple[Any, Any]:
+        args = {"renew_all": True, "confirmation_token": token}
+        return await asyncio.gather(
+            srv.call_tool("renew_library_loans", args),
+            srv.call_tool("renew_library_loans", args),
+        )
+
+    first, second = asyncio.run(_call_twice())
+    results = (first, second)
+    assert sum(not result.is_error for result in results) == 1
+    assert sum(
+        result.is_error
+        and result.structured_content["error"]["code"] == "confirmation_invalid"  # type: ignore[index]
+        for result in results
+    ) == 1
+    assert lib.preview_calls == 2  # Initial preview + exactly one pre-submit preview.
+    assert lib.submit_calls == 1
+
+
+def test_p0_3_cookie_persistence_ignores_stale_cross_lineage_and_unchanged_writes(
+    isolated_env: Path,
+) -> None:
+    vault = SessionVault(config.resolve_paths())
+    old_record = SessionRecord(
+        cookies=[StoredCookie(name="session", value="v1", domain=config.TRONCLASS_HOST)],
+        auth_method="browser_sso",
+        saved_at="2026-12-19T00:00:00+00:00",
+        login_lineage_id="lineage-A",
+    )
+    vault.save(old_record)
+    new_record = old_record.model_copy(
+        update={
+            "cookies": [StoredCookie(name="session", value="v2", domain=config.TRONCLASS_HOST)]
+        }
+    )
+    persist_cookie_jar_updates(vault, old_record, build_valid_cookies(new_record).jar)
+    assert vault.load().cookies[0].value == "v2"
+
+    # A slow old request finishing later with the unchanged v1 must not roll back v2.
+    persist_cookie_jar_updates(vault, old_record, build_valid_cookies(old_record).jar)
+    assert vault.load().cookies[0].value == "v2"
+
+    # A request based on v1 with a new v2 cannot overwrite a concurrent v3 rotation.
+    vault.save(old_record)
+    v3_record = old_record.model_copy(
+        update={
+            "cookies": [StoredCookie(name="session", value="v3", domain=config.TRONCLASS_HOST)]
+        }
+    )
+    vault.save(v3_record)
+    persist_cookie_jar_updates(vault, old_record, build_valid_cookies(new_record).jar)
+    assert vault.load().cookies[0].value == "v3"
+
+    # A request from the old login lineage cannot overwrite a newly logged-in lineage.
+    vault.save(
+        SessionRecord(
+            cookies=[StoredCookie(name="session", value="new-account", domain=config.TRONCLASS_HOST)],
+            auth_method="browser_sso",
+            saved_at=old_record.saved_at,
+            login_lineage_id="lineage-B",
+        )
+    )
+    persist_cookie_jar_updates(vault, old_record, build_valid_cookies(new_record).jar)
+    current = vault.load()
+    assert current is not None
+    assert current.login_lineage_id == "lineage-B"
+    assert current.cookies[0].value == "new-account"
+
 
 def test_p0_4_primo_string_booleans_and_camelcase_sections(isolated_env: Path) -> None:
-    for raw, expected in (("N", False), ("false", False), ("0", False), ("Y", True), ("true", True), (True, True)):
+    for raw, expected in (
+        ("N", False),
+        ("false", False),
+        ("0", False),
+        (0, False),
+        (2, False),
+        (-1, False),
+        ("Y", True),
+        ("true", True),
+        (True, True),
+        (1, True),
+    ):
         loan = _format_loan({"id": "L1", "canRenew": raw})
         assert loan["can_renew"] is expected
 
@@ -279,7 +491,7 @@ def test_p0_4_primo_string_booleans_and_camelcase_sections(isolated_env: Path) -
                                 {"id": "L3", "canRenew": "0"},
                                 {"id": "L4", "canRenew": "Y"},
                             ],
-                            "showMore": ["Y"],
+                            "SHOW_MORE": ["Y"],
                             "historicLoans": "N",
                         }
                     },
@@ -290,11 +502,32 @@ def test_p0_4_primo_string_booleans_and_camelcase_sections(isolated_env: Path) -
                 200,
                 json={
                     "status": "ok",
+                    "hasAlerts": "N",
                     "data": {
                         "blocksMessages": {
                             "blockMessage": [{"message": "Blocked"}]
                         }
                     },
+                },
+            )
+        if request.url.path.endswith("/myaccount/requests"):
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "data": {
+                        "hasAlerts": "Y",
+                        "requests": {"request": [{"id": "R1"}]},
+                    },
+                },
+            )
+        if request.url.path.endswith("/myaccount/fines"):
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "hasAlerts": "N",
+                    "data": {"fines": {"fine": [{"fineSum": "25.00"}]}},
                 },
             )
         return httpx.Response(404)
@@ -308,6 +541,9 @@ def test_p0_4_primo_string_booleans_and_camelcase_sections(isolated_env: Path) -
     blocks = acct.get_blocks()
     assert blocks["count"] == 1
     assert blocks["items"][0]["message"] == "Blocked"
+    assert blocks["has_alerts"] is False
+    assert acct.get_requests()["has_alerts"] is True
+    assert acct.get_fines()["has_alerts"] is False
 
     # Missing historicLoans defaults to False rather than True.
     vault2 = _seed_vault([StoredCookie(name="JSESSIONID", value="p2", domain=config.PRIMO_HOST)])
@@ -404,6 +640,16 @@ def test_p0_5_room_booking_requires_positive_confirmation(
     mock.workflow_post_content_type = "text/html; charset=utf-8"
     assert book(svc(mock))["status"] == "submitted"
 
+    # /login or password strings hidden inside script/hidden markup are not a login page.
+    mock = RoomMockServer()
+    mock.workflow_post_raw_text = (
+        "<html><script>const a='/login'; const b='name=\"password\"';</script>"
+        '<body><span hidden>/login name="password"</span>'
+        '<form><input type="text" name="x"></form>OK</body></html>'
+    )
+    mock.workflow_post_content_type = "text/html; charset=utf-8"
+    assert book(svc(mock))["status"] == "submitted"
+
     # A visible rejection page is still a definite failure.
     mock = RoomMockServer()
     mock.record_successful_booking = False
@@ -412,6 +658,68 @@ def test_p0_5_room_booking_requires_positive_confirmation(
     with pytest.raises(AppError) as html_rejected:
         book(svc(mock))
     assert html_rejected.value.code == "urp_booking_failed"
+
+    # An invalid /my snapshot before submission must not make an old application
+    # appear "new" when the list recovers after the POST.
+    mock = RoomMockServer()
+    mock.record_successful_booking = False
+    mock.my_applications = [("8000", "HLG101 研討室借用申請")]
+    mock.workflow_post_raw_text = ""
+    post_seen = False
+
+    def handler_bad_before(request: httpx.Request) -> httpx.Response:
+        nonlocal post_seen
+        if request.url.path == "/urp/ican/workflow/my" and not post_seen:
+            return httpx.Response(
+                200,
+                text='<html><script>const x="history-task";</script><body>temporary error</body></html>',
+            )
+        if request.url.path == "/urp/ican/workflow/new" and request.method == "POST":
+            post_seen = True
+            return mock.handler(request)
+        return mock.handler(request)
+
+    client_bad_before = UrpServicesClient(
+        vault, rpm=6000, transport=httpx.MockTransport(handler_bad_before)
+    )
+    with pytest.raises(AppError) as bad_before:
+        book(client_bad_before)
+    assert bad_before.value.code == "booking_result_unknown"
+
+    # Same application number with only display fields/time changed is not a new application.
+    def my_page(submitted_at: str) -> str:
+        return (
+            "<html><body><table><thead><tr>"
+            "<th>標題</th><th>表單名稱</th><th>遞交人</th>"
+            "<th>所屬部門</th><th>狀態</th><th>提交時間</th>"
+            "</tr></thead><tbody><tr>"
+            "<td>8000 - Fake Name/F24TEST - 圖書館研討室借用申請</td>"
+            "<td>圖書館研討室借用申請</td><td>Fake Name</td><td>圖書館</td>"
+            f'<td>審批中</td><td>{submitted_at}</td>'
+            '<td><a href="/urp/ican/workflow/8000/history-task">查看</a></td>'
+            "</tr></tbody></table></body></html>"
+        )
+
+    mock = RoomMockServer()
+    mock.record_successful_booking = False
+    mock.workflow_post_raw_text = ""
+    post_seen = False
+
+    def handler_same_number(request: httpx.Request) -> httpx.Response:
+        nonlocal post_seen
+        if request.url.path == "/urp/ican/workflow/my":
+            return httpx.Response(200, text=my_page("2026-12-19 10:01" if post_seen else "2026-12-19 10:00"))
+        if request.url.path == "/urp/ican/workflow/new" and request.method == "POST":
+            post_seen = True
+            return mock.handler(request)
+        return mock.handler(request)
+
+    client_same_number = UrpServicesClient(
+        vault, rpm=6000, transport=httpx.MockTransport(handler_same_number)
+    )
+    with pytest.raises(AppError) as same_number:
+        book(client_same_number)
+    assert same_number.value.code == "booking_result_unknown"
 
 
 def test_p0_6_keyring_chainer_cannot_fall_back_to_plaintext(
@@ -519,6 +827,32 @@ def test_p0_6_keyring_chainer_cannot_fall_back_to_plaintext(
     assert native_store == {}
     assert plaintext_calls == []
 
+    # A copied vault.meta.json from another isolated directory must not delete that
+    # other directory's derived keyring account.
+    dir_a = isolated_env / "A"
+    dir_b = isolated_env / "B"
+    vault_a = SessionVault(
+        config.AppPaths(data_dir=dir_a, cache_dir=isolated_env / "Ac")
+    )
+    vault_a.save(
+        SessionRecord(
+            cookies=[StoredCookie(name="session", value="tc-a", domain=config.TRONCLASS_HOST)],
+            auth_method="browser_sso",
+        )
+    )
+    assert len(native_store) == 1
+    dir_b.mkdir(parents=True, exist_ok=True)
+    (dir_b / "vault.meta.json").write_text(
+        (dir_a / "vault.meta.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    vault_b = SessionVault(
+        config.AppPaths(data_dir=dir_b, cache_dir=isolated_env / "Bc")
+    )
+    vault_b.clear()
+    assert len(native_store) == 1
+    assert plaintext_calls == []
+
 
 def test_p0_7_library_cookie_merge_prefers_new_import_and_isolates_accounts(
     isolated_env: Path,
@@ -558,6 +892,7 @@ def test_p0_7_library_cookie_merge_prefers_new_import_and_isolates_accounts(
             ],
             auth_method="browser_sso",
             account_hint="B21****11",
+            account_key=account_key_from_identifier("B21000011"),
         )
     )
     merged_b = save_preserving_library(
@@ -584,6 +919,7 @@ def test_p0_7_library_cookie_merge_prefers_new_import_and_isolates_accounts(
             ],
             auth_method="browser_sso",
             account_hint="B21****11",
+            account_key=account_key_from_identifier("B21000011"),
         )
     )
     merged_same = save_preserving_library(
@@ -595,10 +931,126 @@ def test_p0_7_library_cookie_merge_prefers_new_import_and_isolates_accounts(
             ],
             auth_method="browser_sso",
             account_hint="B21****11",
+            account_key=account_key_from_identifier("B21000011"),
         ),
     )
     names = {c.name for c in merged_same.cookies}
     assert names == {"session", "VALID"}
+
+    # Masked account hints can collide; the exact hashed account key must still block inheritance.
+    vault.save(
+        SessionRecord(
+            cookies=[StoredCookie(name="JSESSIONID", value="a-primo", domain=config.PRIMO_HOST)],
+            auth_method="browser_sso",
+            account_hint="B22****34",
+            account_key=account_key_from_identifier("B22000034"),
+        )
+    )
+    merged_collision = save_preserving_library(
+        vault,
+        SessionRecord(
+            cookies=[StoredCookie(name="session", value="tc-b2", domain=config.TRONCLASS_HOST)],
+            auth_method="browser_sso",
+            account_hint="B22****34",
+            account_key=account_key_from_identifier("B22111134"),
+        ),
+    )
+    assert {c.domain for c in merged_collision.cookies} == {config.TRONCLASS_HOST}
+
+    # Missing/one-sided identity and identity-less old records must fail closed.
+    vault.save(
+        SessionRecord(
+            cookies=[StoredCookie(name="JSESSIONID", value="a-primo", domain=config.PRIMO_HOST)],
+            auth_method="browser_sso",
+        )
+    )
+    merged_one_sided = save_preserving_library(
+        vault,
+        SessionRecord(
+            cookies=[StoredCookie(name="session", value="tc-new", domain=config.TRONCLASS_HOST)],
+            auth_method="browser_sso",
+            account_hint="B22****99",
+            account_key=account_key_from_identifier("B22000099"),
+        ),
+    )
+    assert {c.domain for c in merged_one_sided.cookies} == {config.TRONCLASS_HOST}
+
+    vault.save(
+        SessionRecord(
+            cookies=[StoredCookie(name="JSESSIONID", value="a-primo", domain=config.PRIMO_HOST)],
+            auth_method="browser_sso",
+        )
+    )
+    merged_identityless = save_preserving_library(
+        vault,
+        SessionRecord(
+            cookies=[StoredCookie(name="session", value="tc-new", domain=config.TRONCLASS_HOST)],
+            auth_method="browser_sso",
+        ),
+    )
+    assert {c.domain for c in merged_identityless.cookies} == {config.TRONCLASS_HOST}
+
+    vault.save(
+        SessionRecord(
+            cookies=[StoredCookie(name="JSESSIONID", value="a-primo", domain=config.PRIMO_HOST)],
+            auth_method="browser_sso",
+            account_hint="B22****34",
+        )
+    )
+    merged_legacy_collision = save_preserving_library(
+        vault,
+        SessionRecord(
+            cookies=[StoredCookie(name="session", value="tc-new", domain=config.TRONCLASS_HOST)],
+            auth_method="browser_sso",
+            account_hint="B22****34",
+            account_key=account_key_from_identifier("B22111134"),
+        ),
+    )
+    assert {c.domain for c in merged_legacy_collision.cookies} == {config.TRONCLASS_HOST}
+
+    vault.save(
+        SessionRecord(
+            cookies=[StoredCookie(name="JSESSIONID", value="a-primo", domain=config.PRIMO_HOST)],
+            auth_method="browser_sso",
+            account_hint="B22****34",
+        )
+    )
+    merged_hint_only = save_preserving_library(
+        vault,
+        SessionRecord(
+            cookies=[StoredCookie(name="session", value="tc-new", domain=config.TRONCLASS_HOST)],
+            auth_method="browser_sso",
+            account_hint="B22****34",
+        ),
+    )
+    assert {c.domain for c in merged_hint_only.cookies} == {config.TRONCLASS_HOST}
+
+    # A portable bundle containing only expired cookies is rejected rather than wiping a vault.
+    expired_record = SessionRecord(
+        cookies=[
+            StoredCookie(
+                name="session",
+                value="expired",
+                domain=config.TRONCLASS_HOST,
+                expires=int(time.time()) - 60,
+            )
+        ],
+        auth_method="browser_sso",
+    )
+    salt = os.urandom(16)
+    token = Fernet(
+        vault_mod._derive_passphrase_fernet_key("strong-passphrase-123", salt)
+    ).encrypt(expired_record.model_dump_json().encode("utf-8"))
+    expired_bundle = json.dumps(
+        {
+            "format": vault_mod.PORTABLE_BUNDLE_HEADER,
+            "salt": base64.urlsafe_b64encode(salt).decode("ascii"),
+            "payload": token.decode("ascii"),
+        }
+    )
+    with pytest.raises(AppError) as expired_import:
+        vault_mod.import_portable_session(expired_bundle, "strong-passphrase-123")
+    assert expired_import.value.code == "invalid_session_bundle"
 
 
 def test_p0_8_browser_tabs_cookie_tombstones_and_library_retry(
@@ -627,7 +1079,6 @@ def test_p0_8_browser_tabs_cookie_tombstones_and_library_retry(
             "domain": ".tronclass.cityu.edu.mo",
             "path": "/",
             "expires": 0,
-            "session": False,
         },
         {
             "name": "session",
@@ -643,6 +1094,14 @@ def test_p0_8_browser_tabs_cookie_tombstones_and_library_retry(
             "domain": "tronclass.cityu.edu.mo",
             "path": "/",
             "expires": 1,
+        },
+        {
+            "name": "ghost",
+            "value": "deleted",
+            "domain": "tronclass.cityu.edu.mo",
+            "path": "/",
+            "expires": -1,
+            "session": False,
         },
     ]
     filtered = browser_login.filter_allowed_cdp_cookies(raw)
@@ -686,6 +1145,7 @@ def test_p0_8_browser_tabs_cookie_tombstones_and_library_retry(
 
     # A failed first verification is retried after the cooldown, not locked for 240s.
     verify_calls = 0
+    verify_times: list[float] = []
     now_mono = [0.0]
 
     class RunningProc:
@@ -726,10 +1186,11 @@ def test_p0_8_browser_tabs_cookie_tombstones_and_library_retry(
     def verify_twice(_cookies: list[StoredCookie]) -> bool:
         nonlocal verify_calls
         verify_calls += 1
+        verify_times.append(now_mono[0])
         return verify_calls >= 2
 
     def advance(_seconds: float) -> None:
-        now_mono[0] += 6.0
+        now_mono[0] += 1.0
 
     monkeypatch.setattr(library_login, "_verify_primo_cookies", verify_twice)
     monkeypatch.setattr(library_login.time, "monotonic", lambda: now_mono[0])
@@ -737,6 +1198,7 @@ def test_p0_8_browser_tabs_cookie_tombstones_and_library_retry(
     vault = SessionVault(config.resolve_paths())
     record = library_login.login_library_via_browser(timeout_seconds=30, ephemeral=True, vault=vault)
     assert verify_calls == 2
+    assert verify_times == [0.0, 5.0]
     assert any(c.value == "primo-session" for c in record.cookies)
     assert record.login_lineage_id
 
@@ -754,6 +1216,13 @@ def test_p0_9_app_path_privacy_nested_names_html_and_video_visits(isolated_env: 
     )
     assert "B22091234" not in app["target_path"]
     assert "{uid}" in app["target_path"]
+    encoded_app = TronClassClient._sanitize_app_entry(
+        {"url": "https://tronclass.cityu.edu.mo/StudentClassList%2FB22091234"}
+    )
+    assert "B22091234" not in encoded_app["target_path"]
+    assert "B22091234" not in privacy.sanitize_path_identifiers(
+        "/ClassSelectWeb/ClassList/StudentClassList%252FB22091234"
+    )
 
     scrubbed = privacy.scrub_sensitive_fields(
         {
@@ -765,7 +1234,10 @@ def test_p0_9_app_path_privacy_nested_names_html_and_video_visits(isolated_env: 
             "phone_no": "12345678",
             "tel": "87654321",
             "email1": "student@example.test",
+            "email_1": "student2@example.test",
             "user": {"profile": {"name": "Nested Name"}},
+            "profile": {"name": "Direct Profile"},
+            "info": {"name": "Direct Info"},
         }
     )
     dumped = json.dumps(scrubbed, ensure_ascii=False)
@@ -778,13 +1250,30 @@ def test_p0_9_app_path_privacy_nested_names_html_and_video_visits(isolated_env: 
         "12345678",
         "87654321",
         "student@example.test",
+        "student2@example.test",
         "Nested Name",
+        "Direct Profile",
+        "Direct Info",
     ):
         assert secret not in dumped
     assert scrubbed["user"]["profile"]["name"] == "<redacted>"
+    assert scrubbed["profile"]["name"] == "<redacted>"
+    assert scrubbed["info"]["name"] == "<redacted>"
 
     assert privacy.html_to_plain_text("Use std::vector<int> here") == "Use std::vector<int> here"
     assert privacy.html_to_plain_text("<p>Hello <b>world</b></p>") == "Hello world"
+    assert (
+        privacy.html_to_plain_text("<p>Use std::vector<int> here</p>")
+        == "Use std::vector<int> here"
+    )
+    assert (
+        privacy.html_to_plain_text("<p>std::map<std::string, int></p>")
+        == "std::map<std::string, int>"
+    )
+    assert (
+        privacy.html_to_plain_text("<p>std::vector<std::pair<int,int>></p>")
+        == "std::vector<std::pair<int,int>>"
+    )
 
     vault = _seed_vault([StoredCookie(name="session", value="tc", domain=config.TRONCLASS_HOST)])
 

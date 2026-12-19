@@ -13,6 +13,7 @@ from bs4 import BeautifulSoup
 from . import urp_rooms as _urp_rooms
 from .config import URP_HOST
 from .errors import AppError
+from .privacy import strip_hidden_html
 from .urp_base import UrpBaseClient
 from .urp_rooms import (
     WEEKDAY_LABELS,
@@ -41,6 +42,7 @@ from .urp_workflows import (
     WORKFLOW_LIST_URL,
     WORKFLOW_MY_URL,
     WORKFLOW_NEW_URL,
+    looks_like_workflow_list_page,
     parse_my_workflow_applications,
 )
 
@@ -112,32 +114,33 @@ class UrpRoomBookingMixin(UrpBaseClient):
         return parse_single_day_room_timetable(resp.text)
 
     @staticmethod
-    def _application_signatures(
+    def _application_numbers(
         applications: list[dict[str, Any]],
-    ) -> set[tuple[str, str, str, str]]:
-        return {
-            (
-                str(item.get("application_no") or ""),
-                str(item.get("form_name") or ""),
-                str(item.get("submitted_at") or ""),
-                str(item.get("detail_path") or ""),
-            )
-            for item in applications
-            if isinstance(item, dict)
-        }
+    ) -> set[str] | None:
+        numbers: set[str] = set()
+        for item in applications:
+            if not isinstance(item, dict):
+                continue
+            number = str(item.get("application_no") or "").strip()
+            if not number:
+                return None
+            numbers.add(number)
+        return numbers
 
-    def _fetch_application_signatures(
+    def _fetch_application_numbers(
         self,
         client: httpx.Client | None = None,
-    ) -> set[tuple[str, str, str, str]] | None:
+    ) -> set[str] | None:
         try:
             if client is None:
                 with self._session_client() as verify_client:
-                    return self._fetch_application_signatures(verify_client)
+                    return self._fetch_application_numbers(verify_client)
             resp = self._follow_urp_url(client, WORKFLOW_MY_URL)
             if resp.status_code != 200 or self._looks_like_login_response(resp):
                 return None
-            return self._application_signatures(parse_my_workflow_applications(resp.text))
+            if not looks_like_workflow_list_page(resp.text):
+                return None
+            return self._application_numbers(parse_my_workflow_applications(resp.text))
         except Exception:
             return None
 
@@ -502,7 +505,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 "Referer": form_url,
                 "Origin": f"https://{URP_HOST}",
             }
-            before_apps = self._fetch_application_signatures(client)
+            before_apps = self._fetch_application_numbers(client)
             try:
                 post_resp = self._request_post_once(
                     client,
@@ -641,7 +644,11 @@ class UrpRoomBookingMixin(UrpBaseClient):
             if not explicit_success:
                 lowered = body_text.lower()
                 if "<html" in lowered or "<!doctype" in lowered or "<script" in lowered:
-                    if 'name="password"' in lowered or "/login" in lowered:
+                    visible_html = strip_hidden_html(body_text)
+                    visible_lower = visible_html.lower()
+                    if "<form" in visible_lower and (
+                        'name="password"' in visible_lower or 'type="password"' in visible_lower
+                    ):
                         raise AppError(
                             "needs_browser_sso",
                             "URP 回傳登入頁面，未能確認預約申請已提交。",
@@ -655,7 +662,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
                             + (f"：{html_err}" if html_err else "。"),
                             hint="請先到 URP「我發起的申請」檢查，確認未提交後再重試。",
                         )
-                after_apps = self._fetch_application_signatures()
+                after_apps = self._fetch_application_numbers()
                 confirmed_via_list = (
                     before_apps is not None
                     and after_apps is not None

@@ -12,12 +12,47 @@ from bs4 import BeautifulSoup
 
 from .config import URP_HOST
 from .errors import AppError
-from .privacy import html_to_plain_text, scrub_sensitive_fields
+from .privacy import html_to_plain_text, scrub_sensitive_fields, strip_hidden_html
 from .urp_base import UrpBaseClient
 
 WORKFLOW_LIST_URL = f"https://{URP_HOST}/urp/ican/workflow"
 WORKFLOW_NEW_URL = f"https://{URP_HOST}/urp/ican/workflow/new"
 WORKFLOW_MY_URL = f"https://{URP_HOST}/urp/ican/workflow/my"
+
+
+def looks_like_workflow_list_page(html: str) -> bool:
+    """Return True when HTML structurally looks like the user's workflow list page."""
+    if not html or "<" not in html:
+        return False
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
+    if soup.find("table") is None:
+        return False
+    headers = " ".join(th.get_text(" ", strip=True) for th in soup.find_all("th")).lower()
+    if not headers:
+        headers = " ".join(
+            td.get_text(" ", strip=True) for td in soup.find_all("td")[:20]
+        ).lower()
+    markers = (
+        "標題",
+        "标题",
+        "表單",
+        "表单",
+        "申請",
+        "申请",
+        "提交時間",
+        "提交时间",
+        "workflow",
+        "form",
+    )
+    if any(marker in headers for marker in markers):
+        return True
+    # Accept real workflow links only when they live inside a table, not in script text.
+    for link in soup.find_all("a", href=True):
+        if "history-task" not in str(link.get("href") or ""):
+            continue
+        if link.find_parent("table") is not None:
+            return True
+    return False
 
 
 def _clean(value: Any, *, max_chars: int = 500) -> str:

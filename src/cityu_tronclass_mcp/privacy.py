@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import unquote
 
 from bs4 import BeautifulSoup
 
@@ -35,6 +36,8 @@ PERSONAL_OWNER_CONTAINERS = frozenset(
         "owners",
         "applicant",
         "applicants",
+        "profile",
+        "info",
     }
 )
 PERSONAL_NAME_KEYS = frozenset(
@@ -192,7 +195,7 @@ _SENSITIVE_KEY_SUFFIXES = (
 SENSITIVE_KEY_RE = re.compile(
     r"^(?:.*_)?(?:" + "|".join(re.escape(suffix) for suffix in _SENSITIVE_KEY_SUFFIXES) + r")$"
 )
-SENSITIVE_EMAIL_DIGIT_RE = re.compile(r"^(?:.*_)?email(?:_address)?\d+$")
+SENSITIVE_EMAIL_DIGIT_RE = re.compile(r"^(?:.*_)?email(?:_address)?_?\d+$")
 SENSITIVE_MEDIA_URL_RE = re.compile(
     r"^(?:.*_)?(?:avatar|photo|profile_picture|profile_image)(?:_.*)?_url$"
 )
@@ -359,6 +362,11 @@ def is_probe_sensitive_key(key: str) -> bool:
 def sanitize_path_identifiers(path: str) -> str:
     """Mask student/user identifiers embedded in URL paths without changing structure."""
     cleaned = path or "/"
+    for _ in range(3):
+        decoded = unquote(cleaned)
+        if decoded == cleaned:
+            break
+        cleaned = decoded
     cleaned = USER_PATH_SEGMENT_RE.sub(r"/\1/{uid}", cleaned)
     return STUDENT_UID_TOKEN_RE.sub("{uid}", cleaned)
 
@@ -368,7 +376,16 @@ def html_to_plain_text(value: str, *, max_chars: int = 8000) -> str:
     if not value:
         return ""
     if "<" in value and ">" in value and HTML_TAG_RE.search(value):
-        soup = BeautifulSoup(value, "html.parser")
+        protected: list[str] = []
+        cursor = 0
+        for match in HTML_TAG_RE.finditer(value):
+            between = value[cursor : match.start()]
+            protected.append(between.replace("<", "&lt;").replace(">", "&gt;"))
+            protected.append(match.group(0))
+            cursor = match.end()
+        tail = value[cursor:].replace("<", "&lt;").replace(">", "&gt;")
+        prepared = "".join(protected) + tail
+        soup = BeautifulSoup(prepared, "html.parser")
         for br in soup.find_all("br"):
             br.replace_with("\n")
         for blk in soup.find_all(["p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"]):
@@ -381,6 +398,22 @@ def html_to_plain_text(value: str, *, max_chars: int = 8000) -> str:
     if max_chars > 0 and len(cleaned) > max_chars:
         return cleaned[: max_chars - 3].rstrip() + "..."
     return cleaned
+
+
+def strip_hidden_html(html: str) -> str:
+    """Remove scripts/styles and hidden elements before trusting visible HTML text."""
+    if not html or "<" not in html:
+        return html or ""
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style", "noscript", "template"]):
+        tag.decompose()
+    for node in list(soup.find_all(True)):
+        if getattr(node, "decomposed", False) or node.attrs is None:
+            continue
+        style = str(node.get("style") or "").lower().replace(" ", "")
+        if node.has_attr("hidden") or "display:none" in style or "visibility:hidden" in style:
+            node.decompose()
+    return str(soup)
 
 
 def scrub_sensitive_fields(
