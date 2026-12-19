@@ -261,7 +261,7 @@ cityu-tronclass-mcp serve \
   --allowed-hosts "mcp.example.com"
 ```
 
-非本機部署必須同時具備高熵 Token 與 TLS（或已驗證的 HTTPS 反向代理），並建議設定 `--public-url` 與 `--allowed-hosts`；未設定 HTTPS `--public-url` 時，為避免簽發不安全的下載連結，Agent 課件下載功能會停用。完整邊界見 [SECURITY.md](SECURITY.md)。
+非本機部署必須同時具備高熵 Token 與 TLS（或已驗證的 HTTPS 反向代理）；綁定 `0.0.0.0`／`::` 或啟用 `--trust-proxy` 時**必須**設定 `--public-url` 或 `--allowed-hosts` 白名單；未設定 HTTPS `--public-url` 時，為避免簽發不安全的下載連結，Agent 課件下載功能會停用。完整邊界見 [SECURITY.md](SECURITY.md)。
 
 ---
 
@@ -291,7 +291,7 @@ cityu-tronclass-mcp serve \
 | `get_registry_notice_detail` | 讀取教務處公告內容 |
 | `list_registry_forms` | 列出教務處申請表格 |
 
-### TronClass 學習空間（22 個）
+### TronClass 學習空間（23 個）
 
 > 此組工具需要 TronClass 登入，全部為唯讀查詢。
 
@@ -299,6 +299,7 @@ cityu-tronclass-mcp serve \
 | :--- | :--- |
 | `list_semesters` | 列出學期 |
 | `list_courses` | 查詢課程清單 |
+| `list_campus_apps` | 列出應用中心入口 |
 | `get_course_detail` | 取得課程資訊與教學大綱 |
 | `list_course_instructors` | 列出授課教師 |
 | `list_course_discussions` | 列出討論區版塊 |
@@ -320,13 +321,12 @@ cityu-tronclass-mcp serve \
 | `list_course_grades` | 查詢課程成績紀錄 |
 | `list_course_exams` | 查詢課程考試安排 |
 
-### URP 教務與校園應用（22 個）
+### URP 教務與校園應用（21 個）
 
 > 此組工具需要 URP 登入；除 `book_seminar_room` 為寫入操作外，其餘均為唯讀；預約前必須先呼叫 `preview_seminar_room_booking` 並取得一次性確認令牌。
 
 | 工具 | 功能 |
 | :--- | :--- |
-| `list_campus_apps` | 列出應用中心入口 |
 | `get_my_timetable` | 查詢個人課表 |
 | `get_academic_records` | 查詢成績、學分與 GPA |
 | `get_course_selection_list` | 查詢選課清單 |
@@ -451,8 +451,8 @@ cityu-tronclass-mcp serve \
 | 命令 | 說明 |
 | :--- | :--- |
 | `cityu-tronclass-mcp timetable [--scope week\|semester] [--week N] [--merge-gap 15]` | 取得 URP 課表 JSON |
-| `cityu-tronclass-mcp export-timetable-ics --out cityu-timetable.ics` | 匯出整學期 URP 課表 `.ics` |
-| `cityu-tronclass-mcp export-todos-ics --out cityu-todos.ics [--reminder 60]` | 匯出 TronClass 未完成作業 DDL `.ics` |
+| `cityu-tronclass-mcp export-timetable-ics --out cityu-timetable.ics [--overwrite]` | 匯出整學期 URP 課表 `.ics` |
+| `cityu-tronclass-mcp export-todos-ics --out cityu-todos.ics [--reminder 60] [--overwrite]` | 匯出 TronClass 未完成作業 DDL `.ics` |
 | `cityu-tronclass-mcp calendar list` | 列出官方校曆 PDF |
 | `cityu-tronclass-mcp calendar read --year 2026-2027 --track regular [--max-pages 6] [--refresh]` | 擷取全日制或夜間校曆 PDF 文字 |
 
@@ -461,7 +461,7 @@ cityu-tronclass-mcp serve \
 | 命令 | 說明 |
 | :--- | :--- |
 | `cityu-tronclass-mcp files <course_id>` | 列出課程附件位置、`upload_id` 與 `allow_download` |
-| `cityu-tronclass-mcp read-file <upload_id> --course-id <course_id>` | CLI 專用文字提取；仍受 `allow_download` 限制 |
+| `cityu-tronclass-mcp read-file <upload_id> --course-id <course_id>` | CLI 專用文字提取（`.docx`／`.pptx` 需安裝 `cityu-tronclass-mcp[cli-docs]`）；仍受 `allow_download` 限制 |
 | `cityu-tronclass-mcp attendance <course_id> [--no-records]` | 查看 TronClass 原生出席率與每節點名紀錄 |
 | `cityu-tronclass-mcp grades` | 匯總 URP 歷年成績、學分與 GPA |
 | `cityu-tronclass-mcp course-list` | 查看 URP 選課清單 |
@@ -469,7 +469,7 @@ cityu-tronclass-mcp serve \
 | `cityu-tronclass-mcp study-map` | 查看培養方案狀態 |
 | `cityu-tronclass-mcp tuition [--year 2026] [--semester 1]` | 唯讀查看學費帳單與收據狀態 |
 | `cityu-tronclass-mcp rooms availability taipa --date 2026-12-20` | 查詢校區研討室可用房間與空閒時段 |
-| `cityu-tronclass-mcp rooms book <campus> --date ... --start ... --end ... --room ... --purpose 自習` | 直接提交 URP 研討室借用申請（CLI 無 MCP 確認令牌流程） |
+| `cityu-tronclass-mcp rooms book <campus> --date ... --start ... --end ... --room ... --purpose 自習 [--yes]` | 先顯示預覽並要求確認後提交 URP 研討室借用申請（非互動環境需 `--yes`） |
 
 ### 圖書館與教務處（公開資料）
 
@@ -488,7 +488,8 @@ cityu-tronclass-mcp serve \
 | 命令 | 說明 |
 | :--- | :--- |
 | `cityu-tronclass-mcp serve [--transport stdio\|streamable-http] [--profile full\|minimal]` | 啟動 MCP Server；不帶子命令時預設 stdio |
-| `cityu-tronclass-mcp connect <claude-desktop\|cursor\|codex\|cherry-studio\|generic> [--apply]` | 生成或寫入 MCP 客戶端配置 |
+| `cityu-tronclass-mcp connect <claude-desktop\|claude-code\|cursor\|codex\|cherry-studio\|generic> [--apply]` | 生成或寫入 MCP 客戶端配置 |
+| `cityu-tronclass-mcp skill export [--out SKILL.md]` | 匯出套件內建的 Agent `SKILL.md` 指引 |
 | `cityu-tronclass-mcp doctor` | 檢查 Python、資料目錄、TLS、瀏覽器與客戶端配置 |
 | `cityu-tronclass-mcp check-update` | 檢查 GitHub Releases 是否有新版本 |
 | `cityu-tronclass-mcp apps` | 列出 TronClass 應用中心已脫敏入口 |
@@ -646,7 +647,7 @@ python scripts/build_release.py --verify-checksums --verify-install
 | :--- | :--- |
 | `server.py` / `cli.py` | 60 個 MCP 工具註冊、工具確認令牌與 CLI 入口 |
 | `tronclass.py` / `attendance.py` | TronClass API 查詢、原生出席率計算與輸出脫敏 |
-| `urp_base.py` / `urp_services.py` / `urp_timetable.py` / `urp_academic.py` / `urp_rooms.py` / `urp_workflows.py` | URP 登入跳轉、課表、成績、學籍、論文、服務申請與研討室 |
+| `urp_base.py` / `urp_services.py` / `urp_records.py` / `urp_edurp.py` / `urp_room_booking.py` / `urp_timetable.py` / `urp_academic.py` / `urp_rooms.py` / `urp_workflows.py` | URP 登入跳轉、課表、成績、學籍、論文、服務申請與研討室 |
 | `library_public.py` / `library_account.py` / `library_login.py` | 圖書館公開館藏與 Primo VE 個人帳戶／續借 |
 | `auth.py` / `browser_login.py` / `vault.py` | 舊版密碼登入節流、Microsoft SSO 瀏覽器登入與加密會話 |
 | `http_client.py` / `http_server.py` / `download_links.py` | 站點白名單、限速熔斷、重用下載連結與 Streamable HTTP 防護 |
