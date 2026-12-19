@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable
+from http.cookiejar import Cookie
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -228,6 +229,7 @@ def request_with_retry(
     headers: dict[str, str] | None = None,
     rate_limiter: RateLimiter | None = None,
     circuit_breaker: CircuitBreaker | None = None,
+    record_403: bool = True,
     max_retries: int = 2,
     base_delay: float = 0.5,
     sleeper: Callable[[float], None] = time.sleep,
@@ -254,7 +256,7 @@ def request_with_retry(
                 continue
             raise
 
-        if circuit_breaker is not None:
+        if circuit_breaker is not None and (resp.status_code != 403 or record_403):
             circuit_breaker.record_status(resp.status_code)
         if resp.status_code in TRANSIENT_RETRY_STATUSES and attempt < max_retries:
             retry_after = _parse_retry_after(resp.headers.get("retry-after", ""))
@@ -279,6 +281,7 @@ def request_get_with_retry(
     headers: dict[str, str] | None = None,
     rate_limiter: RateLimiter | None = None,
     circuit_breaker: CircuitBreaker | None = None,
+    record_403: bool = True,
     max_retries: int = 2,
     base_delay: float = 0.5,
     sleeper: Callable[[float], None] = time.sleep,
@@ -292,6 +295,7 @@ def request_get_with_retry(
         headers=headers,
         rate_limiter=rate_limiter,
         circuit_breaker=circuit_breaker,
+        record_403=record_403,
         max_retries=max_retries,
         base_delay=base_delay,
         sleeper=sleeper,
@@ -308,6 +312,7 @@ def request_post_with_retry(
     headers: dict[str, str] | None = None,
     rate_limiter: RateLimiter | None = None,
     circuit_breaker: CircuitBreaker | None = None,
+    record_403: bool = True,
     max_retries: int = 2,
     base_delay: float = 0.5,
     sleeper: Callable[[float], None] = time.sleep,
@@ -323,6 +328,7 @@ def request_post_with_retry(
         headers=headers,
         rate_limiter=rate_limiter,
         circuit_breaker=circuit_breaker,
+        record_403=record_403,
         max_retries=max_retries,
         base_delay=base_delay,
         sleeper=sleeper,
@@ -349,8 +355,21 @@ def ensure_allowed_url(
 ) -> None:
     """Verify URL uses HTTPS and targets only allowlisted hosts and ports."""
     parsed = urlparse(url)
+    if parsed.username or parsed.password:
+        raise AppError(
+            error_code,
+            "拒絕包含帳號或密碼資訊的 URL。",
+            hint="僅允許連線至已授權的澳門城市大學網域，且 URL 不可包含 userinfo。",
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise AppError(
+            error_code,
+            f"URL 埠號無效：{url}",
+            hint="僅允許使用 443 埠（TronClass 應用中心另允許 8082）。",
+        ) from exc
     host = (parsed.hostname or "").lower()
-    port = parsed.port
     allowed = {h.lower() for h in allowed_hosts}
     valid_port = port in (None, 443) or (allow_8082_for_tronclass and host == TRONCLASS_HOST and port == 8082)
     if parsed.scheme != "https" or host not in allowed or not valid_port:
@@ -391,6 +410,7 @@ def stream_download_verified(
         "verify": build_ssl_context(),
         "timeout": timeout,
         "follow_redirects": False,
+        "trust_env": False,
     }
     if cookies is not None:
         client_kwargs["cookies"] = cookies
@@ -500,6 +520,8 @@ def persist_cookie_jar_updates(
         return
 
     def _merge(latest: SessionRecord) -> SessionRecord | None:
+        if latest.saved_at != record.saved_at or latest.auth_method != record.auth_method:
+            return None
         merged: dict[tuple[str, str, str], StoredCookie] = {}
         changed = False
         for existing in latest.cookies:
@@ -529,9 +551,8 @@ def persist_cookie_jar_updates(
         return latest.model_copy(update={"cookies": list(merged.values())})
 
     if not vault.update_cookies(_merge):
-        merged_fallback = _merge(record)
-        if merged_fallback is not None and not vault.paths.session_file.exists():
-            vault.save(merged_fallback)
+        # Session was cleared or replaced by a new login; never resurrect stale cookies.
+        return
 
 
 def build_valid_cookies(record: SessionRecord) -> httpx.Cookies:
@@ -546,7 +567,28 @@ def build_valid_cookies(record: SessionRecord) -> httpx.Cookies:
         domain = cookie.domain.lstrip(".").lower()
         if domain not in ALLOWED_SESSION_COOKIE_HOSTS:
             continue
-        jar.set(cookie.name, cookie.value, domain=domain, path=cookie.path or "/")
+        expires = int(cookie.expires) if cookie.expires is not None else None
+        jar.jar.set_cookie(
+            Cookie(
+                version=0,
+                name=cookie.name,
+                value=cookie.value,
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=True,
+                domain_initial_dot=False,
+                path=cookie.path or "/",
+                path_specified=True,
+                secure=True,
+                expires=expires,
+                discard=expires is None,
+                comment=None,
+                comment_url=None,
+                rest={},
+                rfc2109=False,
+            )
+        )
     return jar
 
 
@@ -640,6 +682,7 @@ class TronClassHttpClient:
             "timeout": self.timeout,
             "follow_redirects": False,
             "verify": build_ssl_context(),
+            "trust_env": False,
         }
         if self._transport is not None:
             client_kwargs["transport"] = self._transport
@@ -654,6 +697,7 @@ class TronClassHttpClient:
                         params=params if hop == 0 else None,
                         rate_limiter=self.rate_limiter,
                         circuit_breaker=self.circuit_breaker,
+                        record_403=False,
                     )
                 except httpx.HTTPError as exc:
                     raise AppError(
@@ -707,6 +751,7 @@ class TronClassHttpClient:
             "timeout": timeout,
             "follow_redirects": False,
             "verify": build_ssl_context(),
+            "trust_env": False,
         }
         if self._transport is not None:
             client_kwargs["transport"] = self._transport
@@ -718,11 +763,11 @@ class TronClassHttpClient:
                 self.rate_limiter.wait()
                 try:
                     with client.stream("GET", target_url) as resp:
-                        self.circuit_breaker.record_status(resp.status_code)
                         if resp.status_code == 401:
                             raise _not_authenticated_error("HTTP 401")
                         if resp.status_code == 403:
                             raise self._check_403_reason(client, str(resp.url))
+                        self.circuit_breaker.record_status(resp.status_code)
                         headers_lower = {str(k).lower(): str(v) for k, v in resp.headers.items()}
                         yield resp.status_code, headers_lower, str(resp.url), resp.iter_bytes
                 except httpx.HTTPError as exc:

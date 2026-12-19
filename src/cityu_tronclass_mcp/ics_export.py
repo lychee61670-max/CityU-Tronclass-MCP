@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import re
+import sys
 import tempfile
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -67,6 +69,11 @@ def _parse_iso_datetime(value: str, tz: ZoneInfo) -> datetime | None:
     return dt.astimezone(tz)
 
 
+def _single_line(value: str, *, max_chars: int = 500) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or ""))
+    return " ".join(cleaned.split())[:max_chars]
+
+
 class CourseMeeting(BaseModel):
     """Single recurring class meeting slot to expand onto a semester calendar."""
 
@@ -97,8 +104,8 @@ def _new_calendar(calendar_name: str, timezone_name: str) -> Calendar:
     cal.add("version", "2.0")
     cal.add("calscale", "GREGORIAN")
     cal.add("method", "PUBLISH")
-    cal.add("X-WR-CALNAME", calendar_name)
-    cal.add("X-WR-TIMEZONE", timezone_name)
+    cal.add("X-WR-CALNAME", _single_line(calendar_name, max_chars=200))
+    cal.add("X-WR-TIMEZONE", _single_line(timezone_name, max_chars=80))
     return cal
 
 
@@ -115,7 +122,7 @@ def _add_valarm(event: Event, reminder_minutes: int, description: str) -> None:
 def _render_ics_text(cal: Calendar) -> str:
     cal.add_missing_timezones()
     raw = cal.to_ical().decode("utf-8")
-    normalized = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    normalized = raw.replace("\r\n", "\n").replace("\r", "").replace("\n", "\r\n")
     if not normalized.endswith("\r\n"):
         normalized += "\r\n"
     return normalized
@@ -140,6 +147,8 @@ def build_timetable_ics(
     start_d = _parse_iso_date(semester_start_date)
     week1_monday = start_d - timedelta(days=start_d.weekday())
     adjusted_to_monday = start_d.weekday() != 0
+    week1_anchor = start_d
+    start_weekday = start_d.isoweekday()
 
     excluded: set[date] = {_parse_iso_date(item) for item in (exclude_dates or []) if item.strip()}
 
@@ -158,7 +167,8 @@ def build_timetable_ics(
             )
 
         for week in meeting.weeks:
-            class_date = week1_monday + timedelta(days=(week - 1) * 7 + (meeting.weekday - 1))
+            weekday_offset = (meeting.weekday - start_weekday) % 7
+            class_date = week1_anchor + timedelta(days=(week - 1) * 7 + weekday_offset)
             if class_date in excluded:
                 skipped_holidays += 1
                 continue
@@ -175,10 +185,15 @@ def build_timetable_ics(
             event.add("last-modified", now_utc)
             event.add("dtstart", dt_start)
             event.add("dtend", dt_end)
-            summary = f"[{meeting.course_code}] {meeting.course_name}" if meeting.course_code else meeting.course_name
+            summary_raw = (
+                f"[{meeting.course_code}] {meeting.course_name}"
+                if meeting.course_code
+                else meeting.course_name
+            )
+            summary = _single_line(summary_raw, max_chars=500)
             event.add("summary", summary)
             if meeting.location:
-                event.add("location", meeting.location)
+                event.add("location", _single_line(meeting.location, max_chars=300))
 
             desc_lines = [f"第 {week} 週"]
             if meeting.course_code:
@@ -198,6 +213,7 @@ def build_timetable_ics(
         "calendar_name": calendar_name,
         "timezone": timezone_name,
         "semester_start_date": start_d.isoformat(),
+        "week1_start": week1_anchor.isoformat(),
         "week1_monday": week1_monday.isoformat(),
         "adjusted_start_to_monday": adjusted_to_monday,
         "meetings_input_count": len(meetings),
@@ -236,7 +252,10 @@ def build_todos_ics(
         item_id = str(item.get("id") or "")
         course_id = item.get("course_id")
 
-        summary = f"[DDL] {course_name} - {title}" if course_name else f"[DDL] {title}"
+        summary = _single_line(
+            f"[DDL] {course_name} - {title}" if course_name else f"[DDL] {title}",
+            max_chars=500,
+        )
         start_dt = due_dt - timedelta(minutes=30)
 
         uid_seed = f"todo|id|{item_id}" if item_id else f"todo|{course_id}|{title}"
@@ -307,10 +326,16 @@ def build_sessions_ics(
 
         dt_start = datetime.combine(class_date, start_t, tzinfo=tz)
         dt_end = datetime.combine(class_date + timedelta(days=end_day_offset), end_t, tzinfo=tz)
-        uid_seed = f"urp|{item.date}|{item.start_time}|{item.course_name}"
+        uid_seed = (
+            f"urp|{item.date}|{item.start_time}|{item.course_name}|"
+            f"{item.session_tag}|{int(item.is_cancelled)}"
+        )
         uid_hash = hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:16]
 
-        summary_title = f"[{item.session_tag}] {item.course_name}" if item.session_tag else item.course_name
+        summary_title = _single_line(
+            f"[{item.session_tag}] {item.course_name}" if item.session_tag else item.course_name,
+            max_chars=500,
+        )
         event = Event()
         event.add("uid", f"cityu-urp-{uid_hash}@cityu-tronclass-mcp")
         event.add("dtstamp", now_utc)
@@ -319,7 +344,7 @@ def build_sessions_ics(
         event.add("dtend", dt_end)
         event.add("summary", summary_title)
         if item.location:
-            event.add("location", item.location)
+            event.add("location", _single_line(item.location, max_chars=300))
 
         desc_lines: list[str] = []
         if item.week_label:
@@ -370,10 +395,10 @@ def get_allowed_export_roots(*, include_cwd: bool = False) -> list[Path]:
         candidates.append((Path.home() / "Downloads").resolve())
 
     xdg_dl = os.environ.get("XDG_DOWNLOAD_DIR", "").strip()
-    if xdg_dl:
+    if xdg_dl and sys.platform.startswith("linux") and Path(xdg_dl).expanduser().is_absolute():
         candidates.append(Path(xdg_dl).expanduser().resolve())
     extra = os.environ.get("CITYU_TRONCLASS_MCP_EXPORT_DIR", "").strip()
-    if extra:
+    if extra and Path(extra).expanduser().is_absolute():
         candidates.append(Path(extra).expanduser().resolve())
 
     unique: list[Path] = []
@@ -411,7 +436,18 @@ def resolve_safe_ics_output_path(
         raise AppError("disallowed_output_path", "找不到安全的 .ics 匯出目錄（已拒絕檔案系統根目錄）。")
 
     base = roots[0] if not candidate.is_absolute() else None
-    resolved = (base / candidate).resolve() if base is not None else candidate.resolve()
+    target_candidate = (base / candidate) if base is not None else candidate
+    if target_candidate.is_symlink():
+        raise AppError(
+            "invalid_output_path",
+            f"拒絕透過符號連結匯出：{target_candidate}",
+        )
+    resolved = target_candidate.resolve()
+    if resolved.suffix.lower() != ".ics":
+        raise AppError(
+            "invalid_output_path",
+            "匯出檔案副檔名必須為 `.ics`（解析符號連結後亦須符合）。",
+        )
 
     matched_root: Path | None = None
     for root in roots:
@@ -439,8 +475,10 @@ def resolve_safe_ics_output_path(
     return resolved, matched_root
 
 
-def write_ics_file(ics_text: str, output_path: Path) -> Path:
+def write_ics_file(ics_text: str, output_path: Path, *, overwrite: bool = True) -> Path:
     """Atomically write .ics content preserving CRLF line endings."""
+    if output_path.is_symlink():
+        raise AppError("invalid_output_path", f"拒絕透過符號連結匯出：{output_path}")
     resolved = output_path.expanduser().resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".ics_", suffix=".tmp", dir=str(resolved.parent))
@@ -449,7 +487,20 @@ def write_ics_file(ics_text: str, output_path: Path) -> Path:
     try:
         with tmp_path.open("w", encoding="utf-8", newline="") as fh:
             fh.write(ics_text)
-        os.replace(tmp_path, resolved)
+        if overwrite:
+            os.replace(tmp_path, resolved)
+        else:
+            try:
+                os.link(tmp_path, resolved)
+            except FileExistsError as exc:
+                raise AppError(
+                    "file_exists",
+                    f"目標檔案已存在：{resolved}",
+                    hint="若確認要覆蓋既有檔案，請顯式傳入 overwrite=true。",
+                ) from exc
+            finally:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
         return resolved
     except Exception:
         with contextlib.suppress(OSError):

@@ -26,6 +26,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "list_library_announcements",
         "read_library_announcement",
         "get_library_account",
+        "preview_library_renewal",
         "renew_library_loans",
         "list_registry_notices",
         "get_registry_notice_detail",
@@ -70,6 +71,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "get_graduation_document_download_link",
         "get_teaching_evaluations",
         "get_seminar_room_availability",
+        "preview_seminar_room_booking",
         "book_seminar_room",
         "list_service_application_templates",
         "get_service_application_template",
@@ -78,7 +80,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "export_timetable_to_ics",
     }
     assert expected == set(by_name.keys())
-    assert len(by_name) == 58
+    assert len(by_name) == 60
 
     for export_tool in ("export_my_timetable_to_ics", "export_todos_to_ics", "export_timetable_to_ics"):
         ann = by_name[export_tool].annotations
@@ -111,7 +113,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
     assert res.structured_content["ok"] is False
     assert res.structured_content["error"]["code"] == "not_authenticated"
 
-    # get_capabilities must list all 58 tools cleanly and must not leak local filesystem paths
+    # get_capabilities must list all 60 tools cleanly and must not leak local filesystem paths
     cap = asyncio.run(server.call_tool("get_capabilities", {}))
     assert cap.is_error is False
     cap_data = cap.structured_content or {}

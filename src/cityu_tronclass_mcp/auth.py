@@ -7,7 +7,7 @@ import threading
 import time
 from http.cookiejar import Cookie
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 import httpx
 from bs4 import BeautifulSoup
@@ -22,6 +22,7 @@ from .config import (
     build_ssl_context,
 )
 from .errors import AppError
+from .http_client import ensure_allowed_url
 from .vault import SessionRecord, StoredCookie, mask_account
 
 LOGIN_MAX_FAILURES = 5
@@ -165,6 +166,7 @@ class KeycloakCasAuth:
         self.timeout = timeout
         self._transport = transport
         self.login_limiter = login_limiter or LoginAttemptLimiter()
+        self._password_login_lock = threading.Lock()
 
     def _make_client(self, cookies: httpx.Cookies | None = None) -> httpx.Client:
         kwargs: dict[str, Any] = {
@@ -172,6 +174,7 @@ class KeycloakCasAuth:
             "timeout": self.timeout,
             "follow_redirects": False,
             "verify": build_ssl_context(),
+            "trust_env": False,
         }
         if cookies is not None:
             kwargs["cookies"] = cookies
@@ -191,13 +194,11 @@ class KeycloakCasAuth:
     ) -> httpx.Response:
         current_url = url
         for hop in range(max_hops):
-            host = (urlparse(current_url).hostname or "").lower()
-            if host not in ALLOWED_AUTH_HOSTS:
-                raise AppError(
-                    "unexpected_redirect",
-                    f"登入過程重導向至非預期的網域：{host}",
-                    hint="若學校啟用微軟統一認證，請使用瀏覽器登入後透過 Cookie 匯入方式完成設定。",
-                )
+            ensure_allowed_url(
+                current_url,
+                allowed_hosts=ALLOWED_AUTH_HOSTS,
+                error_code="unexpected_redirect",
+            )
             try:
                 if hop == 0 and method.upper() == "POST":
                     resp = client.post(current_url, data=data, headers=headers)
@@ -240,14 +241,15 @@ class KeycloakCasAuth:
         )
 
     def login_with_password(self, username: str, password: str) -> SessionRecord:
-        self.login_limiter.check()
-        try:
-            record = self._login_with_password_once(username, password)
-        except Exception:
-            self.login_limiter.record_failure()
-            raise
-        self.login_limiter.record_success()
-        return record
+        with self._password_login_lock:
+            self.login_limiter.check()
+            try:
+                record = self._login_with_password_once(username, password)
+            except Exception:
+                self.login_limiter.record_failure()
+                raise
+            self.login_limiter.record_success()
+            return record
 
     def login_retry_after_seconds(self) -> int:
         """Return remaining password-login lockout seconds for HTTP Retry-After."""

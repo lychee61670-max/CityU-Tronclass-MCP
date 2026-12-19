@@ -55,9 +55,9 @@ def normalize_semester_code(value: str) -> str:
     if not cleaned:
         return ""
     lowered = cleaned.lower()
-    if lowered in {"1", "10:10", "first", "sem1", "term1", "第一學期", "第一学期"}:
+    if lowered in {"1", "10", "10:10", "first", "sem1", "term1", "第一學期", "第一学期"}:
         return "10:10"
-    if lowered in {"2", "10:20", "second", "sem2", "term2", "第二學期", "第二学期"}:
+    if lowered in {"2", "20", "10:20", "second", "sem2", "term2", "第二學期", "第二学期"}:
         return "10:20"
     raise AppError(
         "invalid_semester",
@@ -399,7 +399,6 @@ class UrpTimetableClient(UrpBaseClient):
         overrides: dict[str, str] | None = None,
     ) -> BeautifulSoup:
         self._ensure_allowed_host(page_url)
-        self.rate_limiter.wait()
         data = extract_aspnet_form_state(soup)
         if overrides:
             data.update(overrides)
@@ -478,7 +477,7 @@ class UrpTimetableClient(UrpBaseClient):
                 raise AppError("urp_no_weeks", "未能從 URP 課表頁面解析出學期週次清單。")
 
             target_week = week_number
-            if target_week <= 0 and normalized_scope == "week":
+            if target_week <= 0 and normalized_scope == "week" and not (range_start or range_end):
                 target_week = detect_current_week_number(weeks)
 
             selected_weeks = (
@@ -516,10 +515,32 @@ class UrpTimetableClient(UrpBaseClient):
             for wk in selected_weeks:
                 if _rendered_schedule_first_date(soup) != wk.start_date:
                     soup = self._postback(client, page_url, soup, event_target=wk.event_target)
+                    rendered_date = _rendered_schedule_first_date(soup)
+                    if rendered_date != wk.start_date:
+                        raise AppError(
+                            "urp_postback_failed",
+                            "URP 週次切換後回傳的課表日期與預期不符，可能登入已過期或頁面格式變更。",
+                            hint="請執行 `cityu-tronclass-mcp login-browser` 後重試。",
+                        )
                 wk_sessions, wk_holidays = parse_weekly_schedule_table(soup, week_label=wk.week_label)
                 all_sessions.extend(wk_sessions)
                 for h in wk_holidays:
                     holidays_map[h["date"]] = h["label"]
+
+        if range_start or range_end:
+            start_iso = range_start.isoformat() if range_start else ""
+            end_iso = range_end.isoformat() if range_end else ""
+            all_sessions = [
+                session
+                for session in all_sessions
+                if (not start_iso or session.date >= start_iso)
+                and (not end_iso or session.date <= end_iso)
+            ]
+            holidays_map = {
+                day: label
+                for day, label in holidays_map.items()
+                if (not start_iso or day >= start_iso) and (not end_iso or day <= end_iso)
+            }
 
         merged = merge_adjacent_sessions(all_sessions, max_gap_minutes=merge_gap_minutes)
         courses_map: dict[str, dict[str, Any]] = {}

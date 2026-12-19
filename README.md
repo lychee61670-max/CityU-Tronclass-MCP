@@ -17,7 +17,7 @@
   </a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2.3-7C3AED?style=flat" alt="MCP 2.3" />
-  <img src="https://img.shields.io/badge/Tools-58-16A34A?style=flat" alt="58 Tools" />
+  <img src="https://img.shields.io/badge/Tools-60-16A34A?style=flat" alt="60 Tools" />
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-6B7280?style=flat" alt="MIT License" />
   </a>
@@ -204,11 +204,11 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 
 ## 工具一覽
 
-共 **58 個 MCP 工具**，由 AI 客戶端連線後自動取得參數 schema 與工具說明。需要登入的工具在會話失效時會回傳對應的錯誤碼與重新登入提示。
+共 **60 個 MCP 工具**，由 AI 客戶端連線後自動取得參數 schema 與工具說明。需要登入的工具在會話失效時會回傳對應的錯誤碼與重新登入提示。
 
-### 系統、公開資源與圖書館個人帳戶（12 個）
+### 系統、公開資源與圖書館個人帳戶（13 個）
 
-> 公開資源工具免登入；圖書館個人帳戶工具需先執行 `login-library`。除 `renew_library_loans` 外均為唯讀。
+> 公開資源工具免登入；圖書館個人帳戶工具需先執行 `login-library`。除 `renew_library_loans` 外均為唯讀；續借前必須先呼叫 `preview_library_renewal` 並取得一次性確認令牌。
 
 | 工具 | 功能 |
 | :--- | :--- |
@@ -220,6 +220,7 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 | `list_library_announcements` | 列出圖書館公告 |
 | `read_library_announcement` | 讀取圖書館公告內容 |
 | `get_library_account` | 查看個人借閱、預約、罰款與帳戶狀態 |
+| `preview_library_renewal` | 預覽續借內容並取得一次性確認令牌（不會提交） |
 | `renew_library_loans` | 續借單筆或全部可續借項目（寫入操作，僅明確要求時執行） |
 | `list_registry_notices` | 查詢教務處公告 |
 | `get_registry_notice_detail` | 讀取教務處公告內容 |
@@ -254,9 +255,9 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 | `list_course_grades` | 查詢課程成績紀錄 |
 | `list_course_exams` | 查詢課程考試安排 |
 
-### URP 教務與校園應用（21 個）
+### URP 教務與校園應用（22 個）
 
-> 此組工具需要 URP 登入；除 `book_seminar_room` 為寫入操作外，其餘均為唯讀。
+> 此組工具需要 URP 登入；除 `book_seminar_room` 為寫入操作外，其餘均為唯讀；預約前必須先呼叫 `preview_seminar_room_booking` 並取得一次性確認令牌。
 
 | 工具 | 功能 |
 | :--- | :--- |
@@ -277,6 +278,7 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 | `get_graduation_document_download_link` | 取得畢業文件下載連結 |
 | `get_teaching_evaluations` | 查詢教學評價問卷 |
 | `get_seminar_room_availability` | 查詢研討室可用房間與時段 |
+| `preview_seminar_room_booking` | 預覽研討室預約內容並取得一次性確認令牌（不會提交） |
 | `book_seminar_room` | 提交研討室借用申請（寫入操作，僅明確要求時執行） |
 | `list_service_application_templates` | 列出服務申請表單範本 |
 | `get_service_application_template` | 查看服務申請表單欄位 |
@@ -317,7 +319,7 @@ cityu-tronclass-mcp serve --transport streamable-http --host 127.0.0.1 --port 87
 | 範圍 | 預設行為 |
 | :--- | :--- |
 | **資料存取** | TronClass、URP、圖書館個人帳戶與公開資源均只連線至官方站點；所有查詢均為唯讀，資訊會傳送給所選用的 AI 客戶端與模型服務商。 |
-| **寫入操作** | 僅 `book_seminar_room`（URP 研討室借用）與 `renew_library_loans`（圖書館續借）會向校方或圖書館提交資料；僅在使用者明確要求時執行，不自動重試，提交結果仍需學校或圖書館審批。 |
+| **寫入操作** | 僅 `book_seminar_room`（URP 研討室借用）與 `renew_library_loans`（圖書館續借）會向校方或圖書館提交資料；兩者都必須先經預覽工具取得一次性、綁定參數的 `confirmation_token`，僅在使用者明確要求時提交，不自動重試，結果仍需學校或圖書館審批。 |
 | **登入與憑據** | MCP 工具不接受或回傳密碼、Cookie 或 Session Token。會話 Cookie 以 Fernet 加密保存於 `session.enc`，金鑰優先存於 OS Keyring；沒有 OS Keyring 時會以明文 `.vault.key` 存在 `session.enc` 旁，建議改用 `CITYU_TRONCLASS_MCP_VAULT_KEY` 注入金鑰。`browser-profile` 內含 Microsoft SSO，僅依賴系統帳號權限保護，不在加密範圍內，共用電腦建議使用 `--ephemeral`。 |
 | **課件下載** | `list_course_files` 僅提供檔案位置與下載權限；`get_course_file_download_link` 簽發 120 秒有效、限用一次的下載連結（上限 25 MB），由 Agent 自行下載，不接觸學校 Cookie。 |
 | **本機寫入** | `.ics` 匯出僅能寫入 `~/Downloads` 或 `CITYU_TRONCLASS_MCP_EXPORT_DIR`；不修改其他本機檔案。 |

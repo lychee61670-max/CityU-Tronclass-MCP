@@ -250,13 +250,13 @@ def scrub_sensitive_fields(
         ]
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
-        in_personal_container = parent_key.lower() in PERSONAL_OWNER_CONTAINERS
+        in_personal_container = normalize_key_name(parent_key) in PERSONAL_OWNER_CONTAINERS
         for k, v in obj.items():
             key_str = str(k)
-            lowered = key_str.lower()
-            if is_sensitive_key(key_str) or (in_personal_container and lowered in PERSONAL_NAME_KEYS):
+            normalized = normalize_key_name(key_str)
+            if is_sensitive_key(key_str) or (in_personal_container and normalized in PERSONAL_NAME_KEYS):
                 cleaned[key_str] = "<redacted>" if v not in (None, "") else v
-            elif strip_html_fields and lowered in RICH_TEXT_KEYS and isinstance(v, str):
+            elif strip_html_fields and normalized in RICH_TEXT_KEYS and isinstance(v, str):
                 cleaned[key_str] = html_to_plain_text(v)
             else:
                 cleaned[key_str] = scrub_sensitive_fields(

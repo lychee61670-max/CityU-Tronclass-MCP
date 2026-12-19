@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import subprocess
 import sys
 import time
 from urllib.parse import urlparse
+
+import httpx
 
 from .browser_login import (
     _cdp_close_browser,
@@ -23,10 +26,12 @@ from .browser_login import (
 )
 from .config import (
     BASE_URL,
+    DEFAULT_USER_AGENT,
     LIBRARY_CAS_HOST,
     PRIMO_HOST,
     PRIMO_VID,
     AppPaths,
+    build_ssl_context,
     resolve_paths,
 )
 from .errors import AppError
@@ -73,7 +78,11 @@ def attach_existing_library_cookies(
     record: SessionRecord,
 ) -> SessionRecord:
     """Keep previously captured Primo/CAS cookies when refreshing TronClass/URP login."""
-    existing = vault.load()
+    try:
+        existing = vault.load()
+    except Exception:
+        # A damaged/old vault must not abort an otherwise successful fresh browser login.
+        return record
     if existing is None:
         return record
     library_cookies = [
@@ -92,8 +101,10 @@ def _is_allowed_library_tab(url: str) -> bool:
         return True
     parsed = urlparse(cleaned)
     scheme = parsed.scheme.lower()
-    if scheme in {"about", "edge", "chrome", "devtools", "data"}:
+    if scheme in {"about", "edge", "chrome", "devtools"}:
         return True
+    if scheme != "https":
+        return False
     host = (parsed.hostname or "").lower()
     if host in LIBRARY_COOKIE_HOSTS:
         return True
@@ -104,6 +115,39 @@ def _is_allowed_library_tab(url: str) -> bool:
         or host.endswith(".microsoftonline.com")
         or host.endswith(".msauth.net")
     )
+
+
+def _verify_primo_cookies(cookies: list[StoredCookie]) -> bool:
+    """Confirm the captured Primo cookies access the private account, not an anonymous session."""
+    if not any(c.domain.lstrip(".").lower() == PRIMO_HOST and c.name and c.value for c in cookies):
+        return False
+    jar = httpx.Cookies()
+    for c in cookies:
+        jar.set(c.name, c.value, domain=c.domain.lstrip("."), path=c.path or "/")
+    url = f"https://{PRIMO_HOST}/primaws/rest/priv/myaccount/counters"
+    try:
+        with httpx.Client(
+            cookies=jar,
+            headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"},
+            timeout=10.0,
+            follow_redirects=False,
+            verify=build_ssl_context(),
+            trust_env=False,
+        ) as client:
+            resp = client.get(url, params={"vid": PRIMO_VID, "lang": "zh_TW"})
+    except httpx.HTTPError:
+        return False
+    if resp.status_code != 200:
+        return False
+    try:
+        payload = resp.json()
+    except (ValueError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if str(payload.get("status") or "").lower() == "failed":
+        return False
+    return "data" in payload or bool(payload.get("ok"))
 
 
 def login_library_via_browser(
@@ -189,21 +233,62 @@ def login_library_via_browser(
                 )
 
             cookies: list[StoredCookie] = []
-            for _ in range(20):
-                cookies = filter_allowed_cdp_cookies(
-                    _cdp_get_cookies(target_ws),
-                    allowed_hosts=LIBRARY_COOKIE_HOSTS,
-                )
-                if any(c.domain.lstrip(".").lower() == PRIMO_HOST for c in cookies):
+            verified = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise AppError("browser_closed", "瀏覽器在完成圖書館登入前已關閉。")
+                try:
+                    pages = _list_cdp_pages(port)
+                except Exception:
+                    pages = []
+                for page in pages:
+                    page_url = str(page.get("url") or "")
+                    if not _is_allowed_library_tab(page_url):
+                        host = urlparse(page_url).hostname or page_url
+                        raise AppError(
+                            "unexpected_browser_target",
+                            f"偵測到登入瀏覽器開啟非預期頁面（{host}），為保護會話已中止。",
+                        )
+                try:
+                    candidate_cookies = filter_allowed_cdp_cookies(
+                        _cdp_get_cookies(target_ws),
+                        allowed_hosts=LIBRARY_COOKIE_HOSTS,
+                    )
+                except Exception:
+                    candidate_cookies = []
+                if any(
+                    c.domain.lstrip(".").lower() == PRIMO_HOST for c in candidate_cookies
+                ) and _verify_primo_cookies(candidate_cookies):
+                    cookies = candidate_cookies
+                    verified = True
                     break
-                time.sleep(0.5)
-            if not any(c.domain.lstrip(".").lower() == PRIMO_HOST for c in cookies):
+                time.sleep(1.0)
+            if not verified:
+                if any(c.domain.lstrip(".").lower() == PRIMO_HOST for c in cookies):
+                    raise AppError(
+                        "library_login_timeout",
+                        "已取得 Primo Cookie，但尚未完成登入或會話驗證。",
+                        hint="請在瀏覽器完成 CityU 登入後重試 `login-library`。",
+                    )
                 raise AppError(
-                    "auth_no_cookies",
-                    "已完成登入但未擷取到圖書館 Primo VE 會話 Cookie。",
+                    "login_timeout",
+                    "等候圖書館 Primo VE 登入或會話驗證逾時，請重試。",
+                    hint="請在開啟的瀏覽器視窗輸入 CityU 學號與 URP 密碼完成登入。",
                 )
 
-            existing = session_vault.load()
+            merged_holder: dict[str, SessionRecord] = {}
+
+            def _merge_current(current: SessionRecord) -> SessionRecord:
+                merged = merge_library_cookies(current, cookies)
+                merged_holder["record"] = merged
+                return merged
+
+            if session_vault.update_cookies(_merge_current):
+                return merged_holder["record"]
+            try:
+                existing = session_vault.load()
+            except Exception:
+                existing = None
             merged_record = merge_library_cookies(existing, cookies)
             session_vault.save(merged_record)
             return merged_record

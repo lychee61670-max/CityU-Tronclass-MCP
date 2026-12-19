@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import re
 import shutil
 import sys
 import tempfile
@@ -14,13 +13,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import tomlkit
+
+from .config import resolve_paths
 from .errors import AppError
 
 SUPPORTED_CLIENTS = ("claude-desktop", "cursor", "codex", "cherry-studio", "generic")
 AUTO_APPLY_CLIENTS = frozenset({"claude-desktop", "cursor", "codex"})
-CODEX_SECTION_RE = re.compile(
-    r"(?ms)^\[mcp_servers\.cityu-tronclass\]\s*\n.*?(?=^\[|\Z)"
-)
 
 
 def _resolve_server_command() -> tuple[str, list[str]]:
@@ -65,7 +64,12 @@ def _client_config_path(client: str) -> Path | None:
     home = Path.home()
     if client == "claude-desktop":
         if sys.platform == "win32":
-            appdata = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming"))
+            appdata_raw = os.environ.get("APPDATA", "").strip()
+            appdata = (
+                Path(appdata_raw).expanduser()
+                if appdata_raw and Path(appdata_raw).expanduser().is_absolute()
+                else home / "AppData" / "Roaming"
+            )
             return appdata / "Claude" / "claude_desktop_config.json"
         if sys.platform == "darwin":
             return home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
@@ -75,32 +79,21 @@ def _client_config_path(client: str) -> Path | None:
     if client == "cursor":
         return home / ".cursor" / "mcp.json"
     if client == "codex":
-        return home / ".codex" / "config.toml"
+        codex_home = os.environ.get("CODEX_HOME", "").strip()
+        base = Path(codex_home).expanduser() if codex_home else home / ".codex"
+        return base / "config.toml"
     return None
 
 
-def _format_toml_value(val: Any) -> str:
-    if isinstance(val, bool):
-        return "true" if val else "false"
-    if isinstance(val, (int, float)):
-        return str(val)
-    if isinstance(val, list):
-        return "[" + ", ".join(_format_toml_value(item) for item in val) + "]"
-    return json.dumps(str(val))
-
-
-def _render_codex_section(command: str, args: list[str], extra: dict[str, Any] | None = None) -> str:
-    lines = [
-        "[mcp_servers.cityu-tronclass]",
-        f"command = {json.dumps(command)}",
-        f"args = {json.dumps(args)}",
-    ]
-    if extra:
-        for key, val in extra.items():
-            if key in {"command", "args"} or isinstance(val, dict):
-                continue
-            lines.append(f"{key} = {_format_toml_value(val)}")
-    return "\n".join(lines) + "\n"
+def _merge_serve_args(new_args: list[str], existing_args: Any) -> list[str]:
+    """Keep user-supplied flags (for example --profile minimal) after `serve`."""
+    if not isinstance(existing_args, list):
+        return list(new_args)
+    old = [str(item) for item in existing_args]
+    if "serve" not in old:
+        return list(new_args)
+    preserved = old[old.index("serve") + 1 :]
+    return list(new_args) + preserved
 
 
 def _atomic_write_text_with_backup(target: Path, content: str) -> Path | None:
@@ -108,21 +101,31 @@ def _atomic_write_text_with_backup(target: Path, content: str) -> Path | None:
     target.parent.mkdir(parents=True, exist_ok=True)
     backup_path: Path | None = None
     if target.exists():
+        backup_dir = resolve_paths().data_dir / "config-backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(backup_dir, 0o700)
         stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-        candidate = target.with_name(f"{target.name}.{stamp}.bak")
+        candidate = backup_dir / f"{target.name}.{stamp}.bak"
         idx = 1
         while candidate.exists():
-            candidate = target.with_name(f"{target.name}.{stamp}.{idx}.bak")
+            candidate = backup_dir / f"{target.name}.{stamp}.{idx}.bak"
             idx += 1
         backup_path = candidate
         shutil.copy2(target, backup_path)
+        with contextlib.suppress(OSError):
+            os.chmod(backup_path, 0o600)
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, target)
+        with contextlib.suppress(OSError):
+            os.chmod(target, 0o600)
     except Exception:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
@@ -132,30 +135,35 @@ def _atomic_write_text_with_backup(target: Path, content: str) -> Path | None:
 
 def _apply_codex_toml(target: Path, command: str, args: list[str]) -> Path | None:
     existing_text = target.read_text(encoding="utf-8") if target.exists() else ""
-    extra_fields: dict[str, Any] = {}
-    if existing_text.strip():
-        try:
-            loaded = tomllib.loads(existing_text)
-        except tomllib.TOMLDecodeError as exc:
-            raise AppError(
-                "invalid_client_config",
-                f"現有 Codex 設定檔不是合法的 TOML：{target}",
-            ) from exc
-        mcp_tbl = loaded.get("mcp_servers")
-        if isinstance(mcp_tbl, dict) and isinstance(mcp_tbl.get("cityu-tronclass"), dict):
-            extra_fields = {
-                k: v
-                for k, v in mcp_tbl["cityu-tronclass"].items()
-                if k not in {"command", "args"} and not isinstance(v, dict)
-            }
+    try:
+        doc = tomlkit.parse(existing_text) if existing_text.strip() else tomlkit.document()
+    except Exception as exc:
+        raise AppError(
+            "invalid_client_config",
+            f"現有 Codex 設定檔不是合法的 TOML：{target}",
+        ) from exc
 
-    section_toml = _render_codex_section(command, args, extra_fields)
+    servers = doc.get("mcp_servers")
+    if servers is None:
+        servers = tomlkit.table()
+        doc["mcp_servers"] = servers
+    if not isinstance(servers, dict):
+        raise AppError("invalid_client_config", f"`mcp_servers` 欄位格式不正確：{target}")
 
-    if CODEX_SECTION_RE.search(existing_text):
-        updated = CODEX_SECTION_RE.sub(lambda _m: section_toml + "\n", existing_text, count=1)
+    existing_entry = servers.get("cityu-tronclass")
+    if isinstance(existing_entry, dict):
+        merged_args = _merge_serve_args(args, existing_entry.get("args"))
+        existing_entry["command"] = command
+        existing_entry["args"] = merged_args
+        entry = existing_entry
     else:
-        sep = "\n\n" if existing_text.strip() else ""
-        updated = f"{existing_text.rstrip()}{sep}{section_toml}"
+        entry = tomlkit.table()
+        entry["command"] = command
+        entry["args"] = list(args)
+        servers["cityu-tronclass"] = entry
+
+    # Validate the serialized output to avoid corrupting a user's config.
+    updated = tomlkit.dumps(doc)
 
     try:
         tomllib.loads(updated)
@@ -228,7 +236,11 @@ def connect_client(
     existing_entry = servers.get("cityu-tronclass")
     new_entry = snippet["config"]["mcpServers"]["cityu-tronclass"]
     if isinstance(existing_entry, dict):
-        merged_entry = {**existing_entry, "command": new_entry["command"], "args": new_entry["args"]}
+        merged_entry = {
+            **existing_entry,
+            "command": new_entry["command"],
+            "args": _merge_serve_args(new_entry["args"], existing_entry.get("args")),
+        }
     else:
         merged_entry = new_entry
     servers["cityu-tronclass"] = merged_entry

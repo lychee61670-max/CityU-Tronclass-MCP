@@ -169,7 +169,10 @@ def parse_thesis_plan_html(html: str) -> dict[str, Any]:
     if content is None:
         raise AppError("urp_parse_error", "未能解析論文計劃頁面。")
     text = " ".join(content.get_text(" ", strip=True).split())
-    no_plan = "目前暫無計畫" in text or "暫無計畫" in text or "尚無計畫" in text
+    no_plan = any(
+        marker in text
+        for marker in ("目前暫無計畫", "暫無計畫", "暫無計劃", "暫无计划", "尚無計畫", "尚无计划")
+    )
     tables: list[dict[str, Any]] = []
     if not no_plan:
         for table in content.find_all("table")[:10]:
@@ -271,9 +274,12 @@ def parse_thesis_search_result_html(html: str) -> dict[str, Any]:
             )
         raise AppError("urp_parse_error", "未能解析論文庫查詢結果。")
 
+    table_rows = table.find_all("tr")
+    if not table_rows:
+        raise AppError("urp_parse_error", "論文庫查詢結果表格為空。")
     headers = [
         _clean_text(cell.get_text(" ", strip=True), max_chars=50)
-        for cell in table.find_all("tr")[0].find_all(["th", "td"])
+        for cell in table_rows[0].find_all(["th", "td"])
     ]
     col = {name: idx for idx, name in enumerate(headers)}
 
@@ -285,7 +291,7 @@ def parse_thesis_search_result_html(html: str) -> dict[str, Any]:
         return None
 
     results: list[dict[str, Any]] = []
-    rows = table.find_all("tr")[1:]
+    rows = table_rows[1:]
     for row in rows:
         cells = row.find_all("td")
         if len(cells) < 4:
@@ -422,7 +428,12 @@ def parse_survey_plans(payload: Any) -> list[dict[str, Any]]:
     if payload is None:
         return []
     if isinstance(payload, dict):
-        items = payload.get("items") or payload.get("plans") or payload.get("data") or []
+        if any(key in payload for key in ("items", "plans", "data")):
+            items = payload.get("items") or payload.get("plans") or payload.get("data") or []
+        elif any(key in payload for key in ("error", "message", "detail", "status", "code")):
+            raise AppError("urp_parse_error", "URP 問卷端點回傳錯誤資料，無法確認問卷狀態。")
+        else:
+            items = []
     elif isinstance(payload, list):
         items = payload
     else:

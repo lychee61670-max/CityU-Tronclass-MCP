@@ -210,9 +210,21 @@ class TronClassClient:
         self.http = http_client
         self._app_cache_ttl = max(0, app_cache_ttl_seconds)
         self._cache_lock = threading.Lock()
-        self._cached_uid: tuple[str, float] | None = None
-        self._cached_internal_uid: tuple[str, float] | None = None
-        self._cached_permissions: tuple[Any, str, float] | None = None
+        self._cached_uid: tuple[str, float, Any] | None = None
+        self._cached_internal_uid: tuple[str, float, Any] | None = None
+        self._cached_permissions: tuple[Any, str, float, Any] | None = None
+
+    def _session_cache_key(self) -> Any:
+        vault = getattr(self.http, "vault", None)
+        if vault is None:
+            return None
+        try:
+            record = vault.load()
+        except Exception:
+            return None
+        if record is None:
+            return None
+        return (record.saved_at, record.auth_method, record.account_hint)
 
     def invalidate_cache(self) -> None:
         """Clear cached student UIDs and Application Center permissions."""
@@ -438,9 +450,14 @@ class TronClassClient:
     def get_student_uid(self, *, refresh: bool = False) -> str:
         """Extract the student's TronClass alphanumeric UID from `/user/index` (with TTL cache)."""
         now = time.monotonic()
+        session_key = self._session_cache_key()
         if not refresh and self._app_cache_ttl > 0:
             with self._cache_lock:
-                if self._cached_uid is not None and (now - self._cached_uid[1]) < self._app_cache_ttl:
+                if (
+                    self._cached_uid is not None
+                    and (now - self._cached_uid[1]) < self._app_cache_ttl
+                    and self._cached_uid[2] == session_key
+                ):
                     return self._cached_uid[0]
 
         try:
@@ -457,17 +474,19 @@ class TronClassClient:
         uid = match.group(1).strip()
         if self._app_cache_ttl > 0:
             with self._cache_lock:
-                self._cached_uid = (uid, time.monotonic())
+                self._cached_uid = (uid, time.monotonic(), session_key)
         return uid
 
     def _get_internal_user_id(self, *, refresh: bool = False) -> str:
         """Extract the numeric TronClass user ID from homepage `globalData` (never returned)."""
         now = time.monotonic()
+        session_key = self._session_cache_key()
         if not refresh and self._app_cache_ttl > 0:
             with self._cache_lock:
                 if (
                     self._cached_internal_uid is not None
                     and (now - self._cached_internal_uid[1]) < self._app_cache_ttl
+                    and self._cached_internal_uid[2] == session_key
                 ):
                     return self._cached_internal_uid[0]
 
@@ -491,16 +510,18 @@ class TronClassClient:
         internal_uid = match.group(1)
         if self._app_cache_ttl > 0:
             with self._cache_lock:
-                self._cached_internal_uid = (internal_uid, time.monotonic())
+                self._cached_internal_uid = (internal_uid, time.monotonic(), session_key)
         return internal_uid
 
     def _fetch_raw_permissions(self, *, refresh: bool = False) -> tuple[Any, str]:
         now = time.monotonic()
+        session_key = self._session_cache_key()
         if not refresh and self._app_cache_ttl > 0:
             with self._cache_lock:
                 if (
                     self._cached_permissions is not None
                     and (now - self._cached_permissions[2]) < self._app_cache_ttl
+                    and self._cached_permissions[3] == session_key
                 ):
                     return self._cached_permissions[0], self._cached_permissions[1]
 
@@ -513,7 +534,7 @@ class TronClassClient:
             raise
         if self._app_cache_ttl > 0:
             with self._cache_lock:
-                self._cached_permissions = (data, source_url, time.monotonic())
+                self._cached_permissions = (data, source_url, time.monotonic(), session_key)
         return data, source_url
 
     @staticmethod

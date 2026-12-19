@@ -21,10 +21,24 @@ NAV_URL_RE = re.compile(
     r"""(?:https?://[a-zA-Z0-9.-]+)?/(?:api|app|apps|portal|user|schedule|timetable|calendar)[a-zA-Z0-9/_-]*"""
 )
 URP_API_RE = re.compile(r"""["']((?:/|[a-zA-Z0-9_.-]+/)[a-zA-Z0-9_./-]+\.(?:aspx|ashx|json)|/api/[a-zA-Z0-9_./-]+)["']""")
+PROBE_UID_TEXT_RE = re.compile(r"[A-Za-z]?\d{6,}")
 
 
 def _is_sensitive_key(key: str) -> bool:
     return is_probe_sensitive_key(key)
+
+
+def _sanitize_path(path: str) -> str:
+    cleaned = path or "/"
+    cleaned = re.sub(r"/users/[^/]+", "/users/{uid}", cleaned)
+    cleaned = re.sub(r"/StudentClassList/[^/]+", "/StudentClassList/{uid}", cleaned)
+    return cleaned
+
+
+def _sanitize_probe_text(text: str, *, max_chars: int = 40) -> str:
+    cleaned = " ".join(str(text or "").split())
+    cleaned = PROBE_UID_TEXT_RE.sub("<redacted>", cleaned)
+    return cleaned[:max_chars]
 
 
 def sanitize_structure(data: Any, *, max_depth: int = 6) -> Any:
@@ -42,8 +56,7 @@ def sanitize_structure(data: Any, *, max_depth: int = 6) -> Any:
     if isinstance(data, str):
         if URL_RE.match(data):
             parsed = urlparse(data)
-            safe_path = re.sub(r"/users/[^/]+", "/users/{uid}", parsed.path or "/")
-            safe_path = re.sub(r"/StudentClassList/[^/]+", "/StudentClassList/{uid}", safe_path)
+            safe_path = _sanitize_path(parsed.path or "/")
             return f"<url host={parsed.hostname or ''} path={safe_path}>"
         if ISO_DT_RE.match(data):
             return "<iso_datetime>"
@@ -116,9 +129,9 @@ def _extract_sanitized_nav_paths(html: str) -> list[str]:
         cleaned = match.split("?", 1)[0].split("#", 1)[0]
         if cleaned.startswith("http"):
             parsed = urlparse(cleaned)
-            found.add(f"{parsed.scheme}://{parsed.hostname}{parsed.path}")
+            found.add(f"{parsed.scheme}://{parsed.hostname}{_sanitize_path(parsed.path)}")
         elif len(cleaned) > 3:
-            found.add(cleaned)
+            found.add(_sanitize_path(cleaned))
     return sorted(found)[:120]
 
 
@@ -172,7 +185,7 @@ def probe_urp_timetable(http_client: TronClassHttpClient) -> dict[str, Any]:
         break
 
     final_host = (resp.url.host or "").lower()
-    final_path = resp.url.path or "/"
+    final_path = _sanitize_path(resp.url.path or "/")
     raw_query = resp.url.query
     query_str = raw_query.decode("utf-8", errors="ignore") if isinstance(raw_query, bytes) else str(raw_query or "")
     query_keys = sorted(str(k) for k in parse_qs(query_str))
@@ -197,7 +210,7 @@ def probe_urp_timetable(http_client: TronClassHttpClient) -> dict[str, Any]:
     soup = BeautifulSoup(resp.text, "html.parser")
     tables_meta: list[dict[str, Any]] = []
     for table in soup.find_all("table")[:10]:
-        headers = [" ".join(th.get_text(" ", strip=True).split())[:40] for th in table.find_all("th")]
+        headers = [_sanitize_probe_text(th.get_text(" ", strip=True)) for th in table.find_all("th")]
         tables_meta.append(
             {
                 "id": table.get("id") or "",
@@ -209,7 +222,7 @@ def probe_urp_timetable(http_client: TronClassHttpClient) -> dict[str, Any]:
 
     forms_meta: list[dict[str, Any]] = []
     for form in soup.find_all("form")[:5]:
-        action_raw = str(form.get("action") or "").split("?", 1)[0]
+        action_raw = _sanitize_path(str(form.get("action") or "").split("?", 1)[0])
         input_names = [str(inp.get("name")) for inp in form.find_all(["input", "select"]) if inp.get("name")]
         forms_meta.append({"action_path": action_raw, "field_names": input_names[:30]})
 
@@ -229,7 +242,9 @@ def probe_urp_timetable(http_client: TronClassHttpClient) -> dict[str, Any]:
         "tables": tables_meta,
         "forms": forms_meta,
         "iframe_paths": [
-            urlparse(str(fr.get("src") or "")).path for fr in soup.find_all("iframe") if fr.get("src")
+            _sanitize_path(urlparse(str(fr.get("src") or "")).path)
+            for fr in soup.find_all("iframe")
+            if fr.get("src")
         ][:10],
         "script_endpoints": sorted(script_endpoints)[:40],
     }

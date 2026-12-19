@@ -24,6 +24,10 @@ from .auth import (
 from .browser_login import is_ephemeral_env, login_via_browser, maybe_warn_profile_risk
 from .errors import AppError
 from .http_client import TronClassHttpClient
+from .library_login import (
+    attach_existing_library_cookies,
+    login_library_via_browser,
+)
 from .tronclass import TronClassClient
 from .vault import SessionVault
 
@@ -100,14 +104,20 @@ def _validate_local_headers(
         parsed = urlparse(origin)
         if parsed.scheme != "http" or (parsed.hostname or "") not in {"127.0.0.1", "localhost"}:
             return False
-        if parsed.port is not None and parsed.port != expected_port:
+        if parsed.port != expected_port:
             return False
     elif require_origin_match:
         return False
     return True
 
 
-def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = "") -> str:
+def _render_page(
+    *,
+    csrf_token: str,
+    status: dict[str, Any],
+    csp_nonce: str = "",
+    setup_token: str = "",
+) -> str:
     logged_in = bool(status.get("logged_in"))
     hint = html.escape(str(status.get("account_hint") or "未設定"))
     method = html.escape(str(status.get("auth_method") or "-"))
@@ -193,6 +203,15 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
     </div>
 
     <div class="card">
+      <h2>圖書館個人帳戶（Primo VE）</h2>
+      <p>如需查詢借閱、罰款或續借，可使用本機瀏覽器登入圖書館個人帳戶；Cookie 會併入同一個加密會話。</p>
+      <div class="row">
+        <button id="library-btn" type="button" class="secondary">登入圖書館個人帳戶</button>
+      </div>
+      <div id="library-msg" class="msg"></div>
+    </div>
+
+    <div class="card">
       <h2>方式二：瀏覽器 Cookie 手動匯入</h2>
       <p>若你已在 Edge / Chrome 登入 <code>tronclass.cityu.edu.mo</code>，可按 F12 打開 Network，複製任一 <code>/api/</code> 請求標頭中的 <code>Cookie</code> 值貼到下方。</p>
       <form id="cookie-form" method="post" action="/api/import-cookie">
@@ -223,6 +242,7 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
 
   <script nonce="{csp_nonce}">
     const CSRF = {json.dumps(csrf_token)};
+    const SETUP_TOKEN = {json.dumps(setup_token)};
     function showMsg(id, ok, text) {{
       const el = document.getElementById(id);
       el.className = "msg " + (ok ? "ok" : "err");
@@ -238,6 +258,7 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
     }}
     async function postForm(url, data) {{
       data.csrf_token = CSRF;
+      if (SETUP_TOKEN) data.setup_token = SETUP_TOKEN;
       const body = new URLSearchParams(data);
       const res = await fetch(url, {{
         method: "POST",
@@ -269,6 +290,20 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
       showMsg("pw-msg", res.ok, res.ok ? "登入成功，會話已加密儲存！" : (res.error?.message || "登入失敗"));
       if (res.status) refreshMeta(res.status);
     }}
+    async function startLibraryLogin() {{
+      const btn = document.getElementById("library-btn");
+      btn.disabled = true;
+      showMsg("library-msg", true, "已啟動圖書館登入視窗，請完成 CityU 登入…");
+      try {{
+        const res = await postForm("/api/login-library", {{}});
+        showMsg("library-msg", res.ok, res.ok ? "圖書館個人帳戶登入成功，會話已加密儲存！" : (res.error?.message || "登入失敗"));
+        if (res.status) refreshMeta(res.status);
+      }} catch (err) {{
+        showMsg("library-msg", false, "請求失敗：" + err);
+      }} finally {{
+        btn.disabled = false;
+      }}
+    }}
     async function submitCookie(e) {{
       e.preventDefault();
       const cookie_header = document.getElementById("cookie_header").value;
@@ -284,12 +319,13 @@ def _render_page(*, csrf_token: str, status: dict[str, Any], csp_nonce: str = ""
     }}
     async function logoutSession() {{
       const res = await postForm("/api/logout", {{}});
-      showMsg("global-msg", res.ok, "已清除本地加密會話與金鑰。");
+      showMsg("global-msg", res.ok, res.ok ? "已清除本地加密會話與金鑰。" : (res.error?.message || "清除失敗"));
       if (res.status) refreshMeta(res.status);
     }}
     document.getElementById("verify-btn").addEventListener("click", verifySession);
     document.getElementById("logout-btn").addEventListener("click", logoutSession);
     document.getElementById("browser-btn").addEventListener("click", startBrowserLogin);
+    document.getElementById("library-btn").addEventListener("click", startLibraryLogin);
     document.getElementById("cookie-form").addEventListener("submit", submitCookie);
     document.getElementById("password-form").addEventListener("submit", submitPassword);
   </script>
@@ -304,6 +340,7 @@ def _make_setup_server(
     port: int = 0,
     csrf_store: CsrfTokenStore | None = None,
     login_limiter: LoginAttemptLimiter | None = None,
+    setup_token: str = "",
 ) -> ThreadingHTTPServer:
     """Build the local-only setup HTTP server without starting its event loop."""
     session_vault = vault or SessionVault()
@@ -319,7 +356,18 @@ def _make_setup_server(
             cas_auth.login_limiter = login_attempts
     csrf_tokens = csrf_store or CsrfTokenStore()
 
+    def _save_preserving_library(record: Any) -> None:
+        merged = attach_existing_library_cookies(session_vault, record)
+        session_vault.save(merged)
+
+    def _setup_token_ok(provided: str) -> bool:
+        if not setup_token:
+            return True
+        return bool(provided) and secrets.compare_digest(provided, setup_token)
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = 15
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
@@ -349,8 +397,13 @@ def _make_setup_server(
             ):
                 self.send_error(HTTPStatus.FORBIDDEN, "Disallowed Host or Origin")
                 return
-            if self.path != "/":
+            parsed = urlparse(self.path)
+            if parsed.path != "/":
                 self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            token_values = parse_qs(parsed.query).get("token", [""])
+            if not _setup_token_ok(token_values[0] if token_values else ""):
+                self.send_error(HTTPStatus.FORBIDDEN, "Invalid setup token")
                 return
             csp_nonce = secrets.token_urlsafe(16)
             csrf_token = csrf_tokens.issue()
@@ -358,6 +411,7 @@ def _make_setup_server(
                 csrf_token=csrf_token,
                 status=session_vault.status(include_local_path=False),
                 csp_nonce=csp_nonce,
+                setup_token=setup_token,
             ).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -400,6 +454,9 @@ def _make_setup_server(
 
             raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
             form = {k: v[0] for k, v in parse_qs(raw_body, keep_blank_values=True).items()}
+            if not _setup_token_ok(form.get("setup_token", "")):
+                self._send_json({"ok": False, "error": {"message": "Invalid setup token"}}, code=403)
+                return
             if not csrf_tokens.validate(form.get("csrf_token", "")):
                 self._send_json({"ok": False, "error": {"message": "CSRF token 無效，請重新整理頁面。"}}, code=403)
                 return
@@ -409,7 +466,13 @@ def _make_setup_server(
                     ephemeral = is_ephemeral_env()
                     maybe_warn_profile_risk(ephemeral=ephemeral)
                     record = login_via_browser(ephemeral=ephemeral)
-                    session_vault.save(record)
+                    _save_preserving_library(record)
+                    self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
+                    return
+                if self.path == "/api/login-library":
+                    ephemeral = is_ephemeral_env()
+                    maybe_warn_profile_risk(ephemeral=ephemeral)
+                    login_library_via_browser(ephemeral=ephemeral, vault=session_vault)
                     self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
                     return
                 if self.path == "/api/login":
@@ -434,12 +497,12 @@ def _make_setup_server(
                             )
                             return
                         raise
-                    session_vault.save(record)
+                    _save_preserving_library(record)
                     self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
                     return
                 if self.path == "/api/import-cookie":
                     record = cas_auth.import_cookie_header(form.get("cookie_header", ""), verify=True)
-                    session_vault.save(record)
+                    _save_preserving_library(record)
                     self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
                     return
                 if self.path == "/api/verify":
@@ -485,9 +548,10 @@ def run_setup_server(
     open_browser: bool = True,
 ) -> None:
     """Start a local-only setup HTTP server on 127.0.0.1."""
-    server = _make_setup_server(vault=vault, auth=auth, port=port)
+    setup_token = secrets.token_urlsafe(24)
+    server = _make_setup_server(vault=vault, auth=auth, port=port, setup_token=setup_token)
     actual_port = server.server_address[1]
-    url = f"http://127.0.0.1:{actual_port}/"
+    url = f"http://127.0.0.1:{actual_port}/?token={setup_token}"
     print(f"CityU-Tronclass-MCP 本地私密設定頁已啟動：{url}")
     print("請在瀏覽器完成登入；按 Ctrl+C 可結束設定伺服器。")
     if open_browser:

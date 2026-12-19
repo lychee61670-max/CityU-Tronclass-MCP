@@ -34,6 +34,7 @@ from .config import (
     resolve_paths,
 )
 from .errors import AppError
+from .http_client import ensure_allowed_url
 from .tronclass import LOAD_APPS_UID_RE
 from .vault import SessionRecord, SessionVault, StoredCookie, _cross_process_lock, mask_account
 
@@ -268,7 +269,10 @@ def _list_cdp_pages(port: int) -> list[dict[str, Any]]:
 
 
 def _is_expected_auth_or_app_page(url: str) -> bool:
-    host = (urlparse(url).hostname or "").lower()
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").lower()
     return host in ALLOWED_AUTH_HOSTS or host.endswith(".microsoftonline.com") or host.endswith(".msauth.net")
 
 
@@ -278,16 +282,16 @@ def _is_allowed_cdp_tab_url(url: str) -> bool:
         return True
     parsed = urlparse(cleaned)
     scheme = parsed.scheme.lower()
-    if scheme in {"about", "edge", "chrome", "devtools", "data"}:
+    if scheme in {"about", "edge", "chrome", "devtools"}:
         return True
     return _is_expected_auth_or_app_page(cleaned)
 
 
 def _terminate_browser_tree(proc: subprocess.Popen[bytes] | None) -> None:
-    if proc is None:
+    if proc is None or proc.poll() is not None:
         return
     if sys.platform == "win32":
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 check=False,
@@ -295,15 +299,19 @@ def _terminate_browser_tree(proc: subprocess.Popen[bytes] | None) -> None:
                 timeout=8,
             )
     else:
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=3)
         if proc.poll() is None and hasattr(signal, "SIGKILL"):
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
     if proc.poll() is None:
         with contextlib.suppress(OSError):
             proc.kill()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             proc.wait(timeout=3)
 
 
@@ -356,6 +364,7 @@ def _verify_and_find_timetable_url(cookies: list[StoredCookie]) -> tuple[str, st
         verify=build_ssl_context(),
         timeout=15.0,
         follow_redirects=False,
+        trust_env=False,
     ) as client:
         sem = client.get(f"{BASE_URL}/api/my-semesters")
         if sem.status_code != 200:
@@ -393,8 +402,18 @@ def _verify_and_find_timetable_url(cookies: list[StoredCookie]) -> tuple[str, st
                                 if "課表" in labels or "timetable" in labels:
                                     raw_url = str(app.get("url") or "").strip()
                                     if raw_url:
-                                        timetable_url = raw_url
-                                        break
+                                        try:
+                                            ensure_allowed_url(
+                                                raw_url,
+                                                allowed_hosts=ALLOWED_AUTH_HOSTS,
+                                                allow_8082_for_tronclass=True,
+                                                error_code="disallowed_timetable_url",
+                                            )
+                                        except AppError:
+                                            raw_url = ""
+                                        if raw_url:
+                                            timetable_url = raw_url
+                                            break
                             if timetable_url:
                                 break
 
@@ -448,7 +467,7 @@ def login_via_browser(
                     raise AppError("browser_closed", "瀏覽器在完成登入前已關閉。")
                 try:
                     pages = _list_cdp_pages(port)
-                except httpx.HTTPError:
+                except (httpx.HTTPError, ValueError):
                     pages = []
 
                 for page in pages:

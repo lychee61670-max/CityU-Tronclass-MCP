@@ -5,12 +5,14 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import json
 import re
 import secrets
 import socket
 import threading
 import time
+import weakref
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -33,7 +35,7 @@ DEFAULT_LOCAL_DOWNLOAD_MAX_REQUESTS = 60
 DEFAULT_LOCAL_DOWNLOAD_RATE_WINDOW_SECONDS = 10.0
 AGENT_ORPHAN_UPLOAD_RE = re.compile(r"^\.agent_(\d+)_.*\.part$")
 EMPTY_TOKEN_DIGEST = b"\x00" * hashlib.sha256().digest_size
-_DOWNLOAD_BROKERS: dict[int, tuple[Any, DownloadLinkBroker]] = {}
+_DOWNLOAD_BROKERS: weakref.WeakKeyDictionary[Any, DownloadLinkBroker] = weakref.WeakKeyDictionary()
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,7 @@ class DownloadTicket:
     course_id: int
     filename: str
     expires_at: float
+    token_digest: bytes
 
 
 @dataclass(frozen=True)
@@ -68,7 +71,11 @@ def _validate_public_base_url(value: str) -> str:
             "invalid_download_public_url",
             "下載入口的 public URL 只能是 scheme + host + port，不可包含路徑、query 或 fragment。",
         )
-    if parsed.scheme == "http" and host not in {"127.0.0.1", "localhost", "::1"}:
+    loopback_download = host == "localhost"
+    if not loopback_download:
+        with contextlib.suppress(ValueError):
+            loopback_download = ipaddress.ip_address(host).is_loopback
+    if parsed.scheme == "http" and not loopback_download:
         raise AppError(
             "insecure_download_public_url",
             "非本機下載入口必須使用 HTTPS。",
@@ -149,7 +156,7 @@ class DownloadLinkBroker:
         self.media_transport = None
         self._lock = threading.Lock()
         self._server_lock = threading.Lock()
-        self._tickets: dict[str, DownloadTicket] = {}
+        self._tickets: list[DownloadTicket | None] = [None] * self.max_pending
         self._local_server: ThreadingHTTPServer | None = None
         self._local_base_url = ""
         self._local_rate_limiter = SlidingWindowLimiter(
@@ -163,9 +170,9 @@ class DownloadLinkBroker:
         return self._local_rate_limiter.allow()
 
     def _purge_expired_tickets_locked(self, now: float) -> None:
-        expired = [token for token, ticket in self._tickets.items() if ticket.expires_at <= now]
-        for token in expired:
-            self._tickets.pop(token, None)
+        for index, ticket in enumerate(self._tickets):
+            if ticket is not None and ticket.expires_at <= now:
+                self._tickets[index] = None
 
     def _ensure_base_url(self) -> str:
         if self.public_base_url:
@@ -199,16 +206,18 @@ class DownloadLinkBroker:
         token = secrets.token_urlsafe(32)
         with self._lock:
             self._purge_expired_tickets_locked(now)
-            if len(self._tickets) >= self.max_pending:
+            slot_index = next((i for i, item in enumerate(self._tickets) if item is None), None)
+            if slot_index is None:
                 raise AppError(
                     "download_ticket_limit",
                     "待使用的下載連結過多，請稍後再試。",
                 )
-            self._tickets[token] = DownloadTicket(
+            self._tickets[slot_index] = DownloadTicket(
                 upload_id=upload_id,
                 course_id=course_id,
                 filename=filename,
                 expires_at=expires_at,
+                token_digest=hashlib.sha256(token.encode("ascii")).digest(),
             )
         return {
             "download_url": f"{base_url}/downloads/{token}",
@@ -220,29 +229,24 @@ class DownloadLinkBroker:
 
     def consume(self, token: str) -> DownloadTicket:
         now = self._clock()
-        matched_key: str | None = None
+        matched_index: int | None = None
         ticket: DownloadTicket | None = None
         provided_digest = hashlib.sha256(
             token.encode("utf-8", errors="surrogatepass")
         ).digest()
         with self._lock:
             self._purge_expired_tickets_locked(now)
-            entries = [
-                (candidate, hashlib.sha256(candidate.encode("ascii")).digest())
-                for candidate in self._tickets
-            ]
             # Always perform the same number of constant-time digest comparisons
             # so the loop length does not reveal the current pending-ticket count.
             for index in range(self.max_pending):
-                if index < len(entries):
-                    candidate, candidate_digest = entries[index]
-                else:
-                    candidate, candidate_digest = "", EMPTY_TOKEN_DIGEST
+                slot = self._tickets[index]
+                candidate_digest = slot.token_digest if slot is not None else EMPTY_TOKEN_DIGEST
                 is_match = hmac.compare_digest(candidate_digest, provided_digest)
-                if is_match and candidate:
-                    matched_key = candidate
-            if matched_key is not None:
-                ticket = self._tickets.pop(matched_key, None)
+                if is_match and slot is not None and matched_index is None:
+                    matched_index = index
+            if matched_index is not None:
+                ticket = self._tickets[matched_index]
+                self._tickets[matched_index] = None
         if ticket is None or ticket.expires_at <= now:
             raise AppError(
                 "download_ticket_invalid",
@@ -293,14 +297,12 @@ class DownloadLinkBroker:
 
 
 def register_download_broker(server: Any, broker: DownloadLinkBroker) -> None:
-    _DOWNLOAD_BROKERS[id(server)] = (server, broker)
+    _DOWNLOAD_BROKERS[server] = broker
+    weakref.finalize(server, broker.close)
 
 
 def get_download_broker(server: Any) -> DownloadLinkBroker | None:
-    registered = _DOWNLOAD_BROKERS.get(id(server))
-    if registered is None or registered[0] is not server:
-        return None
-    return registered[1]
+    return _DOWNLOAD_BROKERS.get(server)
 
 
 def _make_local_download_handler(broker: DownloadLinkBroker) -> type[BaseHTTPRequestHandler]:
@@ -374,12 +376,30 @@ def attach_asgi_download_route(app: Any, broker: DownloadLinkBroker) -> None:
     """Expose the one-time download route on the Streamable HTTP Starlette app."""
     import anyio
     from starlette.background import BackgroundTask
-    from starlette.responses import FileResponse, JSONResponse
+    from starlette.responses import JSONResponse, StreamingResponse
     from starlette.routing import Route
 
     async def download_endpoint(request: Any) -> Any:
         token = str(request.path_params.get("token") or "")
         no_store = {"Cache-Control": "no-store"}
+        if request.method != "GET":
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": {"code": "method_not_allowed", "message": "Only GET is allowed."},
+                },
+                status_code=405,
+                headers={**no_store, "Allow": "GET"},
+            )
+        if not broker.allow_local_request():
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": {"code": "rate_limited", "message": "Too many download requests."},
+                },
+                status_code=429,
+                headers=no_store,
+            )
         try:
             prepared = await anyio.to_thread.run_sync(broker.consume_and_prepare, token)
         except AppError as exc:
@@ -394,15 +414,28 @@ def attach_asgi_download_route(app: Any, broker: DownloadLinkBroker) -> None:
                 status_code=502,
                 headers=no_store,
             )
-        return FileResponse(
-            prepared.path,
+
+        def _iter_file():
+            try:
+                with prepared.path.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                _unlink_quiet(prepared.path)
+
+        return StreamingResponse(
+            _iter_file(),
             media_type="application/octet-stream",
-            filename=prepared.filename,
             headers={
                 **no_store,
                 "Pragma": "no-cache",
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "no-referrer",
+                "Content-Disposition": _safe_content_disposition(prepared.filename),
+                "Content-Length": str(prepared.size_bytes),
             },
             background=BackgroundTask(_unlink_quiet, prepared.path),
         )

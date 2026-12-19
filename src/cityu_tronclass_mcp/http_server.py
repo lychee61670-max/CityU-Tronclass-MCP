@@ -8,7 +8,9 @@ import os
 import re
 import secrets
 import sys
+from collections.abc import Iterable
 from typing import Any
+from urllib.parse import urlparse
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -85,13 +87,16 @@ class BearerTokenASGIApp:
             await self.app(scope, receive, send)
             return
 
-        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
-        raw_auth = headers.get(b"authorization", b"").decode("latin-1").strip()
-        provided = ""
-        if raw_auth.lower().startswith("bearer "):
-            provided = raw_auth[7:].strip()
+        auth_values = [
+            value for name, value in (scope.get("headers") or []) if name.lower() == b"authorization"
+        ]
+        provided = b""
+        if len(auth_values) == 1:
+            raw_auth = auth_values[0].strip()
+            if raw_auth[:7].lower() == b"bearer ":
+                provided = raw_auth[7:].strip()
 
-        if not provided or not secrets.compare_digest(provided, self._token):
+        if not provided or not secrets.compare_digest(provided, self._token.encode("utf-8")):
             body = json.dumps(
                 {"ok": False, "error": {"code": "unauthorized", "message": "Missing or invalid Bearer token."}}
             ).encode("utf-8")
@@ -123,6 +128,8 @@ def build_authenticated_http_app(
     has_tls: bool = False,
     trust_proxy: bool = False,
     allow_insecure_http: bool = False,
+    public_url: str = "",
+    allowed_hosts: Iterable[str] | None = None,
 ) -> Any:
     """Build Streamable HTTP ASGI app with default loopback auth and strict non-loopback guards."""
     token = (auth_token or os.environ.get(HTTP_TOKEN_ENV, "")).strip()
@@ -163,14 +170,55 @@ def build_authenticated_http_app(
     elif not no_auth:
         _validate_http_token(token)
 
-    security_settings = (
-        TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
-            allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
-        )
-        if loopback
-        else None
+    explicit_hosts = [item.strip() for item in (allowed_hosts or []) if item.strip()]
+    parsed_public = urlparse(public_url) if public_url else None
+    public_host = (parsed_public.hostname or "").lower() if parsed_public else ""
+    if loopback:
+        host_patterns = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+        origin_patterns = [
+            "http://127.0.0.1:*",
+            "https://127.0.0.1:*",
+            "http://localhost:*",
+            "https://localhost:*",
+            "http://[::1]:*",
+            "https://[::1]:*",
+        ]
+    else:
+        host_patterns = []
+        for item in explicit_hosts:
+            host_patterns.append(item if ":" in item or item == "*" else f"{item}:*")
+            if item != "*" and ":" not in item:
+                host_patterns.append(item)
+        if public_host and public_host not in host_patterns:
+            host_patterns.append(f"{public_host}:*")
+            host_patterns.append(public_host)
+        normalized_bind = host.strip().lower().strip("[]")
+        if (
+            normalized_bind
+            and normalized_bind not in {"0.0.0.0", "::", "*"}
+            and normalized_bind not in host_patterns
+        ):
+            host_patterns.append(f"{normalized_bind}:*")
+            host_patterns.append(host.strip())
+        if not host_patterns:
+            host_patterns = ["*"]
+        origin_patterns = []
+        if parsed_public and parsed_public.scheme in {"http", "https"} and parsed_public.netloc:
+            origin_patterns.append(f"{parsed_public.scheme}://{parsed_public.netloc}")
+        for item in host_patterns:
+            if item == "*":
+                continue
+            base = item.split(":", 1)[0]
+            if base.startswith("["):
+                origin_patterns.append(f"https://{item}")
+            else:
+                origin_patterns.append(f"https://{item}")
+        if not origin_patterns:
+            origin_patterns = ["https://*"]
+    security_settings = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=host_patterns,
+        allowed_origins=origin_patterns,
     )
     app = server.streamable_http_app(host=host, transport_security=security_settings)
     from .download_links import attach_asgi_download_route, get_download_broker

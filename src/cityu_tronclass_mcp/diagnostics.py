@@ -99,6 +99,7 @@ def check_latest_release(
         "timeout": 10.0,
         "follow_redirects": False,
         "verify": build_ssl_context(),
+        "trust_env": False,
     }
     if transport is not None:
         kwargs["transport"] = transport

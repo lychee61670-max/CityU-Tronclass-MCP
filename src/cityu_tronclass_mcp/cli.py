@@ -98,6 +98,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Public base URL used by the agent to download course files (for example https://mcp.example.com)",
     )
     serve_p.add_argument(
+        "--allowed-hosts",
+        default="",
+        help="Comma-separated Host header allowlist for non-loopback HTTP mode (e.g. mcp.example.com)",
+    )
+    serve_p.add_argument(
         "--profile",
         choices=["full", "minimal"],
         default="full",
@@ -302,13 +307,6 @@ def main(argv: list[str] | None = None) -> int:
             allow_local_download_server = True
             if transport == "streamable-http":
                 allow_local_download_server = False
-                if not public_url_configured and not is_loopback_host(args.host):
-                    print(
-                        "[cityu-tronclass-mcp] 提示：未設定 --public-url 或 "
-                        "CITYU_TRONCLASS_MCP_PUBLIC_URL；Agent 下載連結將預設使用 "
-                        f"127.0.0.1:{args.port}，只適合同機或本機端口映射使用。",
-                        file=sys.stderr,
-                    )
                 if not public_url:
                     ssl_configured = bool(args.ssl_certfile.strip() and args.ssl_keyfile.strip())
                     url_scheme = "https" if ssl_configured else "http"
@@ -317,17 +315,38 @@ def main(argv: list[str] | None = None) -> int:
                         bind_ip = ipaddress.ip_address(url_host.strip("[]"))
                     except ValueError:
                         bind_ip = None
+                    remote_bind = False
                     if bind_ip is not None and bind_ip.is_unspecified:
                         url_host = "127.0.0.1"
+                    elif bind_ip is not None:
+                        remote_bind = not bind_ip.is_loopback
                     elif ":" in url_host and not url_host.startswith("["):
                         url_host = f"[{url_host}]"
-                    public_url = f"{url_scheme}://{url_host}:{args.port}"
+                        remote_bind = not is_loopback_host(args.host)
+                    else:
+                        remote_bind = not is_loopback_host(args.host)
+                    if remote_bind and url_scheme == "http":
+                        print(
+                            "[cityu-tronclass-mcp] 提示：非本機位址未設定 --public-url 或 "
+                            "CITYU_TRONCLASS_MCP_PUBLIC_URL，將停用 Agent 一次性下載連結；"
+                            "請設定 HTTPS --public-url 後再使用課件下載。",
+                            file=sys.stderr,
+                        )
+                    else:
+                        public_url = f"{url_scheme}://{url_host}:{args.port}"
+                elif not public_url_configured and not is_loopback_host(args.host):
+                    print(
+                        "[cityu-tronclass-mcp] 提示：未設定 --public-url 或 "
+                        "CITYU_TRONCLASS_MCP_PUBLIC_URL，Agent 下載連結將使用綁定位址；"
+                        "請確認外部 Agent 可連線。",
+                        file=sys.stderr,
+                    )
                 download_base_url = public_url.rstrip("/")
             server = build_server(
                 vault=vault,
                 download_base_url=download_base_url,
                 allow_local_download_server=allow_local_download_server,
-                profile=args.profile,
+                profile=getattr(args, "profile", "full"),
             )
             if transport == "streamable-http":
                 ssl_cert = args.ssl_certfile.strip()
@@ -347,12 +366,20 @@ def main(argv: list[str] | None = None) -> int:
                     has_tls=bool(ssl_cert and ssl_key),
                     trust_proxy=args.trust_proxy,
                     allow_insecure_http=args.insecure_http,
+                    public_url=public_url,
+                    allowed_hosts=[
+                        item.strip()
+                        for item in args.allowed_hosts.split(",")
+                        if item.strip()
+                    ],
                 )
                 uvicorn_kwargs: dict[str, Any] = {
                     "host": args.host,
                     "port": args.port,
                     "log_level": "warning",
                     "access_log": False,
+                    "proxy_headers": False,
+                    "limit_concurrency": 64,
                 }
                 if ssl_cert and ssl_key:
                     uvicorn_kwargs["ssl_certfile"] = ssl_cert
@@ -389,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
                 username = args.username.strip() or input("學號 / 帳號：").strip()
                 password = getpass.getpass("密碼（僅用於本次驗證，不會儲存）：")
                 record = auth.login_with_password(username, password)
+            record = attach_existing_library_cookies(vault, record)
             vault.save(record)
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0

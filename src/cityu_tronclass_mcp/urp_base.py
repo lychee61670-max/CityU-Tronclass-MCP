@@ -38,6 +38,7 @@ from .tronclass import TronClassClient
 from .vault import SessionRecord, SessionVault
 
 JS_REDIRECT_RE = re.compile(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]")
+LOGIN_PASSWORD_RE = re.compile(r"""<input[^>]+type\s*=\s*["']password["']""", re.IGNORECASE)
 
 
 class UrpBaseClient:
@@ -92,6 +93,7 @@ class UrpBaseClient:
             "verify": build_ssl_context(),
             "timeout": self.timeout,
             "follow_redirects": False,
+            "trust_env": False,
         }
         if self._transport is not None:
             kwargs["transport"] = self._transport
@@ -109,6 +111,17 @@ class UrpBaseClient:
             or host.endswith(".microsoftonline.com")
             or host.endswith(".msauth.net")
         )
+
+    @staticmethod
+    def _looks_like_login_response(resp: httpx.Response) -> bool:
+        host = (resp.url.host or "").lower()
+        if host == IDENTITY_HOST:
+            return True
+        path = (resp.url.path or "").lower()
+        if host == URP_HOST and any(token in path for token in ("/login", "/signin")):
+            return True
+        sample = resp.text[:50000] if resp.text else ""
+        return bool(LOGIN_PASSWORD_RE.search(sample) and "<form" in sample.lower())
 
     def _follow_urp_url(self, client: httpx.Client, url: str, *, max_hops: int = 12) -> httpx.Response:
         current = url
@@ -146,26 +159,38 @@ class UrpBaseClient:
                 )
             if resp.status_code >= 400:
                 raise AppError("urp_fetch_failed", f"讀取 URP 頁面失敗（HTTP {resp.status_code}）。")
+            if self._looks_like_login_response(resp):
+                raise AppError(
+                    "needs_browser_sso",
+                    "URP 回傳登入頁面，會話已過期。",
+                    hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
+                )
             return resp
         raise AppError("too_many_redirects", "開啟 URP 頁面時重導向次數過多。")
 
     def _request_get(self, client: httpx.Client, url: str, **kwargs: Any) -> httpx.Response:
-        return request_get_with_retry(
-            client,
-            url,
-            rate_limiter=self.rate_limiter,
-            circuit_breaker=self.circuit_breaker,
-            **kwargs,
-        )
+        try:
+            return request_get_with_retry(
+                client,
+                url,
+                rate_limiter=self.rate_limiter,
+                circuit_breaker=self.circuit_breaker,
+                **kwargs,
+            )
+        except httpx.HTTPError as exc:
+            raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
 
     def _request_post(self, client: httpx.Client, url: str, **kwargs: Any) -> httpx.Response:
-        return request_post_with_retry(
-            client,
-            url,
-            rate_limiter=self.rate_limiter,
-            circuit_breaker=self.circuit_breaker,
-            **kwargs,
-        )
+        try:
+            return request_post_with_retry(
+                client,
+                url,
+                rate_limiter=self.rate_limiter,
+                circuit_breaker=self.circuit_breaker,
+                **kwargs,
+            )
+        except httpx.HTTPError as exc:
+            raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
 
     def _request_post_once(self, client: httpx.Client, url: str, **kwargs: Any) -> httpx.Response:
         """Submit a non-idempotent POST once, with rate limiting but no automatic retries."""

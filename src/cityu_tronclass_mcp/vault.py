@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,8 @@ from .config import APP_NAME, BASE_URL, PRIMO_HOST, URP_HOST, VAULT_KEY_ENV, App
 from .errors import AppError
 
 KEYRING_ACCOUNT = "vault-key"
+MIN_ENV_KEY_LENGTH = 16
+_ENV_KEY_SALT = b"cityu-tronclass-mcp-env-key-v1"
 PORTABLE_BUNDLE_HEADER = "CITYU-MCP-SESSION-V1"
 _LOCKS_GUARD = threading.Lock()
 _ACL_LOCK = threading.Lock()
@@ -55,17 +59,26 @@ def _get_vault_lock(data_dir: Path) -> _VaultLockEntry:
 
 @contextlib.contextmanager
 def _cross_process_lock(lock_path: Path, timeout: float = 5.0):
-    """Best-effort advisory cross-process lock using msvcrt (Windows) or flock (POSIX)."""
+    """Best-effort bounded advisory cross-process lock (Windows msvcrt / POSIX flock)."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    if lock_path.is_symlink():
+        raise AppError("vault_locked", "拒絕使用符號連結作為本地鎖定檔。")
+    flags = os.O_CREAT | os.O_RDWR
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if nofollow:
+        flags |= nofollow
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        if getattr(exc, "errno", None) in {errno.ELOOP, errno.EISDIR}:
+            raise AppError("vault_locked", "本地鎖定檔不是安全的一般檔案。") from exc
+        raise
     locked = False
+    deadline = time.monotonic() + max(0.01, float(timeout))
     try:
         if sys.platform == "win32":
             import msvcrt
 
-            if os.lseek(fd, 0, os.SEEK_END) == 0:
-                os.write(fd, b"\0")
-            deadline = time.monotonic() + timeout
             while True:
                 os.lseek(fd, 0, os.SEEK_SET)
                 try:
@@ -76,11 +89,22 @@ def _cross_process_lock(lock_path: Path, timeout: float = 5.0):
                     if time.monotonic() >= deadline:
                         raise AppError("vault_locked", "無法取得本地會話鎖定，請稍後再試。") from exc
                     time.sleep(0.02)
+            if os.lseek(fd, 0, os.SEEK_END) == 0:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, b"\0")
+                os.fsync(fd)
         else:
             import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            locked = True
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError as exc:
+                    if time.monotonic() >= deadline:
+                        raise AppError("vault_locked", "無法取得本地會話鎖定，請稍後再試。") from exc
+                    time.sleep(0.02)
         yield
     finally:
         if locked:
@@ -132,12 +156,59 @@ class SessionRecord(BaseModel):
 
 
 def _derive_env_fernet_key(raw: str) -> bytes:
-    cleaned = raw.strip().encode("utf-8")
+    cleaned_text = raw.strip()
+    cleaned = cleaned_text.encode("utf-8")
     try:
         Fernet(cleaned)
         return cleaned
     except Exception:
-        return base64.urlsafe_b64encode(hashlib.sha256(cleaned).digest())
+        pass
+    if len(cleaned_text) < MIN_ENV_KEY_LENGTH:
+        raise AppError(
+            "vault_key_invalid",
+            f"環境變數金鑰長度不足（至少需要 {MIN_ENV_KEY_LENGTH} 個字元，或提供合法的 Fernet 金鑰）。",
+            hint=f"請設定高熵的 {VAULT_KEY_ENV}，或使用 `Fernet.generate_key()` 產生金鑰。",
+        )
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=_ENV_KEY_SALT,
+        iterations=120_000,
+    )
+    return base64.urlsafe_b64encode(kdf.derive(cleaned))
+
+
+def _legacy_env_fernet_key(raw: str) -> bytes:
+    """Legacy unsalted derivation kept only for decrypting existing env-key sessions."""
+    return base64.urlsafe_b64encode(hashlib.sha256(raw.strip().encode("utf-8")).digest())
+
+
+def _keyring_account_for(data_dir: Path) -> str:
+    digest = hashlib.sha256(str(data_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+    return f"{KEYRING_ACCOUNT}-{digest}"
+
+
+def _file_stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _keyring_backend_is_safe() -> bool:
+    """Reject plaintext/file fallback keyring backends that masquerade as OS keyrings."""
+    try:
+        backend = keyring.get_keyring()
+    except Exception:
+        return True
+    module = type(backend).__module__.lower()
+    class_name = type(backend).__name__.lower()
+    if module.startswith("keyrings.alt"):
+        return False
+    if module.endswith(".fail") or class_name in {"failkeyring", "nullkeyring"}:
+        return False
+    return not any(marker in class_name for marker in ("plaintext", "encryptedkeyring", "filekeyring"))
 
 
 def _derive_passphrase_fernet_key(passphrase: str, salt: bytes) -> bytes:
@@ -156,8 +227,11 @@ class SessionVault:
     def __init__(self, paths: AppPaths | None = None) -> None:
         self.paths = paths or resolve_paths()
         self._lock = _get_vault_lock(self.paths.data_dir)
+        self._keyring_account = _keyring_account_for(self.paths.data_dir)
+        self._used_keyring_account: str | None = None
         self._cached_key: tuple[str, bytes] | None = None
-        self._cached_record: tuple[tuple[int, int], SessionRecord] | None = None
+        self._cached_key_stamp: tuple[Any, ...] | None = None
+        self._cached_record: tuple[tuple[int, int, int], SessionRecord] | None = None
 
     @property
     def _meta_file(self) -> Path:
@@ -173,14 +247,20 @@ class SessionVault:
     def _read_key_backend(self) -> str:
         if os.environ.get(VAULT_KEY_ENV, "").strip():
             return "env_key"
+        payload = self._read_meta_payload()
+        backend = str(payload.get("key_backend") or "")
+        return backend if backend in {"keyring", "fallback_file"} else ""
+
+    def _read_meta_payload(self) -> dict[str, Any]:
+        if os.environ.get(VAULT_KEY_ENV, "").strip():
+            return {"key_backend": "env_key"}
         if not self._meta_file.exists():
-            return ""
+            return {}
         try:
             payload = json.loads(self._meta_file.read_text(encoding="utf-8"))
-            backend = str(payload.get("key_backend") or "")
-            return backend if backend in {"keyring", "fallback_file"} else ""
+            return payload if isinstance(payload, dict) else {}
         except Exception:
-            return ""
+            return {}
 
     @property
     def _lock_file(self) -> Path:
@@ -212,8 +292,35 @@ class SessionVault:
                 hint="請將 CITYU_TRONCLASS_MCP_HOME 指向本機 NTFS/ext4 等支援權限的目錄，避免 FAT、共享目錄或網路磁碟。",
             )
 
+    def _validate_regular_file(self, path: Path, *, allow_missing: bool = True) -> None:
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                return
+            raise AppError("vault_key_missing", f"找不到必要檔案：{path.name}") from None
+        except OSError as exc:
+            raise AppError("vault_permissions_failed", f"無法檢查檔案：{path.name}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise AppError(
+                "vault_permissions_failed",
+                f"拒絕透過符號連結存取：{path.name}",
+                hint="請移除該符號連結並改用一般檔案。",
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise AppError("vault_permissions_failed", f"檔案類型不安全：{path.name}")
+        if sys.platform != "win32":
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise AppError("vault_permissions_failed", f"檔案擁有者不符：{path.name}")
+            if st.st_nlink > 1:
+                raise AppError(
+                    "vault_permissions_failed",
+                    f"拒絕使用具有多個硬連結的檔案：{path.name}",
+                )
+
     def _atomic_write_bytes(self, target: Path, data: bytes) -> None:
         self._ensure_secure_data_dir()
+        self._validate_regular_file(target, allow_missing=True)
         fd, tmp_name = tempfile.mkstemp(prefix=".vault_", suffix=".tmp", dir=str(self.paths.data_dir))
         tmp_path = Path(tmp_name)
         try:
@@ -221,6 +328,7 @@ class SessionVault:
                 fh.write(data)
             if not self._restrict_path_permissions(tmp_path):
                 raise AppError("vault_permissions_failed", "無法限制本地會話暫存檔的存取權限。")
+            self._validate_regular_file(target, allow_missing=True)
             os.replace(tmp_path, target)
             if not self._restrict_path_permissions(target):
                 raise AppError("vault_permissions_failed", "無法限制本地會話檔案的存取權限。")
@@ -229,19 +337,51 @@ class SessionVault:
                 tmp_path.unlink(missing_ok=True)
             raise
 
-    def _write_key_backend(self, backend: str) -> None:
-        payload = (json.dumps({"key_backend": backend}, ensure_ascii=False) + "\n").encode("utf-8")
+    def _write_key_backend(self, backend: str, *, keyring_account: str = "") -> None:
+        data: dict[str, Any] = {"key_backend": backend}
+        if backend == "keyring":
+            data["keyring_account"] = keyring_account or self._keyring_account
+        payload = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
         self._atomic_write_bytes(self._meta_file, payload)
+
+    def _key_cache_stamp(self, backend: str) -> tuple[Any, ...]:
+        parts: list[Any] = [backend, _file_stamp(self._meta_file)]
+        if backend == "fallback_file":
+            parts.append(_file_stamp(self.paths.fallback_key_file))
+        elif backend == "env_key":
+            parts.append(hashlib.sha256(os.environ.get(VAULT_KEY_ENV, "").encode("utf-8")).hexdigest())
+        return tuple(parts)
+
+    def _read_keyring_key(self) -> bytes | None:
+        if not _keyring_backend_is_safe():
+            raise AppError(
+                "vault_keyring_unavailable",
+                "偵測到非原生的 keyring 後端（可能以明文檔案保存金鑰），已拒絕使用。",
+                hint="請改用系統內建憑證庫，或設定 CITYU_TRONCLASS_MCP_DISABLE_KEYRING=1 後使用受限權限的備用金鑰。",
+            )
+        for account in (self._keyring_account, KEYRING_ACCOUNT):
+            existing = keyring.get_password(APP_NAME, account)
+            if existing:
+                self._used_keyring_account = account
+                return existing.encode("utf-8")
+        return None
 
     def _load_or_create_key(self) -> bytes:
         env_raw = os.environ.get(VAULT_KEY_ENV, "").strip()
         if env_raw:
             derived = _derive_env_fernet_key(env_raw)
             self._cached_key = ("env_key", derived)
+            self._cached_key_stamp = self._key_cache_stamp("env_key")
             return derived
 
         pinned = self._read_key_backend()
-        if self._cached_key is not None and self._cached_key[0] == pinned and pinned in {"keyring", "fallback_file"}:
+        stamp = self._key_cache_stamp(pinned)
+        if (
+            self._cached_key is not None
+            and self._cached_key[0] == pinned
+            and self._cached_key_stamp == stamp
+            and pinned in {"keyring", "fallback_file"}
+        ):
             return self._cached_key[1]
 
         if pinned == "keyring":
@@ -252,10 +392,10 @@ class SessionVault:
                     hint="請啟用系統憑證庫，或執行 `cityu-tronclass-mcp logout` 清除後重新登入。",
                 )
             try:
-                existing = keyring.get_password(APP_NAME, KEYRING_ACCOUNT)
-                if existing:
-                    key_bytes = existing.encode("utf-8")
+                key_bytes = self._read_keyring_key()
+                if key_bytes:
                     self._cached_key = ("keyring", key_bytes)
+                    self._cached_key_stamp = stamp
                     return key_bytes
             except Exception as exc:
                 raise AppError(
@@ -271,10 +411,12 @@ class SessionVault:
 
         if pinned == "fallback_file":
             key_file = self.paths.fallback_key_file
+            self._validate_regular_file(key_file, allow_missing=True)
             if key_file.exists():
                 raw = key_file.read_bytes().strip()
                 if raw:
                     self._cached_key = ("fallback_file", raw)
+                    self._cached_key_stamp = stamp
                     return raw
             raise AppError(
                 "vault_key_missing",
@@ -284,46 +426,63 @@ class SessionVault:
 
         if not self._keyring_disabled():
             try:
-                existing = keyring.get_password(APP_NAME, KEYRING_ACCOUNT)
-                if existing:
-                    self._write_key_backend("keyring")
-                    key_bytes = existing.encode("utf-8")
+                key_bytes = self._read_keyring_key()
+                if key_bytes:
+                    self._write_key_backend(
+                        "keyring",
+                        keyring_account=self._used_keyring_account or self._keyring_account,
+                    )
                     self._cached_key = ("keyring", key_bytes)
+                    self._cached_key_stamp = self._key_cache_stamp("keyring")
                     return key_bytes
                 generated = Fernet.generate_key().decode("utf-8")
-                keyring.set_password(APP_NAME, KEYRING_ACCOUNT, generated)
-                verified = keyring.get_password(APP_NAME, KEYRING_ACCOUNT)
+                keyring.set_password(APP_NAME, self._keyring_account, generated)
+                verified = keyring.get_password(APP_NAME, self._keyring_account)
                 if verified:
-                    self._write_key_backend("keyring")
+                    self._write_key_backend("keyring", keyring_account=self._keyring_account)
                     key_bytes = verified.encode("utf-8")
                     self._cached_key = ("keyring", key_bytes)
+                    self._cached_key_stamp = self._key_cache_stamp("keyring")
                     return key_bytes
             except Exception:
                 pass
 
         key_file = self.paths.fallback_key_file
+        self._validate_regular_file(key_file, allow_missing=True)
         if key_file.exists():
             raw = key_file.read_bytes().strip()
             if raw:
                 self._write_key_backend("fallback_file")
                 self._cached_key = ("fallback_file", raw)
+                self._cached_key_stamp = self._key_cache_stamp("fallback_file")
                 return raw
 
         generated_bytes = Fernet.generate_key()
         self._atomic_write_bytes(key_file, generated_bytes)
         self._write_key_backend("fallback_file")
         self._cached_key = ("fallback_file", generated_bytes)
+        self._cached_key_stamp = self._key_cache_stamp("fallback_file")
         return generated_bytes
 
-    def _get_existing_key(self) -> bytes | None:
+    def _get_existing_key(self, *, force_refresh: bool = False) -> bytes | None:
+        if force_refresh:
+            self._cached_key = None
+            self._cached_key_stamp = None
         env_raw = os.environ.get(VAULT_KEY_ENV, "").strip()
         if env_raw:
             derived = _derive_env_fernet_key(env_raw)
             self._cached_key = ("env_key", derived)
+            self._cached_key_stamp = self._key_cache_stamp("env_key")
             return derived
 
         pinned = self._read_key_backend()
-        if self._cached_key is not None and self._cached_key[0] == pinned and pinned in {"keyring", "fallback_file"}:
+        stamp = self._key_cache_stamp(pinned)
+        if (
+            self._cached_key is not None
+            and self._cached_key[0] == pinned
+            and self._cached_key_stamp == stamp
+            and pinned in {"keyring", "fallback_file"}
+        ):
             return self._cached_key[1]
 
         if pinned == "keyring" or (not pinned and not self._keyring_disabled()):
@@ -334,10 +493,10 @@ class SessionVault:
                     hint="請執行 `cityu-tronclass-mcp logout` 後重新登入。",
                 )
             try:
-                existing = keyring.get_password(APP_NAME, KEYRING_ACCOUNT)
-                if existing:
-                    key_bytes = existing.encode("utf-8")
+                key_bytes = self._read_keyring_key()
+                if key_bytes:
                     self._cached_key = ("keyring", key_bytes)
+                    self._cached_key_stamp = stamp
                     return key_bytes
             except Exception as exc:
                 if pinned == "keyring":
@@ -350,10 +509,12 @@ class SessionVault:
                 return None
 
         key_file = self.paths.fallback_key_file
+        self._validate_regular_file(key_file, allow_missing=True)
         if key_file.exists():
             raw = key_file.read_bytes().strip()
             if raw:
                 self._cached_key = ("fallback_file", raw)
+                self._cached_key_stamp = self._key_cache_stamp("fallback_file")
                 return raw
         return None
 
@@ -403,7 +564,7 @@ class SessionVault:
             encrypted = fernet.encrypt(record.model_dump_json().encode("utf-8"))
             self._atomic_write_bytes(self.paths.session_file, encrypted)
             st = self.paths.session_file.stat()
-            self._cached_record = ((st.st_mtime_ns, st.st_size), record)
+            self._cached_record = ((st.st_ino, st.st_mtime_ns, st.st_size), record)
 
     def load(self) -> SessionRecord | None:
         with self._locked():
@@ -411,28 +572,44 @@ class SessionVault:
             if not session_file.exists():
                 self._cached_record = None
                 return None
+            self._validate_regular_file(session_file, allow_missing=False)
             st = session_file.stat()
-            stamp = (st.st_mtime_ns, st.st_size)
+            stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
             if self._cached_record is not None and self._cached_record[0] == stamp:
                 return self._cached_record[1]
-            key = self._get_existing_key()
-            if not key:
+            encrypted = session_file.read_bytes()
+            candidate_keys: list[bytes] = []
+            for force_refresh in (False, True):
+                key = self._get_existing_key(force_refresh=force_refresh)
+                if key and key not in candidate_keys:
+                    candidate_keys.append(key)
+            env_raw = os.environ.get(VAULT_KEY_ENV, "").strip()
+            if env_raw:
+                try:
+                    Fernet(env_raw.encode("utf-8"))
+                except Exception:
+                    legacy = _legacy_env_fernet_key(env_raw)
+                    if legacy not in candidate_keys:
+                        candidate_keys.append(legacy)
+            if not candidate_keys:
                 raise AppError(
                     "vault_key_missing",
                     "找到本地會話檔案，但無法讀取加密金鑰。",
                     hint="請執行 `cityu-tronclass-mcp logout` 後重新登入。",
                 )
-            try:
-                decrypted = Fernet(key).decrypt(session_file.read_bytes())
-                record = SessionRecord.model_validate_json(decrypted.decode("utf-8"))
-                self._cached_record = (stamp, record)
-                return record
-            except InvalidToken as exc:
-                raise AppError(
-                    "vault_corrupted",
-                    "本地加密會話已損壞或金鑰不匹配。",
-                    hint="請執行 `cityu-tronclass-mcp logout` 清除會話後重新登入。",
-                ) from exc
+            for key in candidate_keys:
+                try:
+                    decrypted = Fernet(key).decrypt(encrypted)
+                    record = SessionRecord.model_validate_json(decrypted.decode("utf-8"))
+                    self._cached_record = (stamp, record)
+                    return record
+                except InvalidToken:
+                    continue
+            raise AppError(
+                "vault_corrupted",
+                "本地加密會話已損壞或金鑰不匹配。",
+                hint="請執行 `cityu-tronclass-mcp logout` 清除會話後重新登入。",
+            )
 
     def update_cookies(self, updater: Callable[[SessionRecord], SessionRecord | None]) -> bool:
         """Atomically update persisted cookies under process + thread locks."""
@@ -448,10 +625,16 @@ class SessionVault:
 
     def clear(self, *, clear_cache: bool = True) -> bool:
         with self._locked():
+            meta_payload = self._read_meta_payload()
             self._cached_key = None
+            self._cached_key_stamp = None
             self._cached_record = None
             removed = False
             for path in (self.paths.session_file, self.paths.fallback_key_file, self._meta_file):
+                if path.is_symlink():
+                    path.unlink()
+                    removed = True
+                    continue
                 if path.exists():
                     path.unlink()
                     removed = True
@@ -472,11 +655,25 @@ class SessionVault:
             if clear_cache and self.paths.materials_cache_dir.exists():
                 shutil.rmtree(self.paths.materials_cache_dir, ignore_errors=True)
                 removed = True
+            agent_downloads = self.paths.cache_dir / "agent_downloads"
+            if clear_cache and agent_downloads.exists():
+                shutil.rmtree(agent_downloads, ignore_errors=True)
+                removed = True
             if not self._keyring_disabled():
-                with contextlib.suppress(Exception):
-                    if keyring.get_password(APP_NAME, KEYRING_ACCOUNT) is not None:
-                        keyring.delete_password(APP_NAME, KEYRING_ACCOUNT)
-                        removed = True
+                accounts = {self._keyring_account}
+                meta_account = str(meta_payload.get("keyring_account") or "")
+                if meta_account:
+                    accounts.add(meta_account)
+                if self._used_keyring_account:
+                    accounts.add(self._used_keyring_account)
+                if not os.environ.get("CITYU_TRONCLASS_MCP_HOME", "").strip():
+                    accounts.add(KEYRING_ACCOUNT)
+                for account in accounts:
+                    with contextlib.suppress(Exception):
+                        if keyring.get_password(APP_NAME, account) is not None:
+                            keyring.delete_password(APP_NAME, account)
+                            removed = True
+                self._used_keyring_account = None
             return removed
 
     def status(self, *, include_local_path: bool = False) -> dict[str, Any]:

@@ -406,8 +406,26 @@ class UrpServicesClient(UrpBaseClient):
                 post_resp = self._request_post(client, query_url, data=form_data)
             except httpx.HTTPError as exc:
                 raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
+            if 300 <= post_resp.status_code < 400:
+                location = post_resp.headers.get("location", "")
+                if not location:
+                    raise AppError("urp_fetch_failed", "查詢繳費專區時收到缺少目標的重新導向。")
+                next_url = urljoin(query_url, location)
+                if self._looks_like_login_response(post_resp) or "/login" in urlparse(next_url).path.lower():
+                    raise AppError(
+                        "needs_browser_sso",
+                        "URP 繳費專區會話已過期。",
+                        hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
+                    )
+                post_resp = self._follow_urp_url(client, next_url)
             if post_resp.status_code >= 400:
                 raise AppError("urp_fetch_failed", f"查詢繳費專區失敗（HTTP {post_resp.status_code}）。")
+            if self._looks_like_login_response(post_resp):
+                raise AppError(
+                    "needs_browser_sso",
+                    "URP 繳費專區回傳登入頁面。",
+                    hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
+                )
 
         parsed = parse_tuition_bills_html(post_resp.text)
         return {
@@ -589,6 +607,8 @@ class UrpServicesClient(UrpBaseClient):
         end_time: str,
         room_id: str,
         purpose: str = "自習",
+        *,
+        submit: bool = True,
     ) -> dict[str, Any]:
         """Submit a seminar room booking through URP `服務申請` (explicit user request only)."""
         campus_info = resolve_room_campus(campus)
@@ -597,6 +617,11 @@ class UrpServicesClient(UrpBaseClient):
         end_minutes = parse_time_to_minutes(end_time)
         if end_minutes <= start_minutes:
             raise AppError("invalid_time_range", "結束時間必須晚於開始時間。")
+        if start_minutes % 10 != 0 or end_minutes % 10 != 0:
+            raise AppError(
+                "invalid_time_range",
+                "研討室預約時間必須以 10 分鐘為步長（例如 10:00、10:10）。",
+            )
         purpose_value = normalize_purpose(purpose)
         normalized_room_id = normalize_room_identifier(room_id)
         if not normalized_room_id:
@@ -759,6 +784,35 @@ class UrpServicesClient(UrpBaseClient):
                 venue=venue,
                 purpose=purpose_value,
             )
+            capacity = api_room.get("MaxCapacity")
+            try:
+                capacity_value = int(capacity) if capacity is not None else matched_room.get("capacity")
+            except (TypeError, ValueError):
+                capacity_value = matched_room.get("capacity")
+            if not submit:
+                return {
+                    "ok": True,
+                    "status": "preview",
+                    "message": (
+                        "已核對研討室即時可用狀態與表單內容，尚未提交；"
+                        "請向使用者確認後再提供確認令牌提交。"
+                    ),
+                    "campus": campus_info.key,
+                    "campus_label": campus_info.label,
+                    "floor_name": config.floor_name,
+                    "date": day.isoformat(),
+                    "weekday_label": WEEKDAY_LABELS.get(day.isoweekday(), ""),
+                    "start_time": format_minutes(start_minutes),
+                    "end_time": format_minutes(end_minutes),
+                    "duration_minutes": end_minutes - start_minutes,
+                    "room_id": api_room_id,
+                    "room_name": api_room_name,
+                    "capacity": capacity_value,
+                    "purpose": purpose_value,
+                    "venue_description": venue,
+                    "approval_required": True,
+                    "submitted": False,
+                }
 
             headers = {
                 "X-Requested-With": "XMLHttpRequest",
@@ -825,12 +879,67 @@ class UrpServicesClient(UrpBaseClient):
                 + (f"：{message}" if message else f"（HTTP {status}）。"),
                 hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
             )
-
-        capacity = api_room.get("MaxCapacity")
-        try:
-            capacity_value = int(capacity) if capacity is not None else matched_room.get("capacity")
-        except (TypeError, ValueError):
-            capacity_value = matched_room.get("capacity")
+        else:
+            body_text = post_resp.text.strip()
+            parsed_body: Any = None
+            if body_text:
+                try:
+                    parsed_body = json.loads(body_text)
+                except ValueError:
+                    parsed_body = None
+            if isinstance(parsed_body, dict):
+                failed_flag = any(
+                    parsed_body.get(key) is False
+                    for key in ("success", "Success", "isSuccess", "IsSuccess")
+                )
+                status_text = str(parsed_body.get("status") or parsed_body.get("Status") or "").lower()
+                error_present = bool(
+                    parsed_body.get("error")
+                    or parsed_body.get("Error")
+                    or parsed_body.get("errors")
+                    or parsed_body.get("Errors")
+                    or status_text in {"error", "failed", "fail"}
+                )
+                if failed_flag or error_present:
+                    message = extract_booking_error_message(
+                        body_text,
+                        form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
+                        redact_values=(
+                            form_info.get("create_for_no"),
+                            form_info.get("create_for_id"),
+                            form_info.get("title"),
+                        ),
+                    )
+                    raise AppError(
+                        "urp_booking_failed",
+                        "URP 拒絕研討室預約申請"
+                        + (f"：{message}" if message else "（伺服器回傳失敗狀態）。"),
+                        hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
+                    )
+            elif body_text and "<html" in body_text.lower():
+                lowered = body_text.lower()
+                if 'name="password"' in lowered or "/login" in lowered:
+                    raise AppError(
+                        "needs_browser_sso",
+                        "URP 回傳登入頁面，未能確認預約申請已提交。",
+                        hint="請先執行 `cityu-tronclass-mcp login-browser` 重新登入，並檢查 URP「我發起的申請」。",
+                    )
+                message = extract_booking_error_message(
+                    body_text,
+                    form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
+                    redact_values=(
+                        form_info.get("create_for_no"),
+                        form_info.get("create_for_id"),
+                        form_info.get("title"),
+                    ),
+                )
+                if message or any(marker in lowered for marker in ("error", "錯誤", "失败", "失敗")):
+                    raise AppError(
+                        "urp_booking_failed",
+                        "URP 回傳錯誤頁面，預約申請未確認成功"
+                        + (f"：{message}" if message else "。"),
+                        hint="請先到 URP「我發起的申請」檢查，確認未提交後再重試。",
+                    )
         return {
             "ok": True,
             "status": "submitted",
@@ -852,6 +961,7 @@ class UrpServicesClient(UrpBaseClient):
             "purpose": purpose_value,
             "venue_description": venue,
             "approval_required": True,
+            "submitted": True,
             "submitted_at": datetime.now(UTC).isoformat(),
         }
 
@@ -1270,9 +1380,15 @@ class UrpServicesClient(UrpBaseClient):
                 try:
                     all_plans = parse_survey_plans(history_resp.json())
                     pending_ids = {plan.get("plan_id") for plan in pending}
-                    completed = [plan for plan in all_plans if plan.get("plan_id") not in pending_ids]
+                    completed_statuses = {"completed", "finished", "done", "submitted"}
+                    completed = [
+                        plan
+                        for plan in all_plans
+                        if plan.get("plan_id") not in pending_ids
+                        and str(plan.get("status") or "").strip().lower() in completed_statuses
+                    ]
                     history_available = True
-                except ValueError:
+                except (ValueError, AppError):
                     pass
 
         return {
@@ -1425,7 +1541,10 @@ class UrpServicesClient(UrpBaseClient):
                 raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
             if api_resp.status_code >= 400:
                 raise AppError("urp_fetch_failed", f"查詢教師輔導時間失敗（HTTP {api_resp.status_code}）。")
-            payload = api_resp.json()
+            try:
+                payload = api_resp.json()
+            except ValueError as exc:
+                raise AppError("invalid_json", "教師輔導時間端點回傳非 JSON 資料。") from exc
 
         raw_sirs = payload.get("Sirs", []) if isinstance(payload, dict) else []
         raw_periods = payload.get("TimePeriods", []) if isinstance(payload, dict) else []

@@ -1,0 +1,83 @@
+"""Single-use, parameter-bound confirmation tokens for write tools."""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from .errors import AppError
+
+DEFAULT_CONFIRMATION_TTL_SECONDS = 300.0
+MAX_PENDING_CONFIRMATIONS = 64
+
+
+def _fingerprint(action: str, payload: str) -> str:
+    return hashlib.sha256(f"{action}\0{payload}".encode()).hexdigest()
+
+
+class ConfirmationStore:
+    """Issue one-time review tokens bound to an action and exact parameter fingerprint."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = DEFAULT_CONFIRMATION_TTL_SECONDS,
+        max_pending: int = MAX_PENDING_CONFIRMATIONS,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.ttl_seconds = max(1.0, float(ttl_seconds))
+        self.max_pending = max(1, int(max_pending))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._tokens: dict[str, tuple[str, float]] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [token for token, (_fp, expires) in self._tokens.items() if expires <= now]
+        for token in expired:
+            self._tokens.pop(token, None)
+
+    def issue(self, action: str, payload: str) -> dict[str, Any]:
+        now = self._clock()
+        token = secrets.token_urlsafe(32)
+        expires = now + self.ttl_seconds
+        with self._lock:
+            self._prune_locked(now)
+            while len(self._tokens) >= self.max_pending:
+                oldest = min(self._tokens, key=lambda key: self._tokens[key][1])
+                self._tokens.pop(oldest, None)
+            self._tokens[token] = (_fingerprint(action, payload), expires)
+        return {
+            "confirmation_token": token,
+            "expires_at": int(expires),
+            "expires_in_seconds": int(self.ttl_seconds),
+        }
+
+    def consume(self, token: str, action: str, payload: str) -> None:
+        cleaned = str(token or "").strip()
+        if not cleaned:
+            raise AppError(
+                "confirmation_required",
+                "此操作需要先完成預覽並提供 confirmation_token。",
+                hint="請先呼叫對應的 preview 工具，向使用者確認內容後，再以回傳的 confirmation_token 提交。",
+            )
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            stored = self._tokens.pop(cleaned, None)
+        if stored is None:
+            raise AppError(
+                "confirmation_invalid",
+                "確認令牌無效、已使用或已過期。",
+                hint="請重新呼叫對應的 preview 工具並取得新的 confirmation_token。",
+            )
+        stored_fp, _expires = stored
+        if not secrets.compare_digest(stored_fp, _fingerprint(action, payload)):
+            raise AppError(
+                "confirmation_mismatch",
+                "確認令牌與本次提交的參數不一致。",
+                hint="請使用與預覽完全相同的參數，或重新預覽後再確認。",
+            )

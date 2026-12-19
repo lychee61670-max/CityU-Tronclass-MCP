@@ -22,6 +22,7 @@ from . import library_public as _library
 from . import registry_public as _registry
 from .calendar_public import fetch_calendar_index, read_calendar_pdf
 from .config import DEFAULT_TIMEZONE, AppPaths, resolve_paths
+from .confirmation import ConfirmationStore
 from .download_links import DownloadLinkBroker, register_download_broker
 from .errors import AppError
 from .http_client import TronClassHttpClient
@@ -53,6 +54,18 @@ MINIMAL_PROFILE_DISABLED_TOOLS = frozenset(
         "get_tuition_bills",
         "list_course_grades",
         "list_course_exams",
+        "get_student_status",
+        "get_thesis_plan",
+        "get_graduation_documents",
+        "get_graduation_document_download_link",
+        "get_teaching_evaluations",
+        "get_course_learning_analytics",
+        "get_library_account",
+        "preview_library_renewal",
+        "renew_library_loans",
+        "list_my_service_applications",
+        "preview_seminar_room_booking",
+        "book_seminar_room",
     }
 )
 DEBUG_SECRET_RE = re.compile(r"(?i)(cookie|authorization|token|signature|sig|secret|password)([=:]\s*)([^\s,;]+)")
@@ -67,7 +80,8 @@ SERVER_INSTRUCTIONS = (
     "課件下載只提供短時、一次性的臨時連結；工作 Agent 必須自行用 HTTP 下載，不要把學校 Cookie 交給 Agent。"
     "匯出 .ics 檔案時僅限寫入下載目錄（~/Downloads）或 CITYU_TRONCLASS_MCP_EXPORT_DIR，預設不覆蓋既有檔案。"
     "對學校／圖書館的寫入操作僅有 URP 研討室預約（book_seminar_room）與圖書館續借（renew_library_loans）；"
-    "僅在用戶明確要求且確認具體項目後才可呼叫，切勿自動重試不確定的提交。"
+    "兩者都必須先呼叫對應的 preview 工具並取得一次性 confirmation_token，"
+    "僅在用戶明確要求且確認具體項目後才可提交，切勿自動重試不確定的提交。"
 )
 
 
@@ -140,6 +154,35 @@ def build_server(
     urp = urp_client or UrpTimetableClient(session_vault, tronclass=tc)
     urp_svc = urp_services or UrpServicesClient(session_vault, tronclass=tc)
     lib_acct = library_account or LibraryAccountClient(session_vault)
+    confirmations = ConfirmationStore()
+
+    def _booking_fingerprint(
+        campus: str,
+        date: str,
+        start_time: str,
+        end_time: str,
+        room_id: str,
+        purpose: str,
+    ) -> str:
+        return json.dumps(
+            {
+                "campus": campus.strip().lower(),
+                "date": date.strip(),
+                "start_time": start_time.strip(),
+                "end_time": end_time.strip(),
+                "room_id": room_id.strip().upper(),
+                "purpose": purpose.strip(),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+
+    def _renewal_fingerprint(loan_id: str, renew_all: bool) -> str:
+        return json.dumps(
+            {"loan_id": loan_id.strip(), "renew_all": bool(renew_all)},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
     download_broker = DownloadLinkBroker(
         session_vault,
         http_client=client_http,
@@ -160,6 +203,7 @@ def build_server(
 
     public_tool_names: list[str] = []
     authenticated_tool_names: list[str] = []
+    known_tool_names: set[str] = set()
 
     def tool(
         *,
@@ -169,6 +213,7 @@ def build_server(
         auth_required: bool | None = True,
     ):
         def decorate(fn):
+            known_tool_names.add(fn.__name__)
             if fn.__name__ in disabled:
                 return fn
             if auth_required is False:
@@ -440,9 +485,28 @@ def build_server(
         """查詢 CityU 圖書館 Primo VE 個人帳戶（借閱、預約、罰款、帳戶計數與限制訊息）。section 可選 summary／loans／requests／fines／blocks／all；loan_type 可選 active／history；需先執行 login-library。"""
         return lib_acct.get_account(section=section, loan_type=loan_type)
 
+    @tool(read=True, world=True)
+    def preview_library_renewal(loan_id: str = "", renew_all: bool = False) -> dict[str, Any]:
+        """預覽續借一筆（loan_id）或全部可續借館藏（renew_all=true）的內容並取得一次性確認令牌；不會提交續借。"""
+        preview = lib_acct.renew_loans(loan_id=loan_id, renew_all=renew_all, submit=False)
+        token_info = confirmations.issue(
+            "renew_library_loans",
+            _renewal_fingerprint(loan_id, renew_all),
+        )
+        return {**preview, **token_info}
+
     @tool(read=False, world=True, destructive=True)
-    def renew_library_loans(loan_id: str = "", renew_all: bool = False) -> dict[str, Any]:
-        """續借 CityU 圖書館個人帳戶的一筆借閱（loan_id）或全部可續借項目（renew_all=true）。僅在用戶明確要求時呼叫；提交不自動重試；需先執行 login-library。"""
+    def renew_library_loans(
+        loan_id: str = "",
+        renew_all: bool = False,
+        confirmation_token: str = "",
+    ) -> dict[str, Any]:
+        """續借 CityU 圖書館個人帳戶的一筆借閱（loan_id）或全部可續借項目（renew_all=true）。必須先呼叫 preview_library_renewal 並取得 confirmation_token；僅在用戶明確要求時提交；提交不自動重試。"""
+        confirmations.consume(
+            confirmation_token,
+            "renew_library_loans",
+            _renewal_fingerprint(loan_id, renew_all),
+        )
         return lib_acct.renew_loans(loan_id=loan_id, renew_all=renew_all)
 
     @tool(read=True, world=True, auth_required=False)
@@ -530,7 +594,11 @@ def build_server(
             calendar_name=cal_title,
             timezone_name=DEFAULT_TIMEZONE,
         )
-        saved_path = str(write_ics_file(ics_text, resolved_target)) if resolved_target else None
+        saved_path = (
+            str(write_ics_file(ics_text, resolved_target, overwrite=overwrite))
+            if resolved_target
+            else None
+        )
         payload: dict[str, Any] = {
             "ok": True,
             "academic_year": result["academic_year"],
@@ -656,6 +724,31 @@ def build_server(
             end_time=end_time,
         )
 
+    @tool(read=True, world=True)
+    def preview_seminar_room_booking(
+        campus: str,
+        date: str,
+        start_time: str,
+        end_time: str,
+        room_id: str,
+        purpose: str = "自習",
+    ) -> dict[str, Any]:
+        """預覽研討室借用申請（核對即時可用狀態與表單內容）並取得一次性確認令牌；不會提交申請。"""
+        preview = urp_svc.book_seminar_room(
+            campus=campus,
+            date=date,
+            start_time=start_time,
+            end_time=end_time,
+            room_id=room_id,
+            purpose=purpose,
+            submit=False,
+        )
+        token_info = confirmations.issue(
+            "book_seminar_room",
+            _booking_fingerprint(campus, date, start_time, end_time, room_id, purpose),
+        )
+        return {**preview, **token_info}
+
     @tool(read=False, world=True, destructive=True)
     def book_seminar_room(
         campus: str,
@@ -664,8 +757,14 @@ def build_server(
         end_time: str,
         room_id: str,
         purpose: str = "自習",
+        confirmation_token: str = "",
     ) -> dict[str, Any]:
-        """向 URP 服務申請提交指定校區研討室預約（taipa 氹仔／golden_dragon 金龍；purpose：自習／會議／其他）。僅在用戶明確要求預約時呼叫；提交後仍需學校審批。"""
+        """向 URP 服務申請提交指定校區研討室預約（taipa 氹仔／golden_dragon 金龍；purpose：自習／會議／其他）。必須先呼叫 preview_seminar_room_booking 並取得 confirmation_token；僅在用戶明確要求時提交；提交後仍需學校審批。"""
+        confirmations.consume(
+            confirmation_token,
+            "book_seminar_room",
+            _booking_fingerprint(campus, date, start_time, end_time, room_id, purpose),
+        )
         return urp_svc.book_seminar_room(
             campus=campus,
             date=date,
@@ -713,7 +812,11 @@ def build_server(
             reminder_minutes=reminder_minutes,
             calendar_name=calendar_name,
         )
-        saved_path = str(write_ics_file(ics_text, resolved_target)) if resolved_target else None
+        saved_path = (
+            str(write_ics_file(ics_text, resolved_target, overwrite=overwrite))
+            if resolved_target
+            else None
+        )
         payload: dict[str, Any] = {
             "ok": True,
             "summary": summary,
@@ -754,7 +857,11 @@ def build_server(
             calendar_name=calendar_name,
             timezone_name=DEFAULT_TIMEZONE,
         )
-        saved_path = str(write_ics_file(ics_text, resolved_target)) if resolved_target else None
+        saved_path = (
+            str(write_ics_file(ics_text, resolved_target, overwrite=overwrite))
+            if resolved_target
+            else None
+        )
         payload: dict[str, Any] = {
             "ok": True,
             "summary": summary,
@@ -766,6 +873,14 @@ def build_server(
         else:
             payload["ics_content_omitted"] = True
         return payload
+
+    unknown_disabled = sorted(disabled - known_tool_names)
+    if unknown_disabled:
+        raise AppError(
+            "invalid_disabled_tool",
+            "停用工具清單包含不存在的工具名稱，已拒絕啟動。",
+            details={"unknown_tools": unknown_disabled},
+        )
 
     if disabled:
         original_call_tool = server.call_tool

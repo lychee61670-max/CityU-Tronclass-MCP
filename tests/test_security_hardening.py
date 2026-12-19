@@ -130,6 +130,10 @@ def test_vault_key_pinning_and_complete_clear(isolated_env: Path, monkeypatch: p
         store.pop(f"{service}:{account}", None)
 
     monkeypatch.delenv("CITYU_TRONCLASS_MCP_DISABLE_KEYRING", raising=False)
+    class NativeKeyring:
+        __module__ = "keyring.backends.macOS"
+
+    monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.get_keyring", lambda: NativeKeyring())
     monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.get_password", fake_get)
     monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.set_password", fake_set)
     monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.delete_password", fake_del)

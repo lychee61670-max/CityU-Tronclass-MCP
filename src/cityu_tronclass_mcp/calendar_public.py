@@ -108,6 +108,7 @@ def _fetch_verified_html(url: str, *, transport: httpx.BaseTransport | None = No
         "timeout": 20.0,
         "follow_redirects": False,
         "verify": build_ssl_context(),
+        "trust_env": False,
     }
     if transport is not None:
         kwargs["transport"] = transport
@@ -251,6 +252,8 @@ def read_calendar_pdf(
         ) from exc
 
     total_pages = len(reader.pages)
+    if total_pages == 0:
+        raise AppError("calendar_pdf_empty", "官方校曆 PDF 沒有任何頁面，無法擷取文字。")
     limit = max(1, min(max_pages, total_pages))
     pages: list[dict[str, Any]] = []
     non_ws_chars = 0

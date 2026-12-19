@@ -53,10 +53,10 @@ UPLOAD_CACHE_META_RE = re.compile(r"^upload_(\d+)\.meta\.json$")
 _UPLOAD_LOCKS_GUARD = threading.Lock()
 _UPLOAD_LOCKS: dict[tuple[Path, int], threading.Lock] = {}
 _COURSE_CACHE_LOCK = threading.Lock()
-_COURSE_LISTING_CACHE: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, dict[str, Any]]]] = (
+_COURSE_LISTING_CACHE: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, Any, dict[str, Any]]]] = (
     weakref.WeakKeyDictionary()
 )
-_COURSE_MODULES_CACHE: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, dict[str, str]]]] = (
+_COURSE_MODULES_CACHE: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, Any, dict[str, str]]]] = (
     weakref.WeakKeyDictionary()
 )
 
@@ -100,36 +100,40 @@ def _safe_filename(name: str, fallback: str) -> str:
 
 
 def _cache_lookup(
-    store: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, Any]]],
+    store: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, Any, Any]]],
     tc: TronClassClient,
     course_id: int,
     ttl_seconds: int,
 ) -> Any | None:
     now = time.monotonic()
+    session_key_fn = getattr(tc, "_session_cache_key", None)
+    session_key = session_key_fn() if callable(session_key_fn) else None
     try:
         with _COURSE_CACHE_LOCK:
             by_course = store.get(tc)
             entry = by_course.get(course_id) if by_course else None
     except TypeError:
         return None
-    if entry is None or (now - entry[0]) >= ttl_seconds:
+    if entry is None or (now - entry[0]) >= ttl_seconds or entry[1] != session_key:
         return None
-    return copy.deepcopy(entry[1])
+    return copy.deepcopy(entry[2])
 
 
 def _cache_store(
-    store: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, Any]]],
+    store: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, Any, Any]]],
     tc: TronClassClient,
     course_id: int,
     value: Any,
 ) -> None:
+    session_key_fn = getattr(tc, "_session_cache_key", None)
+    session_key = session_key_fn() if callable(session_key_fn) else None
     try:
         with _COURSE_CACHE_LOCK:
             by_course = store.get(tc)
             if by_course is None:
                 by_course = {}
                 store[tc] = by_course
-            by_course[course_id] = (time.monotonic(), copy.deepcopy(value))
+            by_course[course_id] = (time.monotonic(), session_key, copy.deepcopy(value))
     except TypeError:
         return
 
@@ -152,19 +156,35 @@ def _validate_office_archive(file_path: Path) -> None:
                 )
             total_uncompressed = 0
             for info in infos:
-                total_uncompressed += max(0, int(info.file_size))
-                if info.file_size > MAX_ARCHIVE_ENTRY_BYTES:
+                if info.is_dir():
+                    continue
+                if max(0, int(info.file_size)) > MAX_ARCHIVE_ENTRY_BYTES:
                     raise AppError(
                         "document_too_complex",
                         "文件內單一部件解壓後過大，已拒絕解析。",
                     )
-                if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
-                    raise AppError(
-                        "document_too_complex",
-                        "文件解壓後總大小超過安全上限，已拒絕解析。",
-                    )
+                with archive.open(info) as member:
+                    entry_bytes = 0
+                    while True:
+                        chunk = member.read(65536)
+                        if not chunk:
+                            break
+                        entry_bytes += len(chunk)
+                        total_uncompressed += len(chunk)
+                        if entry_bytes > MAX_ARCHIVE_ENTRY_BYTES:
+                            raise AppError(
+                                "document_too_complex",
+                                "文件內單一部件解壓後過大，已拒絕解析。",
+                            )
+                        if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                            raise AppError(
+                                "document_too_complex",
+                                "文件解壓後總大小超過安全上限，已拒絕解析。",
+                            )
     except zipfile.BadZipFile as exc:
         raise AppError("document_parse_failed", "Office 文件壓縮結構損壞。") from exc
+    except (RuntimeError, NotImplementedError, OSError) as exc:
+        raise AppError("document_parse_failed", "Office 文件壓縮內容無法安全解壓。") from exc
 
 
 def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dict[str, Any]]:
@@ -524,6 +544,7 @@ def clear_all_caches(paths: AppPaths | None = None) -> dict[str, int]:
     resolved = paths or resolve_paths()
     removed_materials = 0
     removed_calendars = 0
+    removed_agent_downloads = 0
 
     if resolved.materials_cache_dir.exists():
         removed_materials = sum(1 for p in resolved.materials_cache_dir.rglob("*") if p.is_file())
@@ -531,10 +552,15 @@ def clear_all_caches(paths: AppPaths | None = None) -> dict[str, int]:
     if resolved.calendar_cache_dir.exists():
         removed_calendars = sum(1 for p in resolved.calendar_cache_dir.rglob("*") if p.is_file())
         shutil.rmtree(resolved.calendar_cache_dir, ignore_errors=True)
+    agent_downloads = resolved.cache_dir / "agent_downloads"
+    if agent_downloads.exists():
+        removed_agent_downloads = sum(1 for p in agent_downloads.rglob("*") if p.is_file())
+        shutil.rmtree(agent_downloads, ignore_errors=True)
 
     return {
         "materials_removed": removed_materials,
         "calendars_removed": removed_calendars,
+        "agent_downloads_removed": removed_agent_downloads,
     }
 
 

@@ -99,7 +99,7 @@ PURPOSE_MAP = {
     "other": "其他",
 }
 
-ROOM_CODE_RE = re.compile(r"^([A-Za-z]{1,5}\d{3,5})\s*(.*)$")
+ROOM_CODE_RE = re.compile(r"^([A-Za-z]{1,5}\d{3,5}[A-Za-z]?)\s*(.*)$")
 COMPACT_TIME_RANGE_RE = re.compile(r"(?<!\d)(\d{3,4})\s*[-–~]\s*(\d{3,4})(?!\d)")
 
 
@@ -357,9 +357,6 @@ def parse_room_booking_config(html: str, campus: RoomCampus) -> RoomBookingConfi
             matching_floor = floors[0]
         if matching_floor is not None and matching_floor.get("Name"):
             floor_name = str(matching_floor["Name"]).strip()
-    if not floor_name:
-        raise AppError("urp_parse_error", "未能解析研討室樓層名稱。")
-
     booking_start = _parse_js_date(html, "startMinDate") or macau_today()
 
     date_limit_raw = re.search(r"\$scope\.dateLimitRange\s*=\s*(\d+)", html)
@@ -401,7 +398,7 @@ def normalize_room_identifier(value: str) -> str:
         return ""
     match = ROOM_CODE_RE.match(str(value or "").strip())
     token = match.group(1).upper() if match else cleaned
-    if token.startswith("G") and not token.startswith("GDCF"):
+    if re.fullmatch(r"G\d{3,5}[A-Za-z]?", token):
         return f"GDCF{token[1:]}"
     return token
 
@@ -414,7 +411,7 @@ def split_room_identity(display_name: str) -> tuple[str, str]:
         return normalized, normalized
     token = match.group(1).upper()
     rest = match.group(2).strip()
-    room_id = f"GDCF{token[1:]}" if token.startswith("G") and not token.startswith("GDCF") else token
+    room_id = f"GDCF{token[1:]}" if re.fullmatch(r"G\d{3,5}[A-Za-z]?", token) else token
     display = f"{token} {rest}".strip()
     return room_id, display
 
@@ -460,11 +457,18 @@ def parse_single_day_room_timetable(html: str) -> list[dict[str, Any]]:
             classes = cell.get("class") or []
             if "Used" not in classes and not text:
                 continue
+            parsed_cell = False
             for match in COMPACT_TIME_RANGE_RE.finditer(text):
                 start = _parse_compact_time(match.group(1))
                 end = _parse_compact_time(match.group(2))
                 if start is not None and end is not None and end > start:
                     busy_intervals.append((start, end))
+                    parsed_cell = True
+            if "Used" in classes and not parsed_cell:
+                raise AppError(
+                    "urp_parse_error",
+                    "URP 研討室時刻表出現無法解析的已佔用時段，已停止判斷以免誤報空閒。",
+                )
 
         room_id, room_name = split_room_identity(raw_name)
         rooms.append(
@@ -766,11 +770,18 @@ def build_room_booking_payload(
 
 def _redact_known_values(text: str, values: Any) -> str:
     cleaned = text
-    for value in sorted(
-        {str(item) for item in (values or ()) if item and len(str(item)) >= 4},
-        key=len,
-        reverse=True,
-    ):
+    candidates: set[str] = set()
+    for item in values or ():
+        raw = str(item).strip() if item else ""
+        if not raw:
+            continue
+        if len(raw) >= 4:
+            candidates.add(raw)
+        for part in raw.split("/"):
+            segment = part.strip()
+            if len(segment) >= 2:
+                candidates.add(segment)
+    for value in sorted(candidates, key=len, reverse=True):
         cleaned = cleaned.replace(value, "<redacted>")
     return cleaned
 

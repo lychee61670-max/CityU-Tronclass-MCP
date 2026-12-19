@@ -21,7 +21,7 @@ ruff check .
 1. **Never commit personal data**: Do not include real student IDs (`F...`), student names, session cookies, `.ics` exports, or unsanitized HTML dumps in tests, docs, or issues.
 2. **Use sanitized probe reports**: When sharing endpoint structures in an issue, run `cityu-tronclass-mcp probe --out probe-report-sanitized.json` and inspect the JSON first to ensure no personal data appears.
 3. **Keep credentials out of MCP**: Never add password, cookie, or token parameters to MCP tools or client configs.
-4. **Preserve host allowlists**: Session cookies may only be sent to `tronclass.cityu.edu.mo`, `tcidentity.cityu.edu.mo`, and `urp.cityu.edu.mo`. Signed file downloads (`tcmedia.cityu.edu.mo`) must remain cookieless.
+4. **Preserve host allowlists**: TronClass/URP session cookies may only be sent to `tronclass.cityu.edu.mo`, `tcidentity.cityu.edu.mo`, and `urp.cityu.edu.mo`; library-account cookies captured by `login-library` may only be sent to `cityumo.primo.exlibrisgroup.com` (exact-host cookies from `login.cityu.edu.mo` are used only for the login flow). Signed file downloads (`tcmedia.cityu.edu.mo`) must remain cookieless.
 5. **No prohibited automation**: PRs implementing automatic attendance rollcall or PIN guessing will not be accepted.
 
 ## Test Naming
