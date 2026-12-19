@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
@@ -661,9 +662,14 @@ def test_p0_8_browser_tabs_cookie_tombstones_and_library_retry(
         captured.append(cmd)
         return ClosedProc()
 
+    fake_subprocess = type(
+        "FakeSubprocessModule",
+        (),
+        {"DEVNULL": subprocess.DEVNULL, "Popen": staticmethod(fake_popen)},
+    )
     monkeypatch.setattr(browser_login, "find_system_browser", lambda _p="": Path("/bin/echo"))
     monkeypatch.setattr(browser_login, "_pick_free_port", lambda: 9500)
-    monkeypatch.setattr(browser_login.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(browser_login, "subprocess", fake_subprocess)
     monkeypatch.setattr(browser_login, "_terminate_browser_tree", lambda _p: None)
     with pytest.raises(AppError):
         browser_login.login_via_browser(timeout_seconds=30, ephemeral=True)
@@ -671,7 +677,7 @@ def test_p0_8_browser_tabs_cookie_tombstones_and_library_retry(
 
     monkeypatch.setattr(library_login, "find_system_browser", lambda _p="": Path("/bin/echo"))
     monkeypatch.setattr(library_login, "_pick_free_port", lambda: 9501)
-    monkeypatch.setattr(library_login.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(library_login, "subprocess", fake_subprocess)
     monkeypatch.setattr(library_login, "_terminate_browser_tree", lambda _p: None)
     monkeypatch.setattr(library_login, "_cdp_close_browser", lambda *_a: None)
     with pytest.raises(AppError):
@@ -688,7 +694,12 @@ def test_p0_8_browser_tabs_cookie_tombstones_and_library_retry(
         def poll(self) -> None:
             return None
 
-    monkeypatch.setattr(library_login.subprocess, "Popen", lambda *_a, **_k: RunningProc())
+    running_subprocess = type(
+        "RunningSubprocessModule",
+        (),
+        {"DEVNULL": subprocess.DEVNULL, "Popen": staticmethod(lambda *_a, **_k: RunningProc())},
+    )
+    monkeypatch.setattr(library_login, "subprocess", running_subprocess)
     monkeypatch.setattr(
         library_login,
         "_list_cdp_pages",
