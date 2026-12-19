@@ -26,7 +26,7 @@ from .http_client import (
     request_get_with_retry,
     request_post_with_retry,
 )
-from .privacy import normalize_key_name, scrub_sensitive_fields
+from .privacy import is_sensitive_key, normalize_key_name, scrub_sensitive_fields
 from .vault import SessionVault
 
 PRIMO_INST = "853CUM_INST"
@@ -48,52 +48,81 @@ PRIMO_DROP_KEYS = frozenset(
         "address",
     }
 )
-PRIMO_SAFE_KEYS = frozenset(
-    {
-        "status",
-        "ok",
-        "data",
-        "loan",
-        "loans",
-        "request",
-        "requests",
-        "fine",
-        "fines",
-        "blockmessage",
-        "blocksmessages",
-        "blocks",
-        "messages",
-        "timezone",
-        "historicloans",
-        "showmore",
-        "hasalerts",
-        "finesum",
-        "amount",
-        "sum",
-        "message",
-        "title",
-        "titleshort",
-        "author",
-        "duedate",
-        "loandate",
-        "location",
-        "library",
-        "sublocation",
-        "callnumber",
-        "renew",
-        "renewed",
-        "canrenew",
-        "id",
-        "loanid",
-        "loan_id",
-        "count",
-        "total",
-        "counters",
-        "item",
-        "items",
-        "details",
-    }
+_RAW_PRIMO_SAFE_KEYS = (
+    "status",
+    "ok",
+    "data",
+    "loan",
+    "loans",
+    "request",
+    "requests",
+    "fine",
+    "fines",
+    "blockMessage",
+    "blocksMessages",
+    "blocks",
+    "messages",
+    "timezone",
+    "historicLoans",
+    "showMore",
+    "hasAlerts",
+    "fineSum",
+    "fineType",
+    "fineDate",
+    "fineId",
+    "fineComment",
+    "currency",
+    "amount",
+    "sum",
+    "message",
+    "description",
+    "type",
+    "code",
+    "title",
+    "titleShort",
+    "author",
+    "year",
+    "publicationDate",
+    "dueDate",
+    "dueTime",
+    "loanDate",
+    "returnDate",
+    "location",
+    "library",
+    "libraryName",
+    "mainLocation",
+    "subLocation",
+    "callNumber",
+    "renew",
+    "renewed",
+    "renewStatus",
+    "renewMessage",
+    "canRenew",
+    "id",
+    "loanId",
+    "requestId",
+    "requestType",
+    "requestDate",
+    "expiryDate",
+    "pickupLocation",
+    "placeInQueue",
+    "queuePosition",
+    "canCancel",
+    "holdStatus",
+    "mmsId",
+    "recordId",
+    "count",
+    "total",
+    "counters",
+    "overdues",
+    "overdue",
+    "item",
+    "items",
+    "details",
+    "itemCategory",
 )
+PRIMO_SAFE_KEYS = frozenset(normalize_key_name(key) for key in _RAW_PRIMO_SAFE_KEYS)
+PRIMO_SAFE_COLLAPSED = frozenset(key.replace("_", "") for key in PRIMO_SAFE_KEYS)
 PRIMO_DROP_NORMALIZED = frozenset(normalize_key_name(key) for key in PRIMO_DROP_KEYS)
 
 
@@ -105,16 +134,25 @@ def _sanitize_record(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, dict):
         cleaned: dict[str, Any] = {}
         for key, item in value.items():
-            normalized = normalize_key_name(str(key))
-            if normalized in PRIMO_DROP_NORMALIZED:
+            key_str = str(key)
+            normalized = normalize_key_name(key_str)
+            if normalized in PRIMO_DROP_NORMALIZED or is_sensitive_key(key_str):
                 continue
-            if normalized not in PRIMO_SAFE_KEYS:
+            if normalized not in PRIMO_SAFE_KEYS and normalized.replace("_", "") not in PRIMO_SAFE_COLLAPSED:
                 continue
-            cleaned[str(key)] = _sanitize_record(item, depth=depth + 1)
+            cleaned[key_str] = _sanitize_record(item, depth=depth + 1)
         return scrub_sensitive_fields(cleaned)
     if isinstance(value, str):
         return scrub_sensitive_fields(value)
     return value
+
+
+def _pick_first(mapping: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        val = mapping.get(key)
+        if val not in (None, ""):
+            return val
+    return None
 
 
 def _extract_items(data: Any, candidate_keys: tuple[str, ...], *, depth: int = 0) -> list[Any]:
@@ -139,27 +177,76 @@ def _format_loan(item: Any) -> dict[str, Any]:
     sanitized = _sanitize_record(item)
     if not isinstance(sanitized, dict):
         return {}
-    loan_id = sanitized.get("id") or sanitized.get("loanId") or sanitized.get("loan_id")
+    loan_id = _pick_first(sanitized, "id", "loanId", "loan_id", "loanid")
+    title = _pick_first(sanitized, "title", "titleShort", "title_short", "titleshort")
+    due_date = _pick_first(sanitized, "dueDate", "due_date", "duedate")
+    loan_date = _pick_first(sanitized, "loanDate", "loan_date", "loandate")
+    location = _pick_first(
+        sanitized,
+        "location",
+        "library",
+        "libraryName",
+        "library_name",
+        "mainLocation",
+        "main_location",
+        "subLocation",
+        "sub_location",
+        "sublocation",
+    )
+    call_number = _pick_first(sanitized, "callNumber", "call_number", "callnumber")
+    can_renew_val = _pick_first(sanitized, "canRenew", "can_renew", "canrenew")
     output: dict[str, Any] = {
         "loan_id": str(loan_id) if loan_id is not None else "",
-        "title": str(sanitized.get("title") or sanitized.get("titleShort") or ""),
+        "title": str(title or ""),
         "author": str(sanitized.get("author") or ""),
-        "due_date": str(sanitized.get("dueDate") or sanitized.get("due_date") or ""),
-        "loan_date": str(sanitized.get("loanDate") or sanitized.get("loan_date") or ""),
+        "due_date": str(due_date or ""),
+        "loan_date": str(loan_date or ""),
         "status": str(sanitized.get("status") or ""),
-        "location": str(
-            sanitized.get("location")
-            or sanitized.get("library")
-            or sanitized.get("subLocation")
-            or ""
-        ),
-        "call_number": str(sanitized.get("callNumber") or sanitized.get("call_number") or ""),
-        "can_renew": str(sanitized.get("renew") or "").upper() == "Y"
-        or bool(sanitized.get("canRenew")),
+        "location": str(location or ""),
+        "call_number": str(call_number or ""),
+        "can_renew": str(sanitized.get("renew") or "").upper() == "Y" or bool(can_renew_val),
         "renewed": sanitized.get("renewed"),
         "details": sanitized,
     }
     return output
+
+
+def _format_request(item: Any) -> Any:
+    sanitized = _sanitize_record(item)
+    if not isinstance(sanitized, dict):
+        return sanitized
+    req_id = _pick_first(sanitized, "requestId", "request_id", "id")
+    formatted: dict[str, Any] = {
+        **sanitized,
+        "id": str(req_id) if req_id is not None else "",
+        "request_id": str(req_id) if req_id is not None else "",
+        "title": str(_pick_first(sanitized, "title", "titleShort", "title_short") or ""),
+        "status": str(_pick_first(sanitized, "status", "holdStatus", "hold_status") or ""),
+        "pickup_location": str(
+            _pick_first(sanitized, "pickupLocation", "pickup_location", "location", "library") or ""
+        ),
+        "request_date": str(_pick_first(sanitized, "requestDate", "request_date") or ""),
+        "expiry_date": str(_pick_first(sanitized, "expiryDate", "expiry_date") or ""),
+        "place_in_queue": _pick_first(sanitized, "placeInQueue", "place_in_queue", "queuePosition"),
+    }
+    return formatted
+
+
+def _format_fine(item: Any) -> Any:
+    sanitized = _sanitize_record(item)
+    if not isinstance(sanitized, dict):
+        return sanitized
+    fine_id = _pick_first(sanitized, "fineId", "fine_id", "id")
+    raw_amount = _pick_first(sanitized, "fineSum", "fine_sum", "finesum", "amount", "sum")
+    formatted: dict[str, Any] = {
+        **sanitized,
+        "fine_id": str(fine_id) if fine_id is not None else "",
+        "title": str(_pick_first(sanitized, "title", "titleShort", "title_short") or ""),
+        "fine_type": str(_pick_first(sanitized, "fineType", "fine_type", "type") or ""),
+        "fine_date": str(_pick_first(sanitized, "fineDate", "fine_date") or ""),
+        "amount": raw_amount,
+    }
+    return formatted
 
 
 class LibraryAccountClient:
@@ -180,19 +267,15 @@ class LibraryAccountClient:
 
     def _build_client(self) -> httpx.Client:
         record = self.vault.load()
-        jar = build_valid_cookies(record) if record is not None else httpx.Cookies()
-        has_primo = False
-        if record is not None:
-            has_primo = any(
-                (cookie.domain or "").lstrip(".").lower() == PRIMO_HOST
-                and cookie.name
-                and cookie.value
-                for cookie in record.cookies
-            )
-        if not has_primo:
+        jar = (
+            build_valid_cookies(record, allowed_hosts={PRIMO_HOST})
+            if record is not None
+            else httpx.Cookies()
+        )
+        if not jar.jar:
             raise AppError(
                 "library_not_authenticated",
-                "尚未登入圖書館個人帳戶（Primo VE）。",
+                "尚未登入圖書館個人帳戶（Primo VE），或會話已過期。",
                 hint=(
                     "請在本機終端執行 `cityu-tronclass-mcp login-library`，"
                     "在開啟的瀏覽器視窗輸入學校帳號密碼完成圖書館登入。"
@@ -371,20 +454,23 @@ class LibraryAccountClient:
 
     def get_requests(self) -> dict[str, Any]:
         """Read active library requests."""
-        return self._get_collection(
+        result = self._get_collection(
             "requests",
             candidate_keys=("request", "requests"),
         )
+        result["items"] = [_format_request(item) for item in (result.get("items") or [])]
+        return result
 
     def get_fines(self) -> dict[str, Any]:
         """Read library fines."""
         result = self._get_collection("fines", candidate_keys=("fine", "fines"))
-        fines = result.get("items") or []
+        fines = [_format_fine(item) for item in (result.get("items") or [])]
+        result["items"] = fines
         balance = 0.0
         for item in fines:
             if not isinstance(item, dict):
                 continue
-            for key in ("finesum", "fineSum", "amount", "sum"):
+            for key in ("fineSum", "fine_sum", "finesum", "amount", "sum"):
                 raw = item.get(key)
                 if raw is not None:
                     with contextlib.suppress(ValueError):

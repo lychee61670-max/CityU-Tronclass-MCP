@@ -7,6 +7,7 @@ import re
 import sys
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
@@ -24,7 +25,7 @@ from .http_client import ensure_allowed_url
 from .ics_export import get_allowed_export_roots
 from .vault import SessionVault
 
-SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?")
 
 
 def parse_semver(version: str) -> tuple[int, int, int]:
@@ -33,6 +34,24 @@ def parse_semver(version: str) -> tuple[int, int, int]:
     if not match:
         return (0, 0, 0)
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _semver_sort_key(version: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
+    """Return a SemVer 2.0 comparison key where final releases sort above pre-releases."""
+    match = SEMVER_RE.search(version.strip())
+    if not match:
+        return (0, 0, 0, 0, ())
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    prerelease = match.group(4)
+    if not prerelease:
+        return (major, minor, patch, 1, ())
+    parts: list[tuple[int, int | str]] = []
+    for token in prerelease.split("."):
+        if token.isdigit():
+            parts.append((0, int(token)))
+        else:
+            parts.append((1, token))
+    return (major, minor, patch, 0, tuple(parts))
 
 
 def run_doctor(vault: SessionVault | None = None) -> dict[str, Any]:
@@ -106,7 +125,20 @@ def check_latest_release(
 
     try:
         with httpx.Client(**kwargs) as client:
-            resp = client.get(api_url)
+            current_url = api_url
+            resp = None
+            for _ in range(4):
+                ensure_allowed_url(
+                    current_url,
+                    allowed_hosts=ALLOWED_UPDATE_HOSTS,
+                    error_code="disallowed_update_host",
+                )
+                resp = client.get(current_url)
+                if 300 <= resp.status_code < 400 and resp.headers.get("location"):
+                    current_url = urljoin(current_url, resp.headers["location"])
+                    continue
+                break
+            assert resp is not None
     except httpx.HTTPError as exc:
         raise AppError("update_check_failed", f"無法連線至 GitHub 檢查版本更新：{type(exc).__name__}") from exc
 
@@ -122,6 +154,9 @@ def check_latest_release(
             "note": "目前尚未發佈 GitHub Release。",
         }
 
+    if 300 <= resp.status_code < 400:
+        raise AppError("update_check_failed", f"GitHub Releases API 回傳未處理的重導向（HTTP {resp.status_code}）")
+
     if resp.status_code >= 400:
         raise AppError("update_check_failed", f"GitHub Releases API 回傳 HTTP {resp.status_code}")
 
@@ -134,8 +169,10 @@ def check_latest_release(
         raise AppError("unexpected_upstream_schema", "GitHub Releases API 回傳結構異常。")
 
     tag = str(data.get("tag_name") or "").strip()
-    latest_ver = tag.lstrip("vV") or current_version
-    update_available = parse_semver(latest_ver) > parse_semver(current_version)
+    if not tag:
+        raise AppError("unexpected_upstream_schema", "GitHub Releases API 缺少 tag_name。")
+    latest_ver = tag.lstrip("vV")
+    update_available = _semver_sort_key(latest_ver) > _semver_sort_key(current_version)
     release_url = str(data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases")
     return {
         "ok": True,

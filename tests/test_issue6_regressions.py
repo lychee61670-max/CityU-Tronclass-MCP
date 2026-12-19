@@ -134,7 +134,12 @@ def test_setup_server_rotates_csrf_and_limits_password_failures(isolated_env: Pa
 
     def post_login(token: str, password: str) -> tuple[int, dict[str, object]]:
         body = urllib.parse.urlencode(
-            {"csrf_token": token, "username": "B22000000", "password": password}
+            {
+                "csrf_token": token,
+                "setup_token": server.setup_token,  # type: ignore[attr-defined]
+                "username": "B22000000",
+                "password": password,
+            }
         ).encode("utf-8")
         request = urllib.request.Request(
             base + "/api/login",

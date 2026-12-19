@@ -145,16 +145,22 @@ def build_timetable_ics(
 
     tz = ZoneInfo(timezone_name)
     start_d = _parse_iso_date(semester_start_date)
-    week1_monday = start_d - timedelta(days=start_d.weekday())
-    adjusted_to_monday = start_d.weekday() != 0
-    week1_anchor = start_d
-    start_weekday = start_d.isoweekday()
+    sunday_week_system = start_d.isoweekday() == 7
+    if sunday_week_system:
+        week1_anchor = start_d
+        week1_monday = start_d + timedelta(days=1)
+        adjusted_to_monday = False
+    else:
+        week1_monday = start_d - timedelta(days=start_d.weekday())
+        week1_anchor = week1_monday
+        adjusted_to_monday = start_d.weekday() != 0
 
     excluded: set[date] = {_parse_iso_date(item) for item in (exclude_dates or []) if item.strip()}
 
     cal = _new_calendar(calendar_name, timezone_name)
     created_events = 0
     skipped_holidays = 0
+    skipped_before_start = 0
     now_utc = datetime.now(UTC)
 
     for meeting in meetings:
@@ -167,8 +173,11 @@ def build_timetable_ics(
             )
 
         for week in meeting.weeks:
-            weekday_offset = (meeting.weekday - start_weekday) % 7
+            weekday_offset = meeting.weekday % 7 if sunday_week_system else meeting.weekday - 1
             class_date = week1_anchor + timedelta(days=(week - 1) * 7 + weekday_offset)
+            if class_date < start_d:
+                skipped_before_start += 1
+                continue
             if class_date in excluded:
                 skipped_holidays += 1
                 continue
@@ -219,6 +228,7 @@ def build_timetable_ics(
         "meetings_input_count": len(meetings),
         "events_created": created_events,
         "skipped_holidays_count": skipped_holidays,
+        "skipped_before_start_count": skipped_before_start,
         "reminder_minutes": reminder_minutes,
     }
     return ics_text, summary_info

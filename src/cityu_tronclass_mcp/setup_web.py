@@ -11,6 +11,7 @@ import threading
 import time
 import webbrowser
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -25,8 +26,8 @@ from .browser_login import is_ephemeral_env, login_via_browser, maybe_warn_profi
 from .errors import AppError
 from .http_client import TronClassHttpClient
 from .library_login import (
-    attach_existing_library_cookies,
     login_library_via_browser,
+    save_preserving_library,
 )
 from .tronclass import TronClassClient
 from .vault import SessionVault
@@ -242,7 +243,7 @@ def _render_page(
 
   <script nonce="{csp_nonce}">
     const CSRF = {json.dumps(csrf_token)};
-    const SETUP_TOKEN = {json.dumps(setup_token)};
+    let SETUP_TOKEN = "";
     function showMsg(id, ok, text) {{
       const el = document.getElementById(id);
       el.className = "msg " + (ok ? "ok" : "err");
@@ -258,15 +259,35 @@ def _render_page(
     }}
     async function postForm(url, data) {{
       data.csrf_token = CSRF;
-      if (SETUP_TOKEN) data.setup_token = SETUP_TOKEN;
+      if (SETUP_TOKEN && !data.setup_token) data.setup_token = SETUP_TOKEN;
       const body = new URLSearchParams(data);
       const res = await fetch(url, {{
         method: "POST",
+        credentials: "same-origin",
         headers: {{ "Content-Type": "application/x-www-form-urlencoded" }},
         body
       }});
       return await res.json();
     }}
+    (async function bootstrapFragmentToken() {{
+      const hash = window.location.hash || "";
+      if (!hash.startsWith("#token=")) return;
+      const rawToken = decodeURIComponent(hash.slice(7));
+      history.replaceState(null, "", window.location.pathname);
+      if (!rawToken) return;
+      SETUP_TOKEN = rawToken;
+      try {{
+        const res = await postForm("/api/session-auth", {{ setup_token: rawToken }});
+        if (res.ok) {{
+          SETUP_TOKEN = "";
+          if (res.status) refreshMeta(res.status);
+        }} else {{
+          showMsg("global-msg", false, res.error?.message || "本地設定授權無效，請從終端重新開啟連結。");
+        }}
+      }} catch (_err) {{
+        showMsg("global-msg", false, "無法完成本地授權握手，請重新整理頁面。");
+      }}
+    }})();
     async function startBrowserLogin() {{
       const btn = document.getElementById("browser-btn");
       btn.disabled = true;
@@ -355,15 +376,24 @@ def _make_setup_server(
         if isinstance(cas_auth, KeycloakCasAuth) and login_limiter is not None:
             cas_auth.login_limiter = login_attempts
     csrf_tokens = csrf_store or CsrfTokenStore()
+    effective_setup_token = setup_token.strip() or secrets.token_urlsafe(24)
 
     def _save_preserving_library(record: Any) -> None:
-        merged = attach_existing_library_cookies(session_vault, record)
-        session_vault.save(merged)
+        save_preserving_library(session_vault, record)
 
     def _setup_token_ok(provided: str) -> bool:
-        if not setup_token:
-            return True
-        return bool(provided) and secrets.compare_digest(provided, setup_token)
+        return bool(provided) and secrets.compare_digest(provided, effective_setup_token)
+
+    def _extract_cookie_setup_token(cookie_header: str) -> str:
+        if not cookie_header:
+            return ""
+        jar = SimpleCookie()
+        try:
+            jar.load(cookie_header)
+        except Exception:
+            return ""
+        morsel = jar.get("cityu_setup_token")
+        return morsel.value if morsel is not None else ""
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 15
@@ -401,17 +431,25 @@ def _make_setup_server(
             if parsed.path != "/":
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
-            token_values = parse_qs(parsed.query).get("token", [""])
-            if not _setup_token_ok(token_values[0] if token_values else ""):
-                self.send_error(HTTPStatus.FORBIDDEN, "Invalid setup token")
+            if "token" in parse_qs(parsed.query):
+                self.send_error(
+                    HTTPStatus.FORBIDDEN,
+                    "URL query token is disabled; open the #token=... fragment URL printed in terminal",
+                )
                 return
+            cookie_tok = _extract_cookie_setup_token(self.headers.get("Cookie", ""))
+            cookie_authed = _setup_token_ok(cookie_tok)
             csp_nonce = secrets.token_urlsafe(16)
             csrf_token = csrf_tokens.issue()
+            initial_status = (
+                session_vault.status(include_local_path=False)
+                if cookie_authed
+                else {"logged_in": False}
+            )
             body = _render_page(
                 csrf_token=csrf_token,
-                status=session_vault.status(include_local_path=False),
+                status=initial_status,
                 csp_nonce=csp_nonce,
-                setup_token=setup_token,
             ).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -454,11 +492,25 @@ def _make_setup_server(
 
             raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
             form = {k: v[0] for k, v in parse_qs(raw_body, keep_blank_values=True).items()}
-            if not _setup_token_ok(form.get("setup_token", "")):
-                self._send_json({"ok": False, "error": {"message": "Invalid setup token"}}, code=403)
-                return
             if not csrf_tokens.validate(form.get("csrf_token", "")):
                 self._send_json({"ok": False, "error": {"message": "CSRF token 無效，請重新整理頁面。"}}, code=403)
+                return
+            provided_setup_token = (
+                form.get("setup_token", "")
+                or _extract_cookie_setup_token(self.headers.get("Cookie", ""))
+                or (self.headers.get("X-Setup-Token") or "").strip()
+            )
+            if not _setup_token_ok(provided_setup_token):
+                self._send_json({"ok": False, "error": {"message": "Invalid setup token"}}, code=403)
+                return
+            if self.path == "/api/session-auth":
+                cookie_header = (
+                    f"cityu_setup_token={effective_setup_token}; HttpOnly; SameSite=Strict; Path=/"
+                )
+                self._send_json(
+                    {"ok": True, "status": session_vault.status(include_local_path=False)},
+                    headers={"Set-Cookie": cookie_header},
+                )
                 return
 
             try:
@@ -537,7 +589,9 @@ def _make_setup_server(
                     code=500,
                 )
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    http_srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    http_srv.setup_token = effective_setup_token  # type: ignore[attr-defined]
+    return http_srv
 
 
 def run_setup_server(
@@ -551,7 +605,7 @@ def run_setup_server(
     setup_token = secrets.token_urlsafe(24)
     server = _make_setup_server(vault=vault, auth=auth, port=port, setup_token=setup_token)
     actual_port = server.server_address[1]
-    url = f"http://127.0.0.1:{actual_port}/?token={setup_token}"
+    url = f"http://127.0.0.1:{actual_port}/#token={setup_token}"
     print(f"CityU-Tronclass-MCP 本地私密設定頁已啟動：{url}")
     print("請在瀏覽器完成登入；按 Ctrl+C 可結束設定伺服器。")
     if open_browser:

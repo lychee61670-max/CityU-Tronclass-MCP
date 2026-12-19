@@ -26,7 +26,16 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from pydantic import BaseModel, Field
 
-from .config import APP_NAME, BASE_URL, PRIMO_HOST, URP_HOST, VAULT_KEY_ENV, AppPaths, resolve_paths
+from .config import (
+    APP_NAME,
+    BASE_URL,
+    PRIMO_HOST,
+    TRONCLASS_HOST,
+    URP_HOST,
+    VAULT_KEY_ENV,
+    AppPaths,
+    resolve_paths,
+)
 from .errors import AppError
 
 KEYRING_ACCOUNT = "vault-key"
@@ -196,19 +205,44 @@ def _file_stamp(path: Path) -> tuple[int, int, int] | None:
         return None
 
 
+SAFE_KEYRING_MODULE_PREFIXES = (
+    "keyring.backends.macos",
+    "keyring.backends.windows",
+    "keyring.backends.secretservice",
+    "keyring.backends.kwallet",
+    "keyring.backends.libsecret",
+)
+UNSAFE_KEYRING_CLASS_MARKERS = ("plaintext", "encryptedkeyring", "filekeyring", "fail", "null")
+
+
+def _is_allowed_keyring_backend(backend: Any, *, depth: int = 0) -> bool:
+    if backend is None or depth > 4:
+        return False
+    module = type(backend).__module__.lower()
+    class_name = type(backend).__name__.lower()
+    if module == "keyring.backends.chainer" or class_name == "chainerbackend":
+        try:
+            sub_backends = list(getattr(backend, "backends", ()) or ())
+        except Exception:
+            return False
+        if not sub_backends:
+            return False
+        return _is_allowed_keyring_backend(sub_backends[0], depth=depth + 1)
+    if any(marker in class_name for marker in UNSAFE_KEYRING_CLASS_MARKERS):
+        return False
+    return any(
+        module == prefix or module.startswith(f"{prefix}.")
+        for prefix in SAFE_KEYRING_MODULE_PREFIXES
+    )
+
+
 def _keyring_backend_is_safe() -> bool:
-    """Reject plaintext/file fallback keyring backends that masquerade as OS keyrings."""
+    """Allow only native OS keyring backends (unwrapping ChainerBackend safely)."""
     try:
         backend = keyring.get_keyring()
     except Exception:
-        return True
-    module = type(backend).__module__.lower()
-    class_name = type(backend).__name__.lower()
-    if module.startswith("keyrings.alt"):
         return False
-    if module.endswith(".fail") or class_name in {"failkeyring", "nullkeyring"}:
-        return False
-    return not any(marker in class_name for marker in ("plaintext", "encryptedkeyring", "filekeyring"))
+    return _is_allowed_keyring_backend(backend)
 
 
 def _derive_passphrase_fernet_key(passphrase: str, salt: bytes) -> bytes:
@@ -352,6 +386,17 @@ class SessionVault:
             parts.append(hashlib.sha256(os.environ.get(VAULT_KEY_ENV, "").encode("utf-8")).hexdigest())
         return tuple(parts)
 
+    def _allow_legacy_keyring_account(self) -> bool:
+        if os.environ.get("CITYU_TRONCLASS_MCP_HOME", "").strip():
+            return False
+        try:
+            from platformdirs import user_data_dir
+
+            default_dir = Path(user_data_dir(APP_NAME, appauthor=False)).resolve()
+            return self.paths.data_dir.resolve() == default_dir
+        except Exception:
+            return False
+
     def _read_keyring_key(self) -> bytes | None:
         if not _keyring_backend_is_safe():
             raise AppError(
@@ -359,7 +404,12 @@ class SessionVault:
                 "偵測到非原生的 keyring 後端（可能以明文檔案保存金鑰），已拒絕使用。",
                 hint="請改用系統內建憑證庫，或設定 CITYU_TRONCLASS_MCP_DISABLE_KEYRING=1 後使用受限權限的備用金鑰。",
             )
-        for account in (self._keyring_account, KEYRING_ACCOUNT):
+        candidate_accounts: tuple[str, ...] = (
+            (self._keyring_account, KEYRING_ACCOUNT)
+            if self._allow_legacy_keyring_account()
+            else (self._keyring_account,)
+        )
+        for account in candidate_accounts:
             existing = keyring.get_password(APP_NAME, account)
             if existing:
                 self._used_keyring_account = account
@@ -611,6 +661,17 @@ class SessionVault:
                 hint="請執行 `cityu-tronclass-mcp logout` 清除會話後重新登入。",
             )
 
+    def merge_and_save(self, merger: Callable[[SessionRecord | None], SessionRecord]) -> SessionRecord:
+        """Atomically load any existing record (ignoring corruption), transform, and save under lock."""
+        with self._locked():
+            try:
+                existing = self.load()
+            except Exception:
+                existing = None
+            merged = merger(existing)
+            self.save(merged)
+            return merged
+
     def update_cookies(self, updater: Callable[[SessionRecord], SessionRecord | None]) -> bool:
         """Atomically update persisted cookies under process + thread locks."""
         with self._locked():
@@ -660,13 +721,16 @@ class SessionVault:
                 shutil.rmtree(agent_downloads, ignore_errors=True)
                 removed = True
             if not self._keyring_disabled():
+                allow_legacy = self._allow_legacy_keyring_account()
                 accounts = {self._keyring_account}
                 meta_account = str(meta_payload.get("keyring_account") or "")
-                if meta_account:
+                if meta_account and (meta_account != KEYRING_ACCOUNT or allow_legacy):
                     accounts.add(meta_account)
-                if self._used_keyring_account:
+                if self._used_keyring_account and (
+                    self._used_keyring_account != KEYRING_ACCOUNT or allow_legacy
+                ):
                     accounts.add(self._used_keyring_account)
-                if not os.environ.get("CITYU_TRONCLASS_MCP_HOME", "").strip():
+                if allow_legacy:
                     accounts.add(KEYRING_ACCOUNT)
                 for account in accounts:
                     with contextlib.suppress(Exception):
@@ -682,6 +746,7 @@ class SessionVault:
         backend = self._read_key_backend() or None
         base: dict[str, Any] = {
             "logged_in": False,
+            "tronclass_session": False,
             "auth_method": None,
             "account_hint": "",
             "saved_at": None,
@@ -709,6 +774,11 @@ class SessionVault:
         if record is None:
             return base
         now = time.time()
+        tronclass_ready = any(
+            c.domain.lstrip(".").lower() == TRONCLASS_HOST and (c.expires is None or c.expires > now)
+            for c in record.cookies
+            if c.name and c.value
+        )
         urp_ready = any(
             c.domain.lstrip(".").lower() == URP_HOST and (c.expires is None or c.expires > now)
             for c in record.cookies
@@ -720,11 +790,12 @@ class SessionVault:
             if c.name and c.value
         )
         urp_warning = record.urp_warning
-        if record.cookies and not urp_ready and not urp_warning:
+        if tronclass_ready and not urp_ready and not urp_warning:
             urp_warning = "目前會話僅含 TronClass Cookie（缺少 urp.cityu.edu.mo 會話），URP 課表/成績工具需要透過 `login-browser` 或 `import-session` 登入。"
         return {
             **base,
-            "logged_in": bool(record.cookies),
+            "logged_in": tronclass_ready,
+            "tronclass_session": tronclass_ready,
             "auth_method": record.auth_method,
             "account_hint": record.account_hint,
             "saved_at": record.saved_at,

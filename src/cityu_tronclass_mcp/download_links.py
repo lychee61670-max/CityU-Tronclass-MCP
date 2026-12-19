@@ -22,9 +22,17 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
 
+from .config import ALLOWED_AUTH_HOSTS
 from .errors import AppError
-from .http_client import TronClassHttpClient
-from .materials import download_upload_to_temp, require_downloadable_upload, upload_lock
+from .http_client import TronClassHttpClient, build_valid_cookies, stream_download_verified
+from .materials import (
+    CD_FILENAME_RE,
+    MAX_MATERIAL_BYTES,
+    _safe_filename,
+    download_upload_to_temp,
+    require_downloadable_upload,
+    upload_lock,
+)
 from .tronclass import TronClassClient
 from .vault import SessionVault
 
@@ -45,6 +53,9 @@ class DownloadTicket:
     filename: str
     expires_at: float
     token_digest: bytes
+    external_url: str = ""
+    allowed_hosts: frozenset[str] = frozenset()
+    use_auth_cookies: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,6 +170,11 @@ class DownloadLinkBroker:
         self._tickets: list[DownloadTicket | None] = [None] * self.max_pending
         self._local_server: ThreadingHTTPServer | None = None
         self._local_base_url = ""
+        self._local_max_requests = local_max_requests
+        self._local_rate_window_seconds = local_rate_window_seconds
+        self._local_rate_clock = local_rate_clock
+        self._failure_limiters_lock = threading.Lock()
+        self._failure_limiters: dict[str, SlidingWindowLimiter] = {}
         self._local_rate_limiter = SlidingWindowLimiter(
             max_requests=local_max_requests,
             window_seconds=local_rate_window_seconds,
@@ -168,6 +184,23 @@ class DownloadLinkBroker:
     def allow_local_request(self) -> bool:
         """Return whether the local download server may accept another request."""
         return self._local_rate_limiter.allow()
+
+    def allow_failed_request(self, client_ip: str = "") -> bool:
+        """Rate-limit invalid/unmatched ticket probes per client IP without blocking valid tickets."""
+        key = (client_ip or "unknown").strip() or "unknown"
+        with self._failure_limiters_lock:
+            limiter = self._failure_limiters.get(key)
+            if limiter is None:
+                if len(self._failure_limiters) >= 256:
+                    oldest_key = next(iter(self._failure_limiters))
+                    self._failure_limiters.pop(oldest_key, None)
+                limiter = SlidingWindowLimiter(
+                    max_requests=self._local_max_requests,
+                    window_seconds=self._local_rate_window_seconds,
+                    clock=self._local_rate_clock,
+                )
+                self._failure_limiters[key] = limiter
+        return limiter.allow()
 
     def _purge_expired_tickets_locked(self, now: float) -> None:
         for index, ticket in enumerate(self._tickets):
@@ -227,6 +260,46 @@ class DownloadLinkBroker:
             "requires_bearer_token": self.requires_bearer_token,
         }
 
+    def issue_external_url(
+        self,
+        *,
+        external_url: str,
+        filename: str,
+        allowed_hosts: frozenset[str] | set[str],
+        use_auth_cookies: bool = True,
+    ) -> dict[str, Any]:
+        """Issue a one-time brokered download URL wrapping an upstream authenticated link."""
+        base_url = self._ensure_base_url()
+        now = self._clock()
+        expires_at = now + self.ttl_seconds
+        token = secrets.token_urlsafe(32)
+        hosts_frozen = frozenset(h.lower() for h in allowed_hosts)
+        with self._lock:
+            self._purge_expired_tickets_locked(now)
+            slot_index = next((i for i, item in enumerate(self._tickets) if item is None), None)
+            if slot_index is None:
+                raise AppError(
+                    "download_ticket_limit",
+                    "待使用的下載連結過多，請稍後再試。",
+                )
+            self._tickets[slot_index] = DownloadTicket(
+                upload_id=0,
+                course_id=0,
+                filename=filename,
+                expires_at=expires_at,
+                token_digest=hashlib.sha256(token.encode("ascii")).digest(),
+                external_url=external_url,
+                allowed_hosts=hosts_frozen,
+                use_auth_cookies=use_auth_cookies,
+            )
+        return {
+            "download_url": f"{base_url}/downloads/{token}",
+            "expires_at": datetime.fromtimestamp(expires_at, UTC).isoformat(),
+            "expires_in_seconds": self.ttl_seconds,
+            "single_use": True,
+            "requires_bearer_token": self.requires_bearer_token,
+        }
+
     def consume(self, token: str) -> DownloadTicket:
         now = self._clock()
         matched_index: int | None = None
@@ -272,10 +345,43 @@ class DownloadLinkBroker:
             else:
                 _unlink_if_stale(path)
 
-    def consume_and_prepare(self, token: str) -> PreparedDownload:
-        ticket = self.consume(token)
-        require_downloadable_upload(self.tronclass, ticket.course_id, ticket.upload_id)
+    def prepare_consumed_ticket(self, ticket: DownloadTicket) -> PreparedDownload:
         self._purge_orphan_downloads()
+        if ticket.external_url:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            part_name = f".agent_ext_{secrets.token_hex(8)}.part"
+            dest_path = self.cache_dir / part_name
+            cookies = None
+            if ticket.use_auth_cookies:
+                record = self.vault.load()
+                if record is not None:
+                    cookies = build_valid_cookies(record, allowed_hosts=ALLOWED_AUTH_HOSTS)
+            try:
+                saved_path, headers_lower, _final_url = stream_download_verified(
+                    ticket.external_url,
+                    dest_path,
+                    allowed_hosts=ticket.allowed_hosts,
+                    max_bytes=MAX_MATERIAL_BYTES,
+                    cookies=cookies,
+                    transport=self.media_transport,
+                )
+            except Exception:
+                _unlink_quiet(dest_path)
+                raise
+            resolved_name = _safe_filename(ticket.filename, "document.pdf")
+            cd_header = headers_lower.get("content-disposition", "")
+            cd_match = CD_FILENAME_RE.search(cd_header)
+            if cd_match:
+                from urllib.parse import unquote
+
+                resolved_name = _safe_filename(unquote(cd_match.group(1)), resolved_name)
+            return PreparedDownload(
+                path=saved_path,
+                filename=resolved_name,
+                size_bytes=saved_path.stat().st_size,
+            )
+
+        require_downloadable_upload(self.tronclass, ticket.course_id, ticket.upload_id)
         path, resolved_name = download_upload_to_temp(
             self.vault,
             ticket.upload_id,
@@ -285,6 +391,10 @@ class DownloadLinkBroker:
             media_transport=self.media_transport,
         )
         return PreparedDownload(path=path, filename=resolved_name, size_bytes=path.stat().st_size)
+
+    def consume_and_prepare(self, token: str) -> PreparedDownload:
+        ticket = self.consume(token)
+        return self.prepare_consumed_ticket(ticket)
 
     def close(self) -> None:
         with self._server_lock:
@@ -321,19 +431,31 @@ def _make_local_download_handler(broker: DownloadLinkBroker) -> type[BaseHTTPReq
                 self.wfile.write(body)
 
         def do_GET(self) -> None:  # noqa: N802
-            if not broker.allow_local_request():
-                self.close_connection = True
-                with contextlib.suppress(OSError):
-                    self.connection.shutdown(socket.SHUT_RDWR)
-                return
+            client_ip = str(self.client_address[0]) if self.client_address else "127.0.0.1"
             parsed = urlparse(self.path)
             parts = parsed.path.strip("/").split("/")
             if parsed.query or len(parts) != 2 or parts[0] != "downloads" or not parts[1]:
+                if not broker.allow_failed_request(client_ip):
+                    self.close_connection = True
+                    with contextlib.suppress(OSError):
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    return
                 self._send_json_error({"ok": False, "error": {"code": "not_found", "message": "Not found"}}, 404)
                 return
+            try:
+                ticket = broker.consume(parts[1])
+            except AppError as exc:
+                if not broker.allow_failed_request(client_ip):
+                    self.close_connection = True
+                    with contextlib.suppress(OSError):
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+                self._send_json_error(exc.to_result(), 404)
+                return
+
             prepared: PreparedDownload | None = None
             try:
-                prepared = broker.consume_and_prepare(parts[1])
+                prepared = broker.prepare_consumed_ticket(ticket)
             except AppError as exc:
                 code = 404 if exc.code == "download_ticket_invalid" else 400
                 self._send_json_error(exc.to_result(), code)
@@ -391,17 +513,23 @@ def attach_asgi_download_route(app: Any, broker: DownloadLinkBroker) -> None:
                 status_code=405,
                 headers={**no_store, "Allow": "GET"},
             )
-        if not broker.allow_local_request():
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "error": {"code": "rate_limited", "message": "Too many download requests."},
-                },
-                status_code=429,
-                headers=no_store,
-            )
+        client_ip = str(request.client.host) if getattr(request, "client", None) else "unknown"
         try:
-            prepared = await anyio.to_thread.run_sync(broker.consume_and_prepare, token)
+            ticket = broker.consume(token)
+        except AppError as exc:
+            if not broker.allow_failed_request(client_ip):
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": {"code": "rate_limited", "message": "Too many invalid download requests."},
+                    },
+                    status_code=429,
+                    headers=no_store,
+                )
+            return JSONResponse(exc.to_result(), status_code=404, headers=no_store)
+
+        try:
+            prepared = await anyio.to_thread.run_sync(broker.prepare_consumed_ticket, ticket)
         except AppError as exc:
             status_code = 404 if exc.code == "download_ticket_invalid" else 400
             return JSONResponse(exc.to_result(), status_code=status_code, headers=no_store)

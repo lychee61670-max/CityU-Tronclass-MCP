@@ -1,5 +1,5 @@
 幫我安裝並接入 CityU-Tronclass-MCP（澳門城市大學 TronClass 與 URP 校園 MCP）：https://github.com/lychee61670-max/CityU-Tronclass-MCP
 1. 複製專案並建立 Python >= 3.11 虛擬環境，執行 `pip install -e .`。
 2. 先執行 `cityu-tronclass-mcp calendar list` 驗證免登入公開校曆查詢是否正常。
-3. 使用 `cityu-tronclass-mcp connect <我的客戶端名稱>` 產生或寫入 MCP 設定（`claude-desktop` / `cursor` / `codex` 支援 `--apply`，其餘輸出片段），並保留我原有的其他 MCP 設定。
+3. 使用 `cityu-tronclass-mcp connect <我的客戶端名稱>` 產生或寫入 MCP 設定（`claude-desktop` / `claude-code` / `cursor` / `codex` 支援 `--apply`，其餘輸出片段），並保留我原有的其他 MCP 設定。
 4. 不要向我索取學號、密碼或 Cookie；安裝完成後，告訴我如何在本機終端執行 `cityu-tronclass-mcp login-browser` 完成微軟統一身份認證登入。

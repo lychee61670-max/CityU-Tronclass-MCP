@@ -241,7 +241,7 @@ class TronClassClient:
                     "ok": True,
                     "source_url": source_url,
                     "fetched_at": _now_iso(),
-                    "user": data,
+                    "user": _scrub_sensitive_fields(data, parent_key="user"),
                 }
             except AppError as exc:
                 if exc.code == "not_found":

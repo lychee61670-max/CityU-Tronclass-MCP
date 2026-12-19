@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
+from .config import URP_HOST
 from .errors import AppError
 from .privacy import html_to_plain_text, scrub_sensitive_fields
+from .urp_base import UrpBaseClient
+
+WORKFLOW_LIST_URL = f"https://{URP_HOST}/urp/ican/workflow"
+WORKFLOW_NEW_URL = f"https://{URP_HOST}/urp/ican/workflow/new"
+WORKFLOW_MY_URL = f"https://{URP_HOST}/urp/ican/workflow/my"
 
 
 def _clean(value: Any, *, max_chars: int = 500) -> str:
@@ -155,3 +162,63 @@ def parse_workflow_template_fields(html: str) -> list[dict[str, Any]]:
             field_out["link"] = link
         fields.append(scrub_sensitive_fields(field_out))
     return fields
+
+
+class UrpWorkflowsMixin(UrpBaseClient):
+    """Read-only URP service-application template and submission-history client methods."""
+
+    def list_service_application_templates(self) -> dict[str, Any]:
+        """List URP service-application templates (read-only)."""
+        with self._session_client() as client:
+            resp = self._follow_urp_url(client, WORKFLOW_LIST_URL)
+        templates = parse_workflow_templates(resp.text)
+        return {
+            "ok": True,
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "count": len(templates),
+            "templates": templates,
+        }
+
+    def get_service_application_template(self, template_id: int) -> dict[str, Any]:
+        """Inspect a URP service-application form's field definitions (no applicant PII)."""
+        if template_id <= 0:
+            raise AppError("invalid_id", "表單範本 ID 必須為正整數。")
+        with self._session_client() as client:
+            list_resp = self._follow_urp_url(client, WORKFLOW_LIST_URL)
+            all_templates = parse_workflow_templates(list_resp.text)
+            template = next(
+                (item for item in all_templates if str(item.get("template_id")) == str(template_id)),
+                None,
+            )
+            if template is None:
+                raise AppError("urp_app_not_found", f"找不到 URP 服務申請表單：{template_id}")
+            form_resp = self._follow_urp_url(
+                client,
+                f"{WORKFLOW_NEW_URL}?templateId={template_id}",
+            )
+        fields = parse_workflow_template_fields(form_resp.text)
+        return {
+            "ok": True,
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "template_id": template_id,
+            "name": template.get("name") or "",
+            "description": template.get("description") or "",
+            "field_count": len(fields),
+            "fields": fields,
+            "submission_note": (
+                "URP 學生活動空間／研討室借用可使用 book_seminar_room；"
+                "其他服務申請目前僅提供表單與欄位檢視，請由使用者本人在 URP 提交。"
+            ),
+        }
+
+    def list_my_service_applications(self) -> dict[str, Any]:
+        """List the user's URP service applications without applicant name/student number."""
+        with self._session_client() as client:
+            resp = self._follow_urp_url(client, WORKFLOW_MY_URL)
+        applications = parse_my_workflow_applications(resp.text)
+        return {
+            "ok": True,
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "count": len(applications),
+            "applications": applications,
+        }

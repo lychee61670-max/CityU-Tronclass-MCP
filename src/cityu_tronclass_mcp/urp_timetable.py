@@ -315,7 +315,12 @@ def merge_adjacent_sessions(
         if same_class:
             gap = _hhmm_to_minutes(item.start_time) - _hhmm_to_minutes(prev.end_time)
             if 0 <= gap <= max_gap_minutes:
-                merged[-1] = prev.model_copy(update={"end_time": max(prev.end_time, item.end_time)})
+                later_end = (
+                    item.end_time
+                    if _hhmm_to_minutes(item.end_time) >= _hhmm_to_minutes(prev.end_time)
+                    else prev.end_time
+                )
+                merged[-1] = prev.model_copy(update={"end_time": later_end})
                 continue
         merged.append(item)
     return merged
@@ -412,6 +417,12 @@ class UrpTimetableClient(UrpBaseClient):
             resp = self._follow_urp_url(client, urljoin(page_url, resp.headers["location"]))
         if resp.status_code >= 400:
             raise AppError("urp_postback_failed", f"切換 URP 課表週次或學期失敗（HTTP {resp.status_code}）。")
+        if self._looks_like_login_response(resp):
+            raise AppError(
+                "needs_browser_sso",
+                "URP 教務會話已過期，無法切換課表學年、學期或週次。",
+                hint="請執行 `cityu-tronclass-mcp login-browser` 重新登入後重試。",
+            )
         return BeautifulSoup(resp.text, "html.parser")
 
     def fetch_semester_timetable(
@@ -586,6 +597,13 @@ class UrpTimetableClient(UrpBaseClient):
             has_more = False
             next_offset = None
 
+        if target_week > 0:
+            effective_scope = "week"
+        elif range_start or range_end:
+            effective_scope = "date_range" if normalized_scope == "week" else normalized_scope
+        else:
+            effective_scope = normalized_scope
+
         sem_label = "第一學期" if cur_sem == "10:10" else ("第二學期" if cur_sem == "10:20" else cur_sem)
         return {
             "ok": True,
@@ -594,7 +612,7 @@ class UrpTimetableClient(UrpBaseClient):
             "academic_year": cur_year,
             "semester_code": cur_sem,
             "semester_label": sem_label,
-            "scope": normalized_scope if target_week <= 0 else "week",
+            "scope": effective_scope,
             "selected_week_number": target_week if target_week > 0 else None,
             "date_range": {
                 "start_date": range_start.isoformat() if range_start else None,

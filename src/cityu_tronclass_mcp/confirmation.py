@@ -19,6 +19,10 @@ def _fingerprint(action: str, payload: str) -> str:
     return hashlib.sha256(f"{action}\0{payload}".encode()).hexdigest()
 
 
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
 class ConfirmationStore:
     """Issue one-time review tokens bound to an action and exact parameter fingerprint."""
 
@@ -36,20 +40,24 @@ class ConfirmationStore:
         self._tokens: dict[str, tuple[str, float]] = {}
 
     def _prune_locked(self, now: float) -> None:
-        expired = [token for token, (_fp, expires) in self._tokens.items() if expires <= now]
-        for token in expired:
-            self._tokens.pop(token, None)
+        expired = [digest for digest, (_fp, expires) in self._tokens.items() if expires <= now]
+        for digest in expired:
+            self._tokens.pop(digest, None)
 
     def issue(self, action: str, payload: str) -> dict[str, Any]:
         now = self._clock()
         token = secrets.token_urlsafe(32)
+        digest = _token_digest(token)
         expires = now + self.ttl_seconds
         with self._lock:
             self._prune_locked(now)
-            while len(self._tokens) >= self.max_pending:
-                oldest = min(self._tokens, key=lambda key: self._tokens[key][1])
-                self._tokens.pop(oldest, None)
-            self._tokens[token] = (_fingerprint(action, payload), expires)
+            if len(self._tokens) >= self.max_pending:
+                raise AppError(
+                    "confirmation_limit_exceeded",
+                    "待確認的操作預覽過多，請完成確認或稍候過期後再試。",
+                    hint="請先完成目前待確認的操作，或等待既有預覽令牌過期後再重試。",
+                )
+            self._tokens[digest] = (_fingerprint(action, payload), expires)
         return {
             "confirmation_token": token,
             "expires_at": int(expires),
@@ -64,10 +72,11 @@ class ConfirmationStore:
                 "此操作需要先完成預覽並提供 confirmation_token。",
                 hint="請先呼叫對應的 preview 工具，向使用者確認內容後，再以回傳的 confirmation_token 提交。",
             )
+        digest = _token_digest(cleaned)
         now = self._clock()
         with self._lock:
             self._prune_locked(now)
-            stored = self._tokens.pop(cleaned, None)
+            stored = self._tokens.pop(digest, None)
         if stored is None:
             raise AppError(
                 "confirmation_invalid",
@@ -78,6 +87,6 @@ class ConfirmationStore:
         if not secrets.compare_digest(stored_fp, _fingerprint(action, payload)):
             raise AppError(
                 "confirmation_mismatch",
-                "確認令牌與本次提交的參數不一致。",
-                hint="請使用與預覽完全相同的參數，或重新預覽後再確認。",
+                "確認令牌與本次提交的參數或登入狀態不一致。",
+                hint="請使用與預覽對應的參數，或重新預覽後再確認。",
             )

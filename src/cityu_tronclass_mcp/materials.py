@@ -18,9 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
 
-import docx
 import httpx
-from pptx import Presentation
 from pypdf import PdfReader
 
 from .config import ALLOWED_MEDIA_HOSTS, BASE_URL, AppPaths, resolve_paths
@@ -187,6 +185,30 @@ def _validate_office_archive(file_path: Path) -> None:
         raise AppError("document_parse_failed", "Office 文件壓縮內容無法安全解壓。") from exc
 
 
+def _load_pptx_presentation() -> Any:
+    try:
+        from pptx import Presentation
+    except ImportError as exc:
+        raise AppError(
+            "missing_optional_dependency",
+            "解析 .pptx 簡報需要安裝 `cli-docs` 可選依賴（python-pptx）。",
+            hint='請執行 `pip install "cityu-tronclass-mcp[cli-docs]"` 或 `uv tool install "cityu-tronclass-mcp[cli-docs]"`。',
+        ) from exc
+    return Presentation
+
+
+def _load_docx_module() -> Any:
+    try:
+        import docx
+    except ImportError as exc:
+        raise AppError(
+            "missing_optional_dependency",
+            "解析 .docx 文件需要安裝 `cli-docs` 可選依賴（python-docx）。",
+            hint='請執行 `pip install "cityu-tronclass-mcp[cli-docs]"` 或 `uv tool install "cityu-tronclass-mcp[cli-docs]"`。',
+        ) from exc
+    return docx
+
+
 def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dict[str, Any]]:
     """Extract readable text from PDF, PPTX, DOCX, or plain-text files."""
     ext = Path(filename or file_path.name).suffix.lower()
@@ -232,7 +254,8 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
 
     if ext == ".pptx":
         _validate_office_archive(file_path)
-        prs = Presentation(str(file_path))
+        presentation_cls = _load_pptx_presentation()
+        prs = presentation_cls(str(file_path))
         total_slides = len(prs.slides)
         if total_slides > MAX_PPTX_SLIDES:
             raise AppError(
@@ -278,7 +301,8 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
 
     if ext == ".docx":
         _validate_office_archive(file_path)
-        document = docx.Document(str(file_path))
+        docx_mod = _load_docx_module()
+        document = docx_mod.Document(str(file_path))
         parts: list[str] = []
         total_chars = 0
         truncated = False

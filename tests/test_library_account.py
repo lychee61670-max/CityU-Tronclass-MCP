@@ -67,7 +67,10 @@ def test_library_account_reads_sanitized_sections(isolated_env: Path) -> None:
                                     "title": "Python 程式設計",
                                     "author": "Author",
                                     "dueDate": "2026-12-31",
-                                    "renew": "Y",
+                                    "loanDate": "2026-12-01",
+                                    "subLocation": "Main Library",
+                                    "callNumber": "QA76.73.P98",
+                                    "canRenew": True,
                                     "patronId": "PRIVATE_PATRON",
                                     "barcode": "ITEM1",
                                 }
@@ -88,14 +91,42 @@ def test_library_account_reads_sanitized_sections(isolated_env: Path) -> None:
         if request.url.path.endswith("/myaccount/requests"):
             return httpx.Response(
                 200,
-                json={"status": "ok", "data": {"requests": {"request": [{"id": "R1"}]}}},
+                json={
+                    "status": "ok",
+                    "data": {
+                        "requests": {
+                            "request": [
+                                {
+                                    "requestId": "R1",
+                                    "title": "Operating Systems",
+                                    "pickupLocation": "Taipa Library",
+                                    "requestDate": "2026-12-10",
+                                    "expiryDate": "2026-12-25",
+                                    "placeInQueue": 2,
+                                }
+                            ]
+                        }
+                    },
+                },
             )
         if request.url.path.endswith("/myaccount/fines"):
             return httpx.Response(
                 200,
                 json={
                     "status": "ok",
-                    "data": {"fines": {"fine": [{"finesum": "12.5", "title": "Overdue"}]}},
+                    "data": {
+                        "fines": {
+                            "fine": [
+                                {
+                                    "fineId": "F1",
+                                    "fineSum": "12.5",
+                                    "fineType": "OVERDUE",
+                                    "fineDate": "2026-12-05",
+                                    "title": "Overdue",
+                                }
+                            ]
+                        }
+                    },
                 },
             )
         if request.url.path.endswith("/myaccount/blocks_messages"):
@@ -118,13 +149,25 @@ def test_library_account_reads_sanitized_sections(isolated_env: Path) -> None:
     loans = summary["loans"]["loans"]
     assert loans[0]["loan_id"] == "L1"
     assert loans[0]["title"] == "Python 程式設計"
+    assert loans[0]["due_date"] == "2026-12-31"
+    assert loans[0]["loan_date"] == "2026-12-01"
+    assert loans[0]["location"] == "Main Library"
+    assert loans[0]["call_number"] == "QA76.73.P98"
     assert loans[0]["can_renew"] is True
     assert "patronId" not in loans[0]["details"]
     assert "PRIVATE_PATRON" not in json.dumps(summary, ensure_ascii=False)
 
     all_sections = client.get_account(section="all")
-    assert all_sections["requests"]["items"][0]["id"] == "R1"
+    req_item = all_sections["requests"]["items"][0]
+    assert req_item["id"] == "R1"
+    assert req_item["request_id"] == "R1"
+    assert req_item["pickup_location"] == "Taipa Library"
+    assert req_item["request_date"] == "2026-12-10"
+    assert req_item["expiry_date"] == "2026-12-25"
+    assert req_item["place_in_queue"] == 2
     assert all_sections["fines"]["total_fines"] == 12.5
+    assert all_sections["fines"]["items"][0]["fine_type"] == "OVERDUE"
+    assert all_sections["fines"]["items"][0]["fine_date"] == "2026-12-05"
     assert all_sections["blocks"]["items"][0]["message"] == "Account notice"
 
 
@@ -206,7 +249,8 @@ def test_library_cookie_merge_and_filter() -> None:
     by_domain = {c.domain: c.value for c in merged.cookies}
     assert by_domain["tronclass.cityu.edu.mo"] == "tc"
     assert by_domain[PRIMO_HOST] == "new"
-    assert by_domain[LIBRARY_CAS_HOST] == "cas-cookie"
+    # CAS login cookies are login-only and must not be persisted in session.enc.
+    assert LIBRARY_CAS_HOST not in by_domain
 
     filtered = filter_allowed_cdp_cookies(
         [

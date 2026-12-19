@@ -1,4 +1,4 @@
-"""Build sdist + wheel artifacts, generate SHA256SUMS.txt, and verify isolated wheel install."""
+"""Build sdist + wheel artifacts, verify version consistency, SHA256SUMS.txt, sdist/wheel installs, and MCP stdio handshake."""
 
 from __future__ import annotations
 
@@ -6,10 +6,12 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import venv
 from pathlib import Path
 
@@ -22,6 +24,40 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def verify_version_consistency(expected_tag: str = "") -> str:
+    pyproject_data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    pyproject_version = str(pyproject_data["project"]["version"]).strip()
+
+    init_text = (ROOT / "src" / "cityu_tronclass_mcp" / "__init__.py").read_text(encoding="utf-8")
+    init_match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', init_text)
+    if not init_match:
+        raise RuntimeError("Could not locate __version__ in src/cityu_tronclass_mcp/__init__.py")
+    init_version = init_match.group(1).strip()
+
+    compose_text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    compose_match = re.search(r"image:\s*cityu-tronclass-mcp:([^\s]+)", compose_text)
+    compose_version = compose_match.group(1).strip() if compose_match else ""
+
+    if not (pyproject_version == init_version == compose_version):
+        raise AssertionError(
+            "Version mismatch across repository files: "
+            f"pyproject.toml={pyproject_version!r}, __init__.py={init_version!r}, "
+            f"docker-compose.yml={compose_version!r}"
+        )
+
+    cleaned_tag = expected_tag.strip()
+    if cleaned_tag.startswith("refs/tags/"):
+        cleaned_tag = cleaned_tag[len("refs/tags/") :]
+    if cleaned_tag:
+        tag_version = cleaned_tag[1:] if cleaned_tag.startswith("v") else cleaned_tag
+        if tag_version != pyproject_version:
+            raise AssertionError(
+                f"Git tag {cleaned_tag!r} does not match package version {pyproject_version!r}"
+            )
+    print(f"Verified version consistency: {pyproject_version}")
+    return pyproject_version
 
 
 def build_artifacts(dist_dir: Path) -> list[Path]:
@@ -64,13 +100,76 @@ def verify_checksums(dist_dir: Path) -> None:
     print(f"Verified SHA256SUMS.txt in {dist_dir}")
 
 
-def verify_isolated_wheel_install(dist_dir: Path) -> None:
-    wheels = sorted(dist_dir.glob("*.whl"))
-    if not wheels:
-        raise FileNotFoundError(f"No .whl found in {dist_dir}")
-    wheel_path = wheels[0]
+def _read_jsonrpc_id(proc: subprocess.Popen[str], target_id: int) -> dict[str, object]:
+    assert proc.stdout is not None
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            stderr = proc.stderr.read() if proc.stderr is not None else ""
+            raise AssertionError(f"Unexpected EOF waiting for id={target_id}; stderr={stderr!r}")
+        line = line.strip()
+        if not line:
+            continue
+        payload = json.loads(line)
+        if isinstance(payload, dict) and payload.get("id") == target_id:
+            return payload
 
-    with tempfile.TemporaryDirectory(prefix="cityu-wheel-verify-") as tmp:
+
+def _verify_stdio_mcp_handshake(cli_exe: Path, env: dict[str, str]) -> None:
+    proc = subprocess.Popen(
+        [str(cli_exe), "serve", "--transport", "stdio"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        assert proc.stdin is not None
+        proc.stdin.write(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "build-release-verify", "version": "1.0"},
+                    },
+                }
+            )
+            + "\n"
+        )
+        proc.stdin.flush()
+        init_resp = _read_jsonrpc_id(proc, 1)
+        assert "result" in init_resp, f"Invalid initialize response: {init_resp!r}"
+
+        proc.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            + "\n"
+        )
+        proc.stdin.flush()
+        list_resp = _read_jsonrpc_id(proc, 2)
+        result_obj = list_resp.get("result")
+        assert isinstance(result_obj, dict), f"Missing tools/list result: {list_resp!r}"
+        tools = result_obj.get("tools", [])
+        assert isinstance(tools, list) and len(tools) == 60, f"Expected 60 MCP tools, got {len(tools)}"
+
+        proc.stdin.close()
+        proc.stdin = None
+        rc = proc.wait(timeout=15)
+        assert rc == 0, f"MCP stdio process exited with {rc}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def _verify_single_artifact_install(artifact_path: Path, *, run_handshake: bool) -> None:
+    with tempfile.TemporaryDirectory(prefix="cityu-pkg-verify-") as tmp:
         tmp_path = Path(tmp)
         venv_dir = tmp_path / "venv"
         mcp_home = tmp_path / "mcp_home"
@@ -82,7 +181,7 @@ def verify_isolated_wheel_install(dist_dir: Path) -> None:
         cli_exe = bin_dir / ("cityu-tronclass-mcp.exe" if sys.platform == "win32" else "cityu-tronclass-mcp")
         alias_exe = bin_dir / ("cityu-mcp.exe" if sys.platform == "win32" else "cityu-mcp")
 
-        subprocess.run([str(py_exe), "-m", "pip", "install", "--quiet", str(wheel_path)], check=True)
+        subprocess.run([str(py_exe), "-m", "pip", "install", "--quiet", str(artifact_path)], check=True)
 
         env = os.environ.copy()
         env["CITYU_TRONCLASS_MCP_HOME"] = str(mcp_home)
@@ -96,22 +195,47 @@ def verify_isolated_wheel_install(dist_dir: Path) -> None:
         doc_proc = subprocess.run(
             [str(cli_exe), "doctor"], capture_output=True, text=True, check=True, env=env
         )
+        skill_proc = subprocess.run(
+            [str(cli_exe), "skill", "export"], capture_output=True, text=True, check=True, env=env
+        )
 
         status_json = json.loads(status_proc.stdout)
         doc_json = json.loads(doc_proc.stdout)
         assert status_json["ok"] is True
         assert doc_json["ok"] is True
+        assert "name: cityu-tronclass" in skill_proc.stdout
         assert v1.stdout.strip()
         assert v2.stdout.strip()
-        print(f"Verified isolated wheel install: {v1.stdout.strip()} ({wheel_path.name})")
+        if run_handshake:
+            _verify_stdio_mcp_handshake(cli_exe, env)
+        print(f"Verified isolated install: {v1.stdout.strip()} ({artifact_path.name})")
+
+
+def verify_isolated_wheel_install(dist_dir: Path) -> None:
+    wheels = sorted(dist_dir.glob("*.whl"))
+    sdists = sorted(dist_dir.glob("*.tar.gz"))
+    if not wheels:
+        raise FileNotFoundError(f"No .whl found in {dist_dir}")
+    if not sdists:
+        raise FileNotFoundError(f"No .tar.gz sdist found in {dist_dir}")
+    _verify_single_artifact_install(wheels[0], run_handshake=True)
+    _verify_single_artifact_install(sdists[0], run_handshake=False)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build and verify CityU-Tronclass-MCP release artifacts.")
     parser.add_argument("--dist-dir", default=str(ROOT / "dist"))
+    parser.add_argument("--verify-version", action="store_true")
+    parser.add_argument("--expected-tag", default="")
     parser.add_argument("--verify-checksums", action="store_true")
     parser.add_argument("--verify-install", action="store_true")
+    parser.add_argument("--version-only", action="store_true")
     args = parser.parse_args(argv)
+
+    if args.verify_version or args.expected_tag or args.version_only:
+        verify_version_consistency(args.expected_tag)
+    if args.version_only:
+        return 0
 
     dist_dir = Path(args.dist_dir).resolve()
     artifacts = build_artifacts(dist_dir)

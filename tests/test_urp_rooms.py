@@ -38,6 +38,16 @@ def _seed_vault() -> SessionVault:
     return vault
 
 
+@pytest.fixture(autouse=True)
+def _freeze_room_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    fixed = datetime(2026, 12, 18, 8, 0, tzinfo=ZoneInfo("Asia/Macau"))
+    monkeypatch.setattr("cityu_tronclass_mcp.urp_rooms.macau_now", lambda: fixed)
+    monkeypatch.setattr("cityu_tronclass_mcp.urp_services.macau_now", lambda: fixed)
+
+
 TAIPA_CONFIG_HTML = """
 <html><body><script>
 var ngapp = angular.module("ngapp", ["ui.bootstrap"]);

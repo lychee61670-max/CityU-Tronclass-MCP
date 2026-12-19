@@ -360,6 +360,7 @@ def test_issue2_9_non_loopback_requires_tls_or_explicit_plaintext_opt_in(
         has_tls=False,
         trust_proxy=False,
         allow_insecure_http=True,
+        allowed_hosts=["mcp.example.com"],
     )
     assert "WARNING" in capsys.readouterr().err
 
@@ -370,11 +371,17 @@ def test_issue2_9_non_loopback_requires_tls_or_explicit_plaintext_opt_in(
         auth_token="remote-secret-token-1234",
         has_tls=False,
         trust_proxy=True,
+        allowed_hosts=["mcp.example.com"],
     )
     assert capsys.readouterr().err == ""
 
     http_server.build_authenticated_http_app(
-        srv, host="0.0.0.0", allow_remote=True, auth_token="remote-secret-token-1234", has_tls=True
+        srv,
+        host="0.0.0.0",
+        allow_remote=True,
+        auth_token="remote-secret-token-1234",
+        has_tls=True,
+        allowed_hosts=["mcp.example.com"],
     )
     assert capsys.readouterr().err == ""
 

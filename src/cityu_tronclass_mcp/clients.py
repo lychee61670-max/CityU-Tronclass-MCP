@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import tomllib
@@ -18,11 +19,18 @@ import tomlkit
 from .config import resolve_paths
 from .errors import AppError
 
-SUPPORTED_CLIENTS = ("claude-desktop", "cursor", "codex", "cherry-studio", "generic")
-AUTO_APPLY_CLIENTS = frozenset({"claude-desktop", "cursor", "codex"})
+SUPPORTED_CLIENTS = ("claude-desktop", "claude-code", "cursor", "codex", "cherry-studio", "generic")
+AUTO_APPLY_CLIENTS = frozenset({"claude-desktop", "claude-code", "cursor", "codex"})
+FOREIGN_RUNNERS = frozenset({"npx", "node", "bunx", "bun", "deno", "docker", "podman"})
 
 
 def _resolve_server_command() -> tuple[str, list[str]]:
+    exe_dir = Path(sys.executable).parent
+    names = ("cityu-tronclass-mcp.exe", "cityu-tronclass-mcp") if sys.platform == "win32" else ("cityu-tronclass-mcp",)
+    for name in names:
+        sibling = exe_dir / name
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return str(sibling), ["serve"]
     exe = shutil.which("cityu-tronclass-mcp")
     if exe:
         return exe, ["serve"]
@@ -76,6 +84,8 @@ def _client_config_path(client: str) -> Path | None:
         xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
         cfg_root = Path(xdg_cfg).expanduser() if xdg_cfg else (home / ".config")
         return cfg_root / "Claude" / "claude_desktop_config.json"
+    if client == "claude-code":
+        return home / ".claude.json"
     if client == "cursor":
         return home / ".cursor" / "mcp.json"
     if client == "codex":
@@ -96,36 +106,83 @@ def _merge_serve_args(new_args: list[str], existing_args: Any) -> list[str]:
     return list(new_args) + preserved
 
 
-def _atomic_write_text_with_backup(target: Path, content: str) -> Path | None:
-    """Create a timestamped `.bak` backup if `target` exists and atomically replace `target`."""
+def _ensure_compatible_existing_entry(existing_entry: Any, target: Path) -> None:
+    if existing_entry is None:
+        return
+    if not isinstance(existing_entry, dict):
+        raise AppError(
+            "client_config_conflict",
+            f"現有 `cityu-tronclass` 設定不是物件格式，為避免破壞自訂設定已中止寫入：{target}",
+        )
+    if "url" in existing_entry and "command" not in existing_entry:
+        raise AppError(
+            "client_config_conflict",
+            f"現有 `cityu-tronclass` 已設定為遠端 URL 模式，為避免覆蓋自訂設定已中止 `--apply`：{target}",
+        )
+    raw_cmd = str(existing_entry.get("command") or "").strip()
+    raw_args = existing_entry.get("args")
+    args_text = " ".join(str(a) for a in raw_args) if isinstance(raw_args, list) else ""
+    cmd_base = Path(raw_cmd).stem.lower() if raw_cmd else ""
+    combined = f"{raw_cmd} {args_text}".lower()
+    if cmd_base in FOREIGN_RUNNERS and "cityu" not in combined:
+        raise AppError(
+            "client_config_conflict",
+            f"現有 `cityu-tronclass` 指向非本程式命令（{raw_cmd}），為避免覆蓋衝突設定已中止 `--apply`。",
+        )
+
+
+def _atomic_write_text_with_backup(
+    target: Path,
+    content: str,
+    *,
+    client_name: str = "",
+) -> Path | None:
+    """Create a timestamped `.bak` backup if `target` exists and atomically update `target` (preserving symlinks)."""
+    is_link = target.is_symlink()
+    write_target = target.resolve(strict=False) if is_link else target
+    if write_target.exists() and write_target.is_dir():
+        raise AppError("invalid_client_config", f"目標設定路徑是目錄而非檔案：{write_target}")
+
+    write_target.parent.mkdir(parents=True, exist_ok=True)
     target.parent.mkdir(parents=True, exist_ok=True)
+    preserved_mode: int | None = None
+    if write_target.exists():
+        with contextlib.suppress(OSError):
+            preserved_mode = stat.S_IMODE(write_target.stat().st_mode)
+
     backup_path: Path | None = None
-    if target.exists():
+    if write_target.exists():
         backup_dir = resolve_paths().data_dir / "config-backups"
         backup_dir.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(OSError):
             os.chmod(backup_dir, 0o700)
         stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-        candidate = backup_dir / f"{target.name}.{stamp}.bak"
+        base_name = f"{client_name}-{target.name}" if client_name else target.name
+        candidate = backup_dir / f"{base_name}.{stamp}.bak"
         idx = 1
         while candidate.exists():
-            candidate = backup_dir / f"{target.name}.{stamp}.{idx}.bak"
+            candidate = backup_dir / f"{base_name}.{stamp}.{idx}.bak"
             idx += 1
         backup_path = candidate
-        shutil.copy2(target, backup_path)
+        shutil.copy2(write_target, backup_path)
         with contextlib.suppress(OSError):
             os.chmod(backup_path, 0o600)
 
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{write_target.name}.",
+        suffix=".tmp",
+        dir=str(write_target.parent),
+    )
     tmp_path = Path(tmp_name)
+    desired_mode = preserved_mode if (is_link and preserved_mode is not None) else (preserved_mode or 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
         with contextlib.suppress(OSError):
-            os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, target)
+            os.chmod(tmp_path, desired_mode)
+        os.replace(tmp_path, write_target)
         with contextlib.suppress(OSError):
-            os.chmod(target, 0o600)
+            os.chmod(write_target, desired_mode)
     except Exception:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
@@ -134,7 +191,8 @@ def _atomic_write_text_with_backup(target: Path, content: str) -> Path | None:
 
 
 def _apply_codex_toml(target: Path, command: str, args: list[str]) -> Path | None:
-    existing_text = target.read_text(encoding="utf-8") if target.exists() else ""
+    source_path = target.resolve(strict=False) if target.is_symlink() else target
+    existing_text = source_path.read_text(encoding="utf-8") if source_path.exists() else ""
     try:
         doc = tomlkit.parse(existing_text) if existing_text.strip() else tomlkit.document()
     except Exception as exc:
@@ -151,6 +209,7 @@ def _apply_codex_toml(target: Path, command: str, args: list[str]) -> Path | Non
         raise AppError("invalid_client_config", f"`mcp_servers` 欄位格式不正確：{target}")
 
     existing_entry = servers.get("cityu-tronclass")
+    _ensure_compatible_existing_entry(existing_entry, target)
     if isinstance(existing_entry, dict):
         merged_args = _merge_serve_args(args, existing_entry.get("args"))
         existing_entry["command"] = command
@@ -170,7 +229,7 @@ def _apply_codex_toml(target: Path, command: str, args: list[str]) -> Path | Non
     except tomllib.TOMLDecodeError as exc:
         raise AppError("invalid_client_config", f"產生的 Codex TOML 驗證失敗：{exc}") from exc
 
-    return _atomic_write_text_with_backup(target, updated)
+    return _atomic_write_text_with_backup(target, updated, client_name="codex")
 
 
 def connect_client(
@@ -213,8 +272,9 @@ def connect_client(
         return result
 
     existing: dict[str, Any] = {}
-    if target.exists():
-        raw_text = target.read_text(encoding="utf-8").strip()
+    source_path = target.resolve(strict=False) if target.is_symlink() else target
+    if source_path.exists():
+        raw_text = source_path.read_text(encoding="utf-8").strip()
         if raw_text:
             try:
                 loaded = json.loads(raw_text)
@@ -234,6 +294,7 @@ def connect_client(
         raise AppError("invalid_client_config", f"`mcpServers` 欄位格式不正確：{target}")
 
     existing_entry = servers.get("cityu-tronclass")
+    _ensure_compatible_existing_entry(existing_entry, target)
     new_entry = snippet["config"]["mcpServers"]["cityu-tronclass"]
     if isinstance(existing_entry, dict):
         merged_entry = {
@@ -247,8 +308,29 @@ def connect_client(
     existing["mcpServers"] = servers
 
     backup_path = _atomic_write_text_with_backup(
-        target, json.dumps(existing, indent=2, ensure_ascii=False) + "\n"
+        target,
+        json.dumps(existing, indent=2, ensure_ascii=False) + "\n",
+        client_name=client,
     )
     result["applied"] = True
     result["backup_path"] = str(backup_path) if backup_path else None
     return result
+
+
+def read_bundled_skill_markdown() -> str:
+    """Load the bundled `SKILL.md` guide from package resources or source checkout."""
+    import importlib.resources
+
+    with contextlib.suppress(Exception):
+        pkg_res = importlib.resources.files("cityu_tronclass_mcp").joinpath("resources/SKILL.md")
+        if pkg_res.is_file():
+            return pkg_res.read_text(encoding="utf-8")
+
+    repo_fallback = Path(__file__).resolve().parents[2] / "skills" / "cityu-tronclass" / "SKILL.md"
+    if repo_fallback.is_file():
+        return repo_fallback.read_text(encoding="utf-8")
+
+    raise AppError(
+        "skill_not_found",
+        "找不到內建的 SKILL.md 資源檔案。",
+    )

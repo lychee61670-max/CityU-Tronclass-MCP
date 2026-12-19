@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -11,11 +13,12 @@ import sys
 import traceback
 from collections.abc import Iterable
 from functools import wraps
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import Field
 
 from . import __version__
 from . import library_public as _library
@@ -38,6 +41,14 @@ from .library_account import LibraryAccountClient
 from .materials import list_course_files as fetch_course_files
 from .materials import require_downloadable_upload
 from .tronclass import TronClassClient
+from .urp_rooms import (
+    format_minutes,
+    normalize_purpose,
+    normalize_room_identifier,
+    parse_booking_date,
+    parse_time_to_minutes,
+    resolve_room_campus,
+)
 from .urp_services import UrpServicesClient
 from .urp_timetable import TimetableSession, UrpTimetableClient
 from .vault import SessionVault
@@ -156,6 +167,28 @@ def build_server(
     lib_acct = library_account or LibraryAccountClient(session_vault)
     confirmations = ConfirmationStore()
 
+    def _session_identity_digest(*domains: str) -> str:
+        try:
+            record = session_vault.load()
+        except Exception:
+            record = None
+        if record is None:
+            return "anonymous"
+        allowed = {d.lower() for d in domains if d}
+        entries = sorted(
+            f"{c.domain.lstrip('.').lower()}:{c.name}:{hashlib.sha256(c.value.encode('utf-8')).hexdigest()}"
+            for c in record.cookies
+            if c.name
+            and c.value
+            and (not allowed or c.domain.lstrip(".").lower() in allowed)
+        )
+        raw = json.dumps(
+            {"account_hint": record.account_hint, "cookies": entries},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
     def _booking_fingerprint(
         campus: str,
         date: str,
@@ -164,25 +197,46 @@ def build_server(
         room_id: str,
         purpose: str,
     ) -> str:
+        resolved_campus = resolve_room_campus(campus)
+        booking_day = parse_booking_date(date)
+        start_min = parse_time_to_minutes(start_time)
+        end_min = parse_time_to_minutes(end_time)
         return json.dumps(
             {
-                "campus": campus.strip().lower(),
-                "date": date.strip(),
-                "start_time": start_time.strip(),
-                "end_time": end_time.strip(),
-                "room_id": room_id.strip().upper(),
-                "purpose": purpose.strip(),
+                "session": _session_identity_digest("urp.cityu.edu.mo", "tronclass.cityu.edu.mo"),
+                "campus": resolved_campus.key,
+                "date": booking_day.isoformat(),
+                "start_time": format_minutes(start_min),
+                "end_time": format_minutes(end_min),
+                "room_id": normalize_room_identifier(room_id),
+                "purpose": normalize_purpose(purpose),
             },
             ensure_ascii=False,
             sort_keys=True,
         )
 
-    def _renewal_fingerprint(loan_id: str, renew_all: bool) -> str:
+    def _renewal_fingerprint(
+        loan_id: str,
+        renew_all: bool,
+        target_loan_ids: Iterable[str] | None = None,
+    ) -> str:
+        cleaned_id = loan_id.strip()
+        targets = (
+            sorted(str(item).strip() for item in target_loan_ids if str(item).strip())
+            if renew_all
+            else ([cleaned_id] if cleaned_id else [])
+        )
         return json.dumps(
-            {"loan_id": loan_id.strip(), "renew_all": bool(renew_all)},
+            {
+                "session": _session_identity_digest("cityumo.primo.exlibrisgroup.com"),
+                "loan_id": cleaned_id,
+                "renew_all": bool(renew_all),
+                "target_loan_ids": targets,
+            },
             ensure_ascii=False,
             sort_keys=True,
         )
+
     download_broker = DownloadLinkBroker(
         session_vault,
         http_client=client_http,
@@ -192,11 +246,19 @@ def build_server(
         allow_local_server=allow_local_download_server,
     )
 
+    @contextlib.asynccontextmanager
+    async def _server_lifespan(_app: MCPServer):
+        try:
+            yield {}
+        finally:
+            download_broker.close()
+
     server = MCPServer(
         name="cityu-tronclass-mcp",
         title="CityU-Tronclass-MCP",
         version=__version__,
         instructions=SERVER_INSTRUCTIONS,
+        lifespan=_server_lifespan,
         log_level="ERROR",
     )
     register_download_broker(server, download_broker)
@@ -210,6 +272,7 @@ def build_server(
         read: bool = True,
         world: bool = False,
         destructive: bool = False,
+        idempotent: bool | None = None,
         auth_required: bool | None = True,
     ):
         def decorate(fn):
@@ -239,12 +302,12 @@ def build_server(
                     ).to_result()
                     return _to_call_result(err, is_error=True)
 
-            wrapped.__annotations__ = {**getattr(fn, "__annotations__", {}), "return": CallToolResult}
             return server.tool(
+                structured_output=False,
                 annotations=ToolAnnotations(
                     readOnlyHint=read,
                     destructiveHint=destructive,
-                    idempotentHint=read,
+                    idempotentHint=read if idempotent is None else idempotent,
                     openWorldHint=world,
                 ),
             )(wrapped)
@@ -287,10 +350,22 @@ def build_server(
 
     @tool(read=True, world=True, auth_required=False)
     def read_academic_calendar(
-        academic_year: str = "",
-        track: str = "regular",
-        max_pages: int = 6,
-        refresh: bool = False,
+        academic_year: Annotated[
+            str,
+            Field(description="學年字串（如 '2026-2027'）；留空則自動選取最新學年"),
+        ] = "",
+        track: Annotated[
+            Literal["regular", "evening_4_term"],
+            Field(description="校曆類別：regular（全日制）或 evening_4_term（夜間四學期制）"),
+        ] = "regular",
+        max_pages: Annotated[
+            int,
+            Field(ge=1, le=30, description="最多提取的 PDF 頁數"),
+        ] = 6,
+        refresh: Annotated[
+            bool,
+            Field(description="是否略過本機快取並重新從官網下載 PDF"),
+        ] = False,
     ) -> dict[str, Any]:
         """下載並提取澳門城市大學官方校曆 PDF 文字（免登入）。track 可選 regular 或 evening_4_term。"""
         return read_calendar_pdf(
@@ -307,29 +382,44 @@ def build_server(
         return tc.list_semesters()
 
     @tool(read=True, world=True)
-    def list_courses(status: str = "ongoing", semester_id: int = 0) -> dict[str, Any]:
+    def list_courses(
+        status: Annotated[
+            Literal["ongoing", "finished", "all"],
+            Field(description="課程狀態篩選：ongoing（進行中）、finished（已結束）或 all（全部）"),
+        ] = "ongoing",
+        semester_id: Annotated[
+            int,
+            Field(ge=0, description="TronClass 學期 ID；0 代表不限學期"),
+        ] = 0,
+    ) -> dict[str, Any]:
         """列出我的 TronClass 課程。status 可選 ongoing、finished 或 all；semester_id>0 時篩選指定學期。"""
         return tc.list_courses(status=status, semester_id=semester_id)
 
     @tool(read=True, world=True)
-    def get_course_modules(course_id: int) -> dict[str, Any]:
+    def get_course_modules(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+    ) -> dict[str, Any]:
         """取得指定課程的章節模組結構（需先登入）。"""
         return tc.get_course_modules(course_id)
 
     @tool(read=True, world=True)
-    def list_course_materials(course_id: int) -> dict[str, Any]:
+    def list_course_materials(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+    ) -> dict[str, Any]:
         """列出指定課程的課件、教材與學習活動（需先登入）。"""
         return tc.list_course_materials(course_id)
 
     @tool(read=True, world=True)
-    def list_course_files(course_id: int) -> dict[str, Any]:
+    def list_course_files(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+    ) -> dict[str, Any]:
         """列出課程附件位置與下載權限（含章節/活動路徑、upload_id、檔名、course_url、allow_download）。"""
         return fetch_course_files(tc, course_id)
 
-    @tool(read=True, world=True)
+    @tool(read=True, world=True, idempotent=False)
     def get_course_file_download_link(
-        upload_id: int,
-        course_id: int,
+        upload_id: Annotated[int, Field(ge=1, description="課件附件 upload_id（由 list_course_files 取得）")],
+        course_id: Annotated[int, Field(ge=1, description="附件所屬的 TronClass 課程 ID")],
     ) -> dict[str, Any]:
         """為指定課件建立短時一次性的 Agent 下載連結；MCP 先校驗課程歸屬與 allow_download。"""
         listing = fetch_course_files(tc, course_id)
@@ -369,17 +459,31 @@ def build_server(
         return tc.list_todos()
 
     @tool(read=True, world=True)
-    def list_course_assignments(course_id: int, page: int = 1, page_size: int = 50) -> dict[str, Any]:
+    def list_course_assignments(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+        page: Annotated[int, Field(ge=1, description="頁碼（從 1 開始）")] = 1,
+        page_size: Annotated[int, Field(ge=1, le=100, description="每頁回傳筆數上限")] = 50,
+    ) -> dict[str, Any]:
         """列出指定課程的作業清單（需先登入）。"""
         return tc.list_course_assignments(course_id, page=page, page_size=page_size)
 
     @tool(read=True, world=True)
-    def get_assignment_detail(course_id: int, activity_id: int) -> dict[str, Any]:
+    def get_assignment_detail(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+        activity_id: Annotated[int, Field(ge=1, description="作業活動 activity_id")],
+    ) -> dict[str, Any]:
         """取得指定作業的詳細說明、附件與繳交狀態（需先登入）。"""
         return tc.get_assignment_detail(course_id, activity_id)
 
     @tool(read=True, world=True)
-    def list_announcements(course_id: int = 0, page: int = 1, page_size: int = 20) -> dict[str, Any]:
+    def list_announcements(
+        course_id: Annotated[
+            int,
+            Field(ge=0, description="課程 ID；0 查詢全校機構公告，>0 查詢指定課程公告"),
+        ] = 0,
+        page: Annotated[int, Field(ge=1, description="頁碼（從 1 開始）")] = 1,
+        page_size: Annotated[int, Field(ge=1, le=100, description="每頁回傳筆數上限")] = 20,
+    ) -> dict[str, Any]:
         """列出公告：course_id=0 查詢全校機構公告，course_id>0 查詢指定課程公告（需先登入）。"""
         return tc.list_announcements(course_id=course_id, page=page, page_size=page_size)
 
@@ -389,37 +493,47 @@ def build_server(
         return tc.list_notifications()
 
     @tool(read=True, world=True)
-    def list_course_grades(course_id: int) -> dict[str, Any]:
+    def list_course_grades(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+    ) -> dict[str, Any]:
         """查詢指定課程在 TronClass 內的測驗/成績紀錄（需先登入）。"""
         return tc.list_course_grades(course_id)
 
     @tool(read=True, world=True)
-    def list_course_exams(course_id: int) -> dict[str, Any]:
+    def list_course_exams(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+    ) -> dict[str, Any]:
         """查詢指定課程在 TronClass 內的考試清單（需先登入）。"""
         return tc.list_course_exams(course_id)
 
     @tool(read=True, world=True)
-    def get_course_detail(course_id: int) -> dict[str, Any]:
+    def get_course_detail(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+    ) -> dict[str, Any]:
         """查詢指定 TronClass 課程的詳細資訊與課程大綱（需先登入）。"""
         return tc.get_course(course_id)
 
     @tool(read=True, world=True)
-    def list_course_instructors(course_id: int) -> dict[str, Any]:
+    def list_course_instructors(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+    ) -> dict[str, Any]:
         """查詢指定 TronClass 課程的授課教師清單（自動脫敏手機等 PII，需先登入）。"""
         return tc.list_course_instructors(course_id)
 
     @tool(read=True, world=True)
-    def list_course_discussions(course_id: int) -> dict[str, Any]:
+    def list_course_discussions(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+    ) -> dict[str, Any]:
         """列出指定 TronClass 課程的討論區版塊分類（需先登入）。"""
         return tc.list_course_discussions(course_id)
 
     @tool(read=True, world=True)
     def list_discussion_topics(
-        course_id: int,
-        category_id: int,
-        page: int = 1,
-        page_size: int = 20,
-        keyword: str = "",
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+        category_id: Annotated[int, Field(ge=1, description="討論區版塊分類 category_id")],
+        page: Annotated[int, Field(ge=1, description="頁碼（從 1 開始）")] = 1,
+        page_size: Annotated[int, Field(ge=1, le=100, description="每頁回傳帖子數上限")] = 20,
+        keyword: Annotated[str, Field(description="討論主題標題搜尋關鍵字")] = "",
     ) -> dict[str, Any]:
         """列出指定 TronClass 討論區分類下的帖子摘要（需先登入，已脫敏）。"""
         return tc.list_discussion_topics(
@@ -431,12 +545,17 @@ def build_server(
         )
 
     @tool(read=True, world=True)
-    def get_discussion_topic(topic_id: int, limit: int = 100) -> dict[str, Any]:
+    def get_discussion_topic(
+        topic_id: Annotated[int, Field(ge=1, description="討論帖子 topic_id")],
+        limit: Annotated[int, Field(ge=1, le=200, description="最多回傳的回覆筆數")] = 100,
+    ) -> dict[str, Any]:
         """讀取指定 TronClass 討論主題、回覆與留言（需先登入，外部內容僅供參考）。"""
         return tc.get_discussion_topic(topic_id, limit=limit)
 
     @tool(read=True, world=True)
-    def list_course_classrooms(course_id: int) -> dict[str, Any]:
+    def list_course_classrooms(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+    ) -> dict[str, Any]:
         """列出指定 TronClass 課程的線下課堂清單（需先登入）。"""
         return tc.list_course_classrooms(course_id)
 
@@ -446,21 +565,29 @@ def build_server(
         return tc.list_active_rollcalls()
 
     @tool(read=True, world=True)
-    def get_course_attendance(course_id: int, include_records: bool = True) -> dict[str, Any]:
+    def get_course_attendance(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+        include_records: Annotated[bool, Field(description="是否附上每節課的詳細點名紀錄")] = True,
+    ) -> dict[str, Any]:
         """查詢指定課程的 TronClass 原生出席率、計入與未計入點名次數、缺勤與補計規則，並可附上每節出席紀錄（需先登入）。attendance_rate 是出席率；grade_weight_percentage 才是佔課程成績比重。"""
         return tc.get_course_attendance(course_id, include_records=include_records)
 
     @tool(read=True, world=True)
-    def get_course_learning_analytics(course_id: int) -> dict[str, Any]:
+    def get_course_learning_analytics(
+        course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
+    ) -> dict[str, Any]:
         """查詢指定課程的 TronClass 學習分析摘要（學習進度、班級平均、作業／教材／點名等指標，需先登入）。"""
         return tc.get_course_learning_analytics(course_id)
 
     @tool(read=True, world=True, auth_required=False)
     def search_library_catalog(
-        query: str,
-        scope: str = "all",
-        limit: int = 10,
-        offset: int = 0,
+        query: Annotated[str, Field(description="館藏搜尋關鍵字（書名、作者、ISBN 或主題）")],
+        scope: Annotated[
+            Literal["all", "books", "journals", "multimedia", "articles"],
+            Field(description="檢索範圍：all、books、journals、multimedia 或 articles"),
+        ] = "all",
+        limit: Annotated[int, Field(ge=1, le=50, description="回傳結果筆數上限")] = 10,
+        offset: Annotated[int, Field(ge=0, description="分頁起始偏移量")] = 0,
     ) -> dict[str, Any]:
         """免登入搜尋澳門城市大學圖書館（Primo VE）館藏、圖書索書號、期刊與電子資源。scope 可選 all / books / journals / multimedia / articles。"""
         return _library.search_library_catalog(query, scope=scope, limit=limit, offset=offset)
@@ -471,61 +598,102 @@ def build_server(
         return _library.get_library_hours()
 
     @tool(read=True, world=True, auth_required=False)
-    def list_library_announcements(limit: int = 10) -> dict[str, Any]:
+    def list_library_announcements(
+        limit: Annotated[int, Field(ge=1, le=50, description="回傳最新圖書館公告筆數上限")] = 10,
+    ) -> dict[str, Any]:
         """免登入列出澳門城市大學圖書館最新通知公告（含公眾假期閉館與考試週延長開館）。"""
         return _library.list_library_announcements(limit=limit)
 
     @tool(read=True, world=True, auth_required=False)
-    def read_library_announcement(announcement_id: int) -> dict[str, Any]:
+    def read_library_announcement(
+        announcement_id: Annotated[int, Field(ge=1, description="圖書館公告編號 announcement_id")],
+    ) -> dict[str, Any]:
         """免登入讀取指定編號的圖書館通知公告正文與閉館日期表。"""
         return _library.read_library_announcement(announcement_id)
 
     @tool(read=True, world=True)
-    def get_library_account(section: str = "summary", loan_type: str = "active") -> dict[str, Any]:
+    def get_library_account(
+        section: Annotated[
+            Literal["summary", "loans", "requests", "fines", "blocks", "all"],
+            Field(description="查詢區段：summary、loans、requests、fines、blocks 或 all"),
+        ] = "summary",
+        loan_type: Annotated[
+            Literal["active", "history"],
+            Field(description="借閱類型：active（目前借閱）或 history（歷史借閱）"),
+        ] = "active",
+    ) -> dict[str, Any]:
         """查詢 CityU 圖書館 Primo VE 個人帳戶（借閱、預約、罰款、帳戶計數與限制訊息）。section 可選 summary／loans／requests／fines／blocks／all；loan_type 可選 active／history；需先執行 login-library。"""
         return lib_acct.get_account(section=section, loan_type=loan_type)
 
-    @tool(read=True, world=True)
-    def preview_library_renewal(loan_id: str = "", renew_all: bool = False) -> dict[str, Any]:
+    @tool(read=True, world=True, idempotent=False)
+    def preview_library_renewal(
+        loan_id: Annotated[str, Field(description="要預覽續借的單筆借閱編號 loan_id（與 renew_all 二選一）")] = "",
+        renew_all: Annotated[bool, Field(description="是否預覽續借目前全部可續借館藏")] = False,
+    ) -> dict[str, Any]:
         """預覽續借一筆（loan_id）或全部可續借館藏（renew_all=true）的內容並取得一次性確認令牌；不會提交續借。"""
         preview = lib_acct.renew_loans(loan_id=loan_id, renew_all=renew_all, submit=False)
+        target_ids = [
+            str(item.get("loan_id") or "")
+            for item in (preview.get("loans") or [])
+            if isinstance(item, dict)
+        ]
         token_info = confirmations.issue(
             "renew_library_loans",
-            _renewal_fingerprint(loan_id, renew_all),
+            _renewal_fingerprint(loan_id, renew_all, target_ids),
         )
         return {**preview, **token_info}
 
     @tool(read=False, world=True, destructive=True)
     def renew_library_loans(
-        loan_id: str = "",
-        renew_all: bool = False,
-        confirmation_token: str = "",
+        loan_id: Annotated[str, Field(description="要續借的單筆借閱編號 loan_id（與預覽一致）")] = "",
+        renew_all: Annotated[bool, Field(description="是否續借全部可續借館藏（與預覽一致）")] = False,
+        confirmation_token: Annotated[
+            str,
+            Field(description="由 preview_library_renewal 簽發並經使用者明確確認的一次性確認令牌"),
+        ] = "",
     ) -> dict[str, Any]:
         """續借 CityU 圖書館個人帳戶的一筆借閱（loan_id）或全部可續借項目（renew_all=true）。必須先呼叫 preview_library_renewal 並取得 confirmation_token；僅在用戶明確要求時提交；提交不自動重試。"""
+        if not str(confirmation_token or "").strip():
+            confirmations.consume("", "renew_library_loans", "")
+        target_ids: list[str] | None = None
+        if renew_all:
+            current_preview = lib_acct.renew_loans(loan_id=loan_id, renew_all=True, submit=False)
+            target_ids = [
+                str(item.get("loan_id") or "")
+                for item in (current_preview.get("loans") or [])
+                if isinstance(item, dict)
+            ]
         confirmations.consume(
             confirmation_token,
             "renew_library_loans",
-            _renewal_fingerprint(loan_id, renew_all),
+            _renewal_fingerprint(loan_id, renew_all, target_ids),
         )
         return lib_acct.renew_loans(loan_id=loan_id, renew_all=renew_all)
 
     @tool(read=True, world=True, auth_required=False)
     def list_registry_notices(
-        keyword: str = "",
-        language: str = "zh",
-        page: int = 1,
-        page_size: int = 10,
+        keyword: Annotated[str, Field(description="教務處公告搜尋關鍵字")] = "",
+        language: Annotated[
+            Literal["zh", "en", "all"],
+            Field(description="公告語言：zh（中文）、en（英文）或 all（全部）"),
+        ] = "zh",
+        page: Annotated[int, Field(ge=1, description="頁碼（從 1 開始）")] = 1,
+        page_size: Annotated[int, Field(ge=1, le=50, description="每頁回傳筆數上限")] = 10,
     ) -> dict[str, Any]:
         """免登入查詢澳門城市大學教務處（Registry）最新公告，如選科指引、電子證書通知等。language 可選 zh / en / all。"""
         return _registry.list_registry_notices(keyword=keyword, language=language, page=page, page_size=page_size)
 
     @tool(read=True, world=True, auth_required=False)
-    def get_registry_notice_detail(post_id: int) -> dict[str, Any]:
+    def get_registry_notice_detail(
+        post_id: Annotated[int, Field(ge=1, description="教務處公告編號 post_id")],
+    ) -> dict[str, Any]:
         """免登入讀取教務處指定公告的正文內容與附件連結。"""
         return _registry.get_registry_notice_detail(post_id)
 
     @tool(read=True, world=True, auth_required=False)
-    def list_registry_forms(keyword: str = "") -> dict[str, Any]:
+    def list_registry_forms(
+        keyword: Annotated[str, Field(description="表格名稱搜尋關鍵字（如『緩考』、『在學證明』）")] = "",
+    ) -> dict[str, Any]:
         """免登入列出澳門城市大學教務處官方申請表格（如緩考、成績覆核、休學、在學證明申請表等）。"""
         return _registry.list_registry_forms(keyword=keyword)
 
@@ -536,15 +704,21 @@ def build_server(
 
     @tool(read=True, world=True)
     def get_my_timetable(
-        academic_year: str = "",
-        semester: str = "",
-        week_number: int = 0,
-        scope: str = "week",
-        start_date: str = "",
-        end_date: str = "",
-        merge_gap_minutes: int = 0,
-        sessions_offset: int = 0,
-        sessions_limit: int = 100,
+        academic_year: Annotated[str, Field(description="學年（如 '2026'）；留空使用目前學年")] = "",
+        semester: Annotated[str, Field(description="學期代碼（'1'／'10:10' 或 '2'／'10:20'）；留空使用目前學期")] = "",
+        week_number: Annotated[int, Field(ge=0, le=30, description="指定教學週次；0 代表依 scope 自動判斷")] = 0,
+        scope: Annotated[
+            Literal["week", "semester"],
+            Field(description="查詢範圍：week（單週）或 semester（整學期）"),
+        ] = "week",
+        start_date: Annotated[str, Field(description="起始日期篩選（YYYY-MM-DD，可跨週掃描）")] = "",
+        end_date: Annotated[str, Field(description="結束日期篩選（YYYY-MM-DD，可跨週掃描）")] = "",
+        merge_gap_minutes: Annotated[
+            int,
+            Field(ge=0, le=120, description="合併同課相鄰節次的最大間隔分鐘數（0 代表不合併）"),
+        ] = 0,
+        sessions_offset: Annotated[int, Field(ge=0, description="課表節次分頁偏移量")] = 0,
+        sessions_limit: Annotated[int, Field(ge=1, le=500, description="單次最多回傳的課表節次數")] = 100,
     ) -> dict[str, Any]:
         """讀取個人真實課表（預設本週；查特定月份可傳 start_date/end_date 減少抓取週數，整學期用 scope='semester' 搭配分頁）。"""
         return urp.fetch_semester_timetable(
@@ -561,14 +735,17 @@ def build_server(
 
     @tool(read=False, world=True, destructive=True)
     def export_my_timetable_to_ics(
-        academic_year: str = "",
-        semester: str = "",
-        merge_gap_minutes: int = 15,
-        reminder_minutes: int = 15,
-        calendar_name: str = "",
-        output_path: str = "",
-        overwrite: bool = False,
-        include_content: bool = False,
+        academic_year: Annotated[str, Field(description="學年（如 '2026'）；留空使用目前學年")] = "",
+        semester: Annotated[str, Field(description="學期代碼（'1' 或 '2'）；留空使用目前學期")] = "",
+        merge_gap_minutes: Annotated[int, Field(ge=0, le=120, description="合併相鄰課節的最大間隔分鐘數")] = 15,
+        reminder_minutes: Annotated[int, Field(ge=0, le=10080, description="課前提醒分鐘數（0 代表不加提醒）")] = 15,
+        calendar_name: Annotated[str, Field(description="自訂行事曆名稱；留空自動依學年學期命名")] = "",
+        output_path: Annotated[
+            str,
+            Field(description="輸出 .ics 路徑（僅允許 ~/Downloads 或 CITYU_TRONCLASS_MCP_EXPORT_DIR 內）"),
+        ] = "",
+        overwrite: Annotated[bool, Field(description="若目標 .ics 已存在是否允許覆寫")] = False,
+        include_content: Annotated[bool, Field(description="寫入檔案後是否仍在回應中附上完整 .ics 文字")] = False,
     ) -> dict[str, Any]:
         """一鍵從學校 URP 系統讀取整學期個人課表並生成 RFC 5545 .ics 行事曆檔（僅限寫入下載目錄或 CITYU_TRONCLASS_MCP_EXPORT_DIR）。"""
         resolved_target = None
@@ -632,11 +809,14 @@ def build_server(
 
     @tool(read=True, world=True)
     def search_teacher_tutoring(
-        keyword: str = "",
-        scope: str = "my_teachers",
-        department_id: str = "",
-        monday_date: str = "",
-        friday_date: str = "",
+        keyword: Annotated[str, Field(description="教師姓名或編號搜尋關鍵字")] = "",
+        scope: Annotated[
+            Literal["my_teachers", "all_teachers"],
+            Field(description="搜尋範圍：my_teachers（本學期修課教師）或 all_teachers（全校教師）"),
+        ] = "my_teachers",
+        department_id: Annotated[str, Field(description="學院／系所代碼篩選")] = "",
+        monday_date: Annotated[str, Field(description="查詢週星期一日期（DD/MM/YYYY）；留空為本週")] = "",
+        friday_date: Annotated[str, Field(description="查詢週星期五日期（DD/MM/YYYY）；留空為本週")] = "",
     ) -> dict[str, Any]:
         """查詢 URP 教師輔導時間（Office Hours）。scope 可選 my_teachers（修課教師）或 all_teachers（全校教師）。"""
         return urp_svc.search_teacher_tutoring(
@@ -653,7 +833,10 @@ def build_server(
         return urp_svc.get_study_map()
 
     @tool(read=True, world=True)
-    def get_tuition_bills(academic_year: str = "", semester: str = "") -> dict[str, Any]:
+    def get_tuition_bills(
+        academic_year: Annotated[str, Field(description="學年（如 '2026'）；留空查詢預設學年")] = "",
+        semester: Annotated[str, Field(description="學期代碼（'1' 或 '2'）；留空查詢預設學期")] = "",
+    ) -> dict[str, Any]:
         """唯讀查詢 URP 繳費專區帳單項目與繳費狀態（絕不提交表單或上傳檔案，需瀏覽器 SSO 會話）。"""
         return urp_svc.get_tuition_bills(academic_year=academic_year, semester=semester)
 
@@ -674,11 +857,11 @@ def build_server(
 
     @tool(read=True, world=True)
     def search_thesis_base(
-        query: str = "",
-        faculty: str = "",
-        subject: str = "",
-        limit: int = 20,
-        offset: int = 0,
+        query: Annotated[str, Field(description="論文關鍵字查詢（優先建議使用 faculty 或 subject 分類瀏覽）")] = "",
+        faculty: Annotated[str, Field(description="學院分類名稱（由 list_thesis_categories 取得）")] = "",
+        subject: Annotated[str, Field(description="學科分類名稱（由 list_thesis_categories 取得）")] = "",
+        limit: Annotated[int, Field(ge=1, le=50, description="回傳論文筆數上限")] = 20,
+        offset: Annotated[int, Field(ge=0, description="分頁偏移量")] = 0,
     ) -> dict[str, Any]:
         """查詢 URP 論文庫：優先使用 faculty／subject 瀏覽學院與學科論文；query 關鍵字查詢取決於 URP 端點，若校方回傳錯誤會回傳 thesis_search_failed。"""
         return urp_svc.search_thesis_base(
@@ -690,7 +873,9 @@ def build_server(
         )
 
     @tool(read=True, world=True)
-    def get_thesis_detail(thesis_id: int) -> dict[str, Any]:
+    def get_thesis_detail(
+        thesis_id: Annotated[int, Field(ge=1, description="論文庫編號 thesis_id")],
+    ) -> dict[str, Any]:
         """讀取 URP 論文庫指定論文的題目、作者、指導教授、摘要與電子全文狀態。"""
         return urp_svc.get_thesis_detail(thesis_id)
 
@@ -699,10 +884,18 @@ def build_server(
         """查詢 URP 畢業文件下載資格與可下載文件類型（如畢業成績單、電子畢業證書）。"""
         return urp_svc.get_graduation_documents()
 
-    @tool(read=True, world=True)
-    def get_graduation_document_download_link(document: str) -> dict[str, Any]:
-        """為符合畢業資格的學生取得指定畢業文件的短時下載連結；僅在用戶明確要求下載時使用。"""
-        return urp_svc.get_graduation_document_download_link(document)
+    @tool(read=True, world=True, idempotent=False)
+    def get_graduation_document_download_link(
+        document: Annotated[
+            str,
+            Field(description="畢業文件代碼或名稱（由 get_graduation_documents 取得）"),
+        ],
+    ) -> dict[str, Any]:
+        """為符合畢業資格的學生取得指定畢業文件的短時一次性本地下載連結；僅在用戶明確要求下載時使用。"""
+        return urp_svc.get_graduation_document_download_link(
+            document,
+            download_broker=download_broker,
+        )
 
     @tool(read=True, world=True)
     def get_teaching_evaluations() -> dict[str, Any]:
@@ -711,10 +904,13 @@ def build_server(
 
     @tool(read=True, world=True)
     def get_seminar_room_availability(
-        campus: str,
-        date: str,
-        start_time: str = "",
-        end_time: str = "",
+        campus: Annotated[
+            str,
+            Field(description="研討室校區：taipa（氹仔校區）或 golden_dragon（金龍校區）"),
+        ],
+        date: Annotated[str, Field(description="查詢日期（YYYY-MM-DD）")],
+        start_time: Annotated[str, Field(description="可選起始時間（24 小時制 HH:MM，需與 end_time 同時提供）")] = "",
+        end_time: Annotated[str, Field(description="可選結束時間（24 小時制 HH:MM，需與 start_time 同時提供）")] = "",
     ) -> dict[str, Any]:
         """查詢指定校區研討室（taipa 氹仔／golden_dragon 金龍）的可用房間與空閒時段；提供 start_time/end_time（HH:MM）可查指定時段可用房間（需 URP 登入）。"""
         return urp_svc.get_seminar_room_availability(
@@ -724,14 +920,20 @@ def build_server(
             end_time=end_time,
         )
 
-    @tool(read=True, world=True)
+    @tool(read=True, world=True, idempotent=False)
     def preview_seminar_room_booking(
-        campus: str,
-        date: str,
-        start_time: str,
-        end_time: str,
-        room_id: str,
-        purpose: str = "自習",
+        campus: Annotated[
+            str,
+            Field(description="研討室校區：taipa（氹仔）或 golden_dragon（金龍）"),
+        ],
+        date: Annotated[str, Field(description="預約日期（YYYY-MM-DD）")],
+        start_time: Annotated[str, Field(description="開始時間（HH:MM，10 分鐘步長）")],
+        end_time: Annotated[str, Field(description="結束時間（HH:MM，10 分鐘步長，時長 30–180 分鐘）")],
+        room_id: Annotated[str, Field(description="研討室房間編號（如 HLG101 或 GDCF2026）")],
+        purpose: Annotated[
+            str,
+            Field(description="借用用途：自習、會議或其他（亦支援 study／meeting／other）"),
+        ] = "自習",
     ) -> dict[str, Any]:
         """預覽研討室借用申請（核對即時可用狀態與表單內容）並取得一次性確認令牌；不會提交申請。"""
         preview = urp_svc.book_seminar_room(
@@ -751,15 +953,26 @@ def build_server(
 
     @tool(read=False, world=True, destructive=True)
     def book_seminar_room(
-        campus: str,
-        date: str,
-        start_time: str,
-        end_time: str,
-        room_id: str,
-        purpose: str = "自習",
-        confirmation_token: str = "",
+        campus: Annotated[
+            str,
+            Field(description="研討室校區：taipa（氹仔）或 golden_dragon（金龍）"),
+        ],
+        date: Annotated[str, Field(description="預約日期（YYYY-MM-DD）")],
+        start_time: Annotated[str, Field(description="開始時間（HH:MM，10 分鐘步長）")],
+        end_time: Annotated[str, Field(description="結束時間（HH:MM，10 分鐘步長，時長 30–180 分鐘）")],
+        room_id: Annotated[str, Field(description="研討室房間編號（如 HLG101 或 GDCF2026）")],
+        purpose: Annotated[
+            str,
+            Field(description="借用用途：自習、會議或其他（亦支援 study／meeting／other）"),
+        ] = "自習",
+        confirmation_token: Annotated[
+            str,
+            Field(description="由 preview_seminar_room_booking 簽發並經使用者明確確認的一次性確認令牌"),
+        ] = "",
     ) -> dict[str, Any]:
         """向 URP 服務申請提交指定校區研討室預約（taipa 氹仔／golden_dragon 金龍；purpose：自習／會議／其他）。必須先呼叫 preview_seminar_room_booking 並取得 confirmation_token；僅在用戶明確要求時提交；提交後仍需學校審批。"""
+        if not str(confirmation_token or "").strip():
+            confirmations.consume("", "book_seminar_room", "")
         confirmations.consume(
             confirmation_token,
             "book_seminar_room",
@@ -780,7 +993,9 @@ def build_server(
         return urp_svc.list_service_application_templates()
 
     @tool(read=True, world=True)
-    def get_service_application_template(template_id: int) -> dict[str, Any]:
+    def get_service_application_template(
+        template_id: Annotated[int, Field(ge=1, description="服務申請表單範本編號 template_id")],
+    ) -> dict[str, Any]:
         """檢視指定 URP 服務申請表單的欄位定義與選項（不返回申請人個資；需 URP 登入）。"""
         return urp_svc.get_service_application_template(template_id)
 
@@ -791,11 +1006,14 @@ def build_server(
 
     @tool(read=False, world=True, destructive=True)
     def export_todos_to_ics(
-        output_path: str = "",
-        reminder_minutes: int = 60,
-        calendar_name: str = "CityU Macau 作業 DDL",
-        overwrite: bool = False,
-        include_content: bool = False,
+        output_path: Annotated[
+            str,
+            Field(description="輸出 .ics 路徑（僅允許 ~/Downloads 或 CITYU_TRONCLASS_MCP_EXPORT_DIR 內）"),
+        ] = "",
+        reminder_minutes: Annotated[int, Field(ge=0, le=10080, description="截止前提醒分鐘數（0 代表不加提醒）")] = 60,
+        calendar_name: Annotated[str, Field(description="行事曆顯示名稱")] = "CityU Macau 作業 DDL",
+        overwrite: Annotated[bool, Field(description="若目標 .ics 已存在是否允許覆寫")] = False,
+        include_content: Annotated[bool, Field(description="寫入檔案後是否仍在回應中附上完整 .ics 文字")] = False,
     ) -> dict[str, Any]:
         """從 TronClass 待辦清單生成作業 DDL 的 RFC 5545 .ics 行事曆檔案（僅限寫入下載目錄或 CITYU_TRONCLASS_MCP_EXPORT_DIR）。"""
         resolved_target = None
@@ -831,14 +1049,26 @@ def build_server(
 
     @tool(read=False, world=False, destructive=True, auth_required=False)
     def export_timetable_to_ics(
-        meetings: list[CourseMeeting],
-        semester_start_date: str,
-        exclude_dates: list[str] | None = None,
-        reminder_minutes: int = 15,
-        calendar_name: str = "CityU Macau 課表",
-        output_path: str = "",
-        overwrite: bool = False,
-        include_content: bool = False,
+        meetings: Annotated[
+            list[CourseMeeting],
+            Field(description="結構化課程上課時段清單（最多 100 筆）"),
+        ],
+        semester_start_date: Annotated[
+            str,
+            Field(description="學期第 1 週起始日期（YYYY-MM-DD，支援週一或週日起始校曆）"),
+        ],
+        exclude_dates: Annotated[
+            list[str] | None,
+            Field(description="需跳過的公眾假期或停課日期清單（YYYY-MM-DD）"),
+        ] = None,
+        reminder_minutes: Annotated[int, Field(ge=0, le=10080, description="課前提醒分鐘數（0 代表不加提醒）")] = 15,
+        calendar_name: Annotated[str, Field(description="行事曆顯示名稱")] = "CityU Macau 課表",
+        output_path: Annotated[
+            str,
+            Field(description="輸出 .ics 路徑（僅允許 ~/Downloads 或 CITYU_TRONCLASS_MCP_EXPORT_DIR 內）"),
+        ] = "",
+        overwrite: Annotated[bool, Field(description="若目標 .ics 已存在是否允許覆寫")] = False,
+        include_content: Annotated[bool, Field(description="寫入檔案後是否仍在回應中附上完整 .ics 文字")] = False,
     ) -> dict[str, Any]:
         """將結構化課程上課時段依學期第 1 週日期展開並生成 RFC 5545 .ics 行事曆檔（僅限寫入下載目錄或 CITYU_TRONCLASS_MCP_EXPORT_DIR）。"""
         resolved_target = None

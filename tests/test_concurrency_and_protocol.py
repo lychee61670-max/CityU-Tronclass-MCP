@@ -74,13 +74,17 @@ def test_rate_limiter_concurrency_and_tls_context(monkeypatch) -> None:
     assert ctx.check_hostname is True
 
     # Simulate truststore failure in stripped container environments -> OpenSSL default fallback
-    monkeypatch.setattr(
-        "cityu_tronclass_mcp.config.truststore.SSLContext",
-        lambda *_a, **_k: (_ for _ in ()).throw(OSError("no OS store")),
-    )
-    fallback_ctx = build_ssl_context()
-    assert isinstance(fallback_ctx, ssl.SSLContext)
-    assert fallback_ctx.verify_mode == ssl.CERT_REQUIRED
+    build_ssl_context.cache_clear()
+    try:
+        monkeypatch.setattr(
+            "cityu_tronclass_mcp.config.truststore.SSLContext",
+            lambda *_a, **_k: (_ for _ in ()).throw(OSError("no OS store")),
+        )
+        fallback_ctx = build_ssl_context()
+        assert type(fallback_ctx) is ssl.SSLContext
+        assert fallback_ctx.verify_mode == ssl.CERT_REQUIRED
+    finally:
+        build_ssl_context.cache_clear()
 
 
 def test_loopback_detection_and_streamable_http_protocol(isolated_env: Path) -> None:

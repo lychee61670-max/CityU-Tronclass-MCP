@@ -1,0 +1,651 @@
+"""URP seminar room availability queries and single-shot booking workflow client."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, date, datetime
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import httpx
+from bs4 import BeautifulSoup
+
+from . import urp_rooms as _urp_rooms
+from .config import URP_HOST
+from .errors import AppError
+from .urp_base import UrpBaseClient
+from .urp_rooms import (
+    WEEKDAY_LABELS,
+    RoomBookingConfig,
+    RoomCampus,
+    build_room_availability,
+    build_room_booking_payload,
+    build_venue_string,
+    extract_booking_error_message,
+    extract_booking_html_error_message,
+    format_minutes,
+    normalize_purpose,
+    normalize_room_identifier,
+    parse_booking_date,
+    parse_room_booking_config,
+    parse_room_workflow_form,
+    parse_single_day_room_timetable,
+    parse_time_to_minutes,
+    parse_workflow_room_templates,
+    resolve_room_campus,
+    rooms_for_campus,
+    subtract_intervals,
+)
+from .urp_timetable import extract_aspnet_form_state
+from .urp_workflows import WORKFLOW_LIST_URL, WORKFLOW_MY_URL, WORKFLOW_NEW_URL
+
+ROOM_CONFIG_URL = f"https://{URP_HOST}/RoomManagement/Reports/Room/customizedroomrental"
+ROOM_TIMETABLE_URL = f"https://{URP_HOST}/RoomManagement/WebPage/RoomListForForm.aspx?id=DiscussionRoom"
+ROOM_AVAILABLE_URL = f"https://{URP_HOST}/RoomManagement/Reports/Room/GetAvailableRoom"
+
+
+class UrpRoomBookingMixin(UrpBaseClient):
+    """Seminar room availability and preview/booking submission methods."""
+
+    def _fetch_room_config(self, client: httpx.Client, campus: RoomCampus) -> RoomBookingConfig:
+        resp = self._follow_urp_url(client, f"{ROOM_CONFIG_URL}?category={campus.category}")
+        return parse_room_booking_config(resp.text, campus)
+
+    def _fetch_room_timetable(self, client: httpx.Client, day: date) -> list[dict[str, Any]]:
+        page = self._follow_urp_url(client, ROOM_TIMETABLE_URL)
+        soup = BeautifulSoup(page.text, "html.parser")
+        form_data = extract_aspnet_form_state(soup)
+        form_data["ctl00$ContentPlaceHolder1$Date$txtDate"] = day.strftime("%d/%m/%Y")
+        form_data["ctl00$ContentPlaceHolder1$ucBuildSelector$DDLBuliding"] = "SR"
+        form_data["ctl00$ContentPlaceHolder1$btnSubmit"] = "查詢"
+        page_url = str(page.url)
+        try:
+            resp = self._request_post(
+                client,
+                page_url,
+                data=form_data,
+                headers={
+                    "Referer": page_url,
+                    "Origin": f"https://{URP_HOST}",
+                },
+            )
+        except httpx.HTTPError as exc:
+            raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
+        if 300 <= resp.status_code < 400:
+            location = resp.headers.get("location", "")
+            if not location:
+                raise AppError("urp_fetch_failed", f"讀取研討室時刻表失敗（HTTP {resp.status_code}）。")
+            next_url = urljoin(page_url, location)
+            if "/login" in urlparse(next_url).path.lower():
+                raise AppError(
+                    "needs_browser_sso",
+                    "URP 會話已進入登入流程，無法讀取研討室時刻表。",
+                    hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
+                )
+            resp = self._follow_urp_url(client, next_url)
+        if resp.status_code >= 400:
+            raise AppError("urp_fetch_failed", f"讀取研討室時刻表失敗（HTTP {resp.status_code}）。")
+        return parse_single_day_room_timetable(resp.text)
+
+    def get_seminar_room_availability(
+        self,
+        campus: str,
+        date: str,
+        start_time: str = "",
+        end_time: str = "",
+    ) -> dict[str, Any]:
+        """List campuses' seminar rooms, busy/free slots, and availability for a requested slot."""
+        campus_info = resolve_room_campus(campus)
+        day = parse_booking_date(date)
+
+        start_raw = str(start_time or "").strip()
+        end_raw = str(end_time or "").strip()
+        if bool(start_raw) != bool(end_raw):
+            raise AppError(
+                "invalid_time_range",
+                "請同時提供 start_time 與 end_time，或兩者都留空。",
+            )
+        requested_start = parse_time_to_minutes(start_raw) if start_raw else None
+        requested_end = parse_time_to_minutes(end_raw) if end_raw else None
+        if requested_start is not None and requested_end is not None and requested_end <= requested_start:
+            raise AppError("invalid_time_range", "結束時間必須晚於開始時間。")
+
+        with self._session_client() as client:
+            config = self._fetch_room_config(client, campus_info)
+            in_window = config.is_in_booking_window(day)
+            open_windows = config.open_windows_for(day)
+            weekday = day.isoweekday()
+            base_result: dict[str, Any] = {
+                "ok": True,
+                "fetched_at": datetime.now(UTC).isoformat(),
+                "campus": campus_info.key,
+                "campus_label": campus_info.label,
+                "floor_name": config.floor_name,
+                "category": campus_info.category,
+                "date": day.isoformat(),
+                "weekday": weekday,
+                "weekday_label": WEEKDAY_LABELS.get(weekday, ""),
+                "in_booking_window": in_window,
+                "booking_window": {
+                    "start_date": config.booking_start.isoformat(),
+                    "end_date": config.booking_end.isoformat(),
+                },
+                "open": bool(open_windows),
+                "open_windows": [
+                    {"start": format_minutes(start), "end": format_minutes(end)}
+                    for start, end in open_windows
+                ],
+                "reservation_rules": {
+                    "min_duration_minutes": config.min_duration_minutes,
+                    "max_duration_minutes": config.max_duration_minutes,
+                    "time_step_minutes": 10,
+                    "rent_once_in_same_day_room_ids": list(config.rent_once_room_ids),
+                },
+                "requested_slot": None,
+                "available_rooms": None,
+                "rooms": [],
+            }
+            if not in_window:
+                base_result["message"] = (
+                    f"所選日期不在目前可預約範圍（{config.booking_start.isoformat()} 至 "
+                    f"{config.booking_end.isoformat()}）。"
+                )
+                return base_result
+            if not open_windows:
+                base_result["message"] = "該校區研討室當日不開放預約。"
+                return base_result
+
+            parsed_rooms = self._fetch_room_timetable(client, day)
+
+        now_dt = _urp_rooms.macau_now()
+        current_minutes = now_dt.hour * 60 + now_dt.minute if day == now_dt.date() else None
+        slot_valid_for_rules = True
+        slot_message = ""
+        requested_slot_info: dict[str, Any] | None = None
+        if requested_start is not None and requested_end is not None:
+            duration = requested_end - requested_start
+            if current_minutes is not None and requested_start < ((current_minutes + 9) // 10) * 10:
+                slot_valid_for_rules = False
+                slot_message = "所選時段已過去，請選擇目前時間之後的 10 分鐘步長時段。"
+            elif not any(
+                open_start <= requested_start and requested_end <= open_end
+                for open_start, open_end in open_windows
+            ):
+                slot_valid_for_rules = False
+                open_text = "、".join(
+                    f"{format_minutes(start)}-{format_minutes(end)}"
+                    for start, end in open_windows
+                )
+                slot_message = f"所選時段不在開放預約時段內（{open_text}）。"
+            elif duration < config.min_duration_minutes or duration > config.max_duration_minutes:
+                slot_valid_for_rules = False
+                slot_message = (
+                    f"單筆租借時長需介於 {config.min_duration_minutes}～"
+                    f"{config.max_duration_minutes} 分鐘（目前為 {duration} 分鐘）。"
+                )
+
+            requested_slot_info = {
+                "start": format_minutes(requested_start),
+                "end": format_minutes(requested_end),
+                "duration_minutes": duration,
+                "bookable_within_rules": slot_valid_for_rules,
+            }
+
+        availability = build_room_availability(
+            config,
+            day,
+            parsed_rooms,
+            requested_start=requested_start if slot_valid_for_rules else None,
+            requested_end=requested_end if slot_valid_for_rules else None,
+            current_minutes=current_minutes,
+        )
+        base_result.update(availability)
+        if requested_slot_info is not None:
+            if not slot_valid_for_rules:
+                base_result["requested_slot"] = requested_slot_info
+                base_result["available_rooms"] = []
+                base_result["message"] = slot_message
+            else:
+                base_result["requested_slot"] = requested_slot_info
+                available_count = len(base_result.get("available_rooms") or [])
+                base_result["message"] = (
+                    f"該時段有 {available_count} 間可用研討室。"
+                    if available_count
+                    else "該時段暫無可用研討室。"
+                )
+        else:
+            base_result["message"] = "已列出當日各研討室可預約的空閒時段。"
+        return base_result
+
+    def book_seminar_room(
+        self,
+        campus: str,
+        date: str,
+        start_time: str,
+        end_time: str,
+        room_id: str,
+        purpose: str = "自習",
+        *,
+        submit: bool = True,
+    ) -> dict[str, Any]:
+        """Submit a seminar room booking through URP `服務申請` (explicit user request only)."""
+        campus_info = resolve_room_campus(campus)
+        day = parse_booking_date(date)
+        start_minutes = parse_time_to_minutes(start_time)
+        end_minutes = parse_time_to_minutes(end_time)
+        if end_minutes <= start_minutes:
+            raise AppError("invalid_time_range", "結束時間必須晚於開始時間。")
+        if start_minutes % 10 != 0 or end_minutes % 10 != 0:
+            raise AppError(
+                "invalid_time_range",
+                "研討室預約時間必須以 10 分鐘為步長（例如 10:00、10:10）。",
+            )
+        now_dt = _urp_rooms.macau_now()
+        if day == now_dt.date():
+            now_minutes = now_dt.hour * 60 + now_dt.minute
+            if start_minutes < ((now_minutes + 9) // 10) * 10:
+                raise AppError(
+                    "past_time_slot",
+                    "無法預約當日已經過去的時段。",
+                    hint="請選擇目前澳門時間之後的可預約時段。",
+                )
+        purpose_value = normalize_purpose(purpose)
+        normalized_room_id = normalize_room_identifier(room_id)
+        if not normalized_room_id:
+            raise AppError("invalid_room", "請提供要預約的研討室房間編號。")
+
+        with self._session_client() as client:
+            config = self._fetch_room_config(client, campus_info)
+            if not config.is_in_booking_window(day):
+                raise AppError(
+                    "date_not_bookable",
+                    f"所選日期不在目前可預約範圍（{config.booking_start.isoformat()} 至 "
+                    f"{config.booking_end.isoformat()}）。",
+                )
+            open_windows = config.open_windows_for(day)
+            if not open_windows:
+                raise AppError("date_not_bookable", "該校區研討室當日不開放預約。")
+            duration = end_minutes - start_minutes
+            if duration < config.min_duration_minutes or duration > config.max_duration_minutes:
+                raise AppError(
+                    "invalid_time_range",
+                    f"單筆租借時長需介於 {config.min_duration_minutes}～"
+                    f"{config.max_duration_minutes} 分鐘（目前為 {duration} 分鐘）。",
+                )
+            if not any(
+                open_start <= start_minutes and end_minutes <= open_end
+                for open_start, open_end in open_windows
+            ):
+                open_text = "、".join(
+                    f"{format_minutes(start)}-{format_minutes(end)}"
+                    for start, end in open_windows
+                )
+                raise AppError(
+                    "outside_open_hours",
+                    f"所選時段不在開放預約時段內（{open_text}）。",
+                )
+
+            parsed_rooms = self._fetch_room_timetable(client, day)
+            campus_rooms = rooms_for_campus(parsed_rooms, campus_info)
+            matched_room = next(
+                (
+                    room
+                    for room in campus_rooms
+                    if normalize_room_identifier(str(room.get("room_id") or "")) == normalized_room_id
+                ),
+                None,
+            )
+            if matched_room is None:
+                raise AppError(
+                    "room_not_found",
+                    f"在 {campus_info.label} 找不到房間：{room_id}",
+                    hint="請先呼叫 get_seminar_room_availability 查詢可用房間與空閒時段。",
+                )
+            free_intervals = subtract_intervals(
+                open_windows,
+                list(matched_room.get("busy_intervals") or []),
+            )
+            if not any(
+                start <= start_minutes and end_minutes <= end
+                for start, end in free_intervals
+            ):
+                free_text = "、".join(
+                    f"{format_minutes(start)}-{format_minutes(end)}"
+                    for start, end in free_intervals
+                    if end - start >= config.min_duration_minutes
+                )
+                raise AppError(
+                    "room_unavailable",
+                    f"{matched_room.get('room_name')} 在 {day.isoformat()} "
+                    f"{format_minutes(start_minutes)}-{format_minutes(end_minutes)} 已不可預約"
+                    + (f"；當日其餘空閒時段：{free_text}。" if free_text else "。"),
+                )
+
+            params = [
+                ("StartHours", f"{start_minutes // 60:02d}"),
+                ("StartMinutes", f"{start_minutes % 60:02d}"),
+                ("EndHours", f"{end_minutes // 60:02d}"),
+                ("EndMinutes", f"{end_minutes % 60:02d}"),
+                ("StartDate", f"{day.isoformat()}T00:00:00.000"),
+                ("EndDate", f"{day.isoformat()}T00:00:00.000"),
+                ("UseClass", "00"),
+                ("ActuFunction", "21"),
+                ("BuildingId", "SR"),
+                ("LevelId", campus_info.level_id),
+                ("DaysOfWeek", str(day.isoweekday() % 7)),
+                ("RoomLimitIds", ""),
+            ]
+            try:
+                avail_resp = self._request_get(client, ROOM_AVAILABLE_URL, params=params)
+            except httpx.HTTPError as exc:
+                raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
+            if 300 <= avail_resp.status_code < 400:
+                location = avail_resp.headers.get("location", "")
+                if not location:
+                    raise AppError(
+                        "urp_fetch_failed",
+                        f"確認研討室即時可用狀態失敗（HTTP {avail_resp.status_code}）。",
+                    )
+                next_url = urljoin(ROOM_AVAILABLE_URL, location)
+                if "/login" in urlparse(next_url).path.lower():
+                    raise AppError(
+                        "needs_browser_sso",
+                        "URP 會話已進入登入流程，無法確認研討室狀態。",
+                        hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
+                    )
+                avail_resp = self._follow_urp_url(client, next_url)
+            if avail_resp.status_code >= 400:
+                raise AppError(
+                    "urp_fetch_failed",
+                    f"確認研討室即時可用狀態失敗（HTTP {avail_resp.status_code}）。",
+                )
+            try:
+                avail_payload = avail_resp.json()
+            except ValueError as exc:
+                raise AppError("urp_parse_error", "URP 回傳的研討室可用狀態格式異常。") from exc
+            if not isinstance(avail_payload, list):
+                raise AppError("unexpected_upstream_schema", "URP 研討室可用狀態缺少陣列。")
+            api_room = next(
+                (
+                    item
+                    for item in avail_payload
+                    if isinstance(item, dict)
+                    and normalize_room_identifier(str(item.get("RoomId") or ""))
+                    == normalized_room_id
+                ),
+                None,
+            )
+            if api_room is None:
+                raise AppError(
+                    "room_unavailable",
+                    f"{matched_room.get('room_name')} 在指定時段已不可預約（可能剛被他人預約）。",
+                    hint="請重新呼叫 get_seminar_room_availability 查詢最新空閒時段。",
+                )
+            api_room_id = str(api_room.get("RoomId") or "").strip()
+            api_room_name = str(api_room.get("RoomName") or matched_room.get("room_name") or "").strip()
+            if not api_room_id or not api_room_name:
+                raise AppError("unexpected_upstream_schema", "URP 回傳的研討室資料不完整。")
+            venue = build_venue_string(
+                config,
+                day,
+                start_minutes,
+                end_minutes,
+                api_room_id,
+                api_room_name,
+            )
+
+            list_resp = self._follow_urp_url(client, WORKFLOW_LIST_URL)
+            templates = parse_workflow_room_templates(list_resp.text)
+            template_id = templates.get(campus_info.key) or campus_info.template_id
+            form_url = f"{WORKFLOW_NEW_URL}?templateId={template_id}"
+            form_resp = self._follow_urp_url(client, form_url)
+            form_info = parse_room_workflow_form(form_resp.text)
+            if str(form_info.get("metadata_id") or "") != str(template_id):
+                raise AppError(
+                    "urp_template_mismatch",
+                    "URP 研討室借用表單版本與預期不一致，已中止提交。",
+                )
+            payload = build_room_booking_payload(
+                form_info,
+                campus=campus_info,
+                venue=venue,
+                purpose=purpose_value,
+            )
+            capacity = api_room.get("MaxCapacity")
+            try:
+                capacity_value = int(capacity) if capacity is not None else matched_room.get("capacity")
+            except (TypeError, ValueError):
+                capacity_value = matched_room.get("capacity")
+            if not submit:
+                return {
+                    "ok": True,
+                    "status": "preview",
+                    "message": (
+                        "已核對研討室即時可用狀態與表單內容，尚未提交；"
+                        "請向使用者確認後再提供確認令牌提交。"
+                    ),
+                    "campus": campus_info.key,
+                    "campus_label": campus_info.label,
+                    "floor_name": config.floor_name,
+                    "date": day.isoformat(),
+                    "weekday_label": WEEKDAY_LABELS.get(day.isoweekday(), ""),
+                    "start_time": format_minutes(start_minutes),
+                    "end_time": format_minutes(end_minutes),
+                    "duration_minutes": end_minutes - start_minutes,
+                    "room_id": api_room_id,
+                    "room_name": api_room_name,
+                    "capacity": capacity_value,
+                    "purpose": purpose_value,
+                    "venue_description": venue,
+                    "approval_required": True,
+                    "submitted": False,
+                }
+
+            headers = {
+                "Accept": "application/json, text/plain, */*",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": form_url,
+                "Origin": f"https://{URP_HOST}",
+            }
+            try:
+                post_resp = self._request_post_once(
+                    client,
+                    WORKFLOW_NEW_URL,
+                    data=payload,
+                    headers=headers,
+                )
+            except httpx.ConnectError as exc:
+                raise AppError(
+                    "network_error",
+                    "連線至 URP 失敗，未能提交研討室預約申請。",
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise AppError(
+                    "booking_result_unknown",
+                    "提交研討室預約申請時連線中斷，無法確認學校是否已收到申請。",
+                    hint="請先到 URP「我發起的申請」檢查，確認未提交後再重試。",
+                ) from exc
+
+        status = post_resp.status_code
+        if 300 <= status < 400:
+            location = post_resp.headers.get("location", "")
+            next_url = urljoin(WORKFLOW_NEW_URL, location) if location else ""
+            parsed_next = urlparse(next_url)
+            if not location:
+                raise AppError("urp_booking_failed", f"URP 回傳未預期的重導向（HTTP {status}）。")
+            if (parsed_next.hostname or "").lower() != URP_HOST or "/login" in parsed_next.path.lower():
+                raise AppError(
+                    "needs_browser_sso",
+                    "URP 會話已進入登入流程，無法提交預約申請。",
+                    hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
+                )
+            if "/urp/ican/workflow/my" not in parsed_next.path:
+                raise AppError(
+                    "urp_booking_failed",
+                    f"URP 回傳未預期的重導向（HTTP {status}）。",
+                )
+        elif not (200 <= status < 300):
+            if status in (401, 403):
+                raise AppError(
+                    "needs_browser_sso",
+                    "URP 拒絕提交預約申請，會話可能已過期或權限不足。",
+                    hint="請先執行 `cityu-tronclass-mcp login-browser` 重新登入，再檢查 URP 權限。",
+                )
+            message = extract_booking_error_message(
+                post_resp.text,
+                form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
+                redact_values=(
+                    form_info.get("create_for_no"),
+                    form_info.get("create_for_id"),
+                    form_info.get("title"),
+                ),
+            )
+            raise AppError(
+                "urp_booking_failed",
+                "URP 拒絕研討室預約申請"
+                + (f"：{message}" if message else f"（HTTP {status}）。"),
+                hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
+            )
+        else:
+            body_text = post_resp.text.strip()
+            content_type = (post_resp.headers.get("content-type") or "").lower()
+            redact_vals = (
+                form_info.get("create_for_no"),
+                form_info.get("create_for_id"),
+                form_info.get("title"),
+            )
+            if self._looks_like_login_response(post_resp):
+                raise AppError(
+                    "needs_browser_sso",
+                    "URP 回傳登入頁面，未能確認預約申請已提交。",
+                    hint="請先執行 `cityu-tronclass-mcp login-browser` 重新登入，並檢查 URP「我發起的申請」。",
+                )
+            parsed_body: Any = None
+            json_valid = False
+            if body_text:
+                try:
+                    parsed_body = json.loads(body_text)
+                    json_valid = True
+                except ValueError:
+                    parsed_body = None
+
+            if json_valid and isinstance(parsed_body, dict):
+                failed_flag = any(
+                    parsed_body.get(key) is False
+                    for key in (
+                        "ok",
+                        "Ok",
+                        "OK",
+                        "success",
+                        "Success",
+                        "isSuccess",
+                        "IsSuccess",
+                        "result",
+                        "Result",
+                    )
+                )
+                status_text = str(
+                    parsed_body.get("status")
+                    or parsed_body.get("Status")
+                    or parsed_body.get("result")
+                    or parsed_body.get("Result")
+                    or ""
+                ).strip().lower()
+                error_present = bool(
+                    parsed_body.get("error")
+                    or parsed_body.get("Error")
+                    or parsed_body.get("errors")
+                    or parsed_body.get("Errors")
+                    or parsed_body.get("errorMessage")
+                    or parsed_body.get("ErrorMessage")
+                    or status_text in {"error", "failed", "fail", "false", "rejected", "denied"}
+                )
+                if failed_flag or error_present:
+                    message = extract_booking_error_message(
+                        body_text,
+                        form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
+                        redact_values=redact_vals,
+                    )
+                    raise AppError(
+                        "urp_booking_failed",
+                        "URP 拒絕研討室預約申請"
+                        + (f"：{message}" if message else "（伺服器回傳失敗狀態）。"),
+                        hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
+                    )
+            elif json_valid and not isinstance(parsed_body, dict):
+                if parsed_body is False:
+                    raise AppError(
+                        "urp_booking_failed",
+                        "URP 拒絕研討室預約申請（伺服器回傳 false）。",
+                        hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
+                    )
+                if parsed_body is not True:
+                    msg = extract_booking_error_message(body_text, redact_values=redact_vals)
+                    raise AppError(
+                        "booking_result_unknown",
+                        "URP 回傳非預期的回應格式，無法確認預約申請是否已建立"
+                        + (f"：{msg}" if msg else "。"),
+                        hint="切勿自動重試；請先呼叫 list_my_service_applications 或到 URP「我發起的申請」檢查是否已產生新單號。",
+                    )
+            else:
+                lowered = body_text.lower()
+                if "<html" in lowered or "<!doctype" in lowered or "<script" in lowered:
+                    if 'name="password"' in lowered or "/login" in lowered:
+                        raise AppError(
+                            "needs_browser_sso",
+                            "URP 回傳登入頁面，未能確認預約申請已提交。",
+                            hint="請先執行 `cityu-tronclass-mcp login-browser` 重新登入，並檢查 URP「我發起的申請」。",
+                        )
+                    html_err = extract_booking_html_error_message(body_text, redact_values=redact_vals)
+                    if html_err or "error" in lowered:
+                        raise AppError(
+                            "urp_booking_failed",
+                            "URP 回傳拒絕或錯誤頁面，預約申請未成功"
+                            + (f"：{html_err}" if html_err else "。"),
+                            hint="請先到 URP「我發起的申請」檢查，確認未提交後再重試。",
+                        )
+                if body_text or "application/json" not in content_type:
+                    confirmed_via_list = False
+                    try:
+                        with self._session_client() as verify_client:
+                            my_resp = self._follow_urp_url(verify_client, WORKFLOW_MY_URL)
+                            if (
+                                my_resp.status_code == 200
+                                and "研討室" in my_resp.text
+                                and api_room_id in my_resp.text
+                            ):
+                                confirmed_via_list = True
+                    except Exception:
+                        confirmed_via_list = False
+                    if not confirmed_via_list:
+                        raise AppError(
+                            "booking_result_unknown",
+                            "URP 回傳未識別的 HTTP 200 內容，無法正向確認預約申請是否已建立。",
+                            hint="切勿自動重試；請先呼叫 list_my_service_applications 或到 URP「我發起的申請」確認是否已有新申請紀錄。",
+                        )
+
+        return {
+            "ok": True,
+            "status": "submitted",
+            "message": (
+                "已向 URP 提交研討室借用申請；仍需圖書館審批，"
+                "請到 URP「我發起的申請」查看結果。"
+            ),
+            "campus": campus_info.key,
+            "campus_label": campus_info.label,
+            "floor_name": config.floor_name,
+            "date": day.isoformat(),
+            "weekday_label": WEEKDAY_LABELS.get(day.isoweekday(), ""),
+            "start_time": format_minutes(start_minutes),
+            "end_time": format_minutes(end_minutes),
+            "duration_minutes": end_minutes - start_minutes,
+            "room_id": api_room_id,
+            "room_name": api_room_name,
+            "capacity": capacity_value,
+            "purpose": purpose_value,
+            "venue_description": venue,
+            "approval_required": True,
+            "submitted": True,
+            "submitted_at": datetime.now(UTC).isoformat(),
+        }

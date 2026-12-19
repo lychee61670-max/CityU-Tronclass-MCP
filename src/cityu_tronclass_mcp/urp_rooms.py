@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup
 from .config import DEFAULT_TIMEZONE
 from .errors import AppError
 from .privacy import html_to_plain_text, scrub_sensitive_fields
+from .urp_base import extract_js_json_value
 
 
 @dataclass(frozen=True)
@@ -103,8 +104,12 @@ ROOM_CODE_RE = re.compile(r"^([A-Za-z]{1,5}\d{3,5}[A-Za-z]?)\s*(.*)$")
 COMPACT_TIME_RANGE_RE = re.compile(r"(?<!\d)(\d{3,4})\s*[-–~]\s*(\d{3,4})(?!\d)")
 
 
+def macau_now() -> datetime:
+    return datetime.now(ZoneInfo(DEFAULT_TIMEZONE))
+
+
 def macau_today() -> date:
-    return datetime.now(ZoneInfo(DEFAULT_TIMEZONE)).date()
+    return macau_now().date()
 
 
 def resolve_room_campus(value: str) -> RoomCampus:
@@ -180,29 +185,11 @@ def normalize_purpose(value: str) -> str:
 
 
 def _extract_js_json(text: str, variable: str) -> Any:
-    match = re.search(
-        rf"\$scope\.{re.escape(variable)}\s*=\s*([^\n;]+);",
-        text,
-    )
-    if not match:
-        return None
-    try:
-        return json.loads(match.group(1).strip())
-    except ValueError:
-        return None
+    return extract_js_json_value(text, rf"\$scope\.{re.escape(variable)}\s*=\s*")
 
 
 def _extract_named_js_json(text: str, variable: str) -> Any:
-    match = re.search(
-        rf"(?:const|var|let)\s+{re.escape(variable)}\s*=\s*([^\n;]+);",
-        text,
-    )
-    if not match:
-        return None
-    try:
-        return json.loads(match.group(1).strip())
-    except ValueError:
-        return None
+    return extract_js_json_value(text, rf"(?:const|var|let)\s+{re.escape(variable)}\s*=\s*")
 
 
 def _eval_small_int_expr(expr: str) -> int:
@@ -506,9 +493,16 @@ def build_room_availability(
     *,
     requested_start: int | None = None,
     requested_end: int | None = None,
+    current_minutes: int | None = None,
 ) -> dict[str, Any]:
     """Build room list with free/busy slots for one campus and date."""
     open_windows = config.open_windows_for(day)
+    past_block: list[tuple[int, int]] = []
+    if current_minutes is not None and current_minutes > 0:
+        cutoff = min(1440, ((current_minutes + 9) // 10) * 10)
+        if cutoff > 0:
+            past_block = [(0, cutoff)]
+    effective_open_windows = subtract_intervals(open_windows, past_block) if past_block else open_windows
     requested_slot = None
     if requested_start is not None and requested_end is not None:
         requested_slot = {
@@ -521,7 +515,7 @@ def build_room_availability(
     available_rooms: list[dict[str, Any]] = []
     for room in rooms_for_campus(parsed_rooms, config.campus):
         busy = list(room.get("busy_intervals") or [])
-        free_all = subtract_intervals(open_windows, busy)
+        free_all = subtract_intervals(effective_open_windows, busy)
         free_bookable = [
             slot
             for slot in free_all
@@ -815,9 +809,53 @@ def extract_booking_error_message(
                 message = html_to_plain_text(str(value), max_chars=300)
                 parts.append(f"{field_name}：{message}")
             return _redact_known_values("；".join(parts)[:600], redact_values)
-        for key in ("message", "Message", "error", "title"):
+        for key in ("message", "Message", "error", "Error", "errorMessage", "ErrorMessage", "title"):
             value = payload.get(key)
             if isinstance(value, str) and value.strip():
                 cleaned = html_to_plain_text(scrub_sensitive_fields(value), max_chars=400)
                 return _redact_known_values(cleaned, redact_values)
+    return ""
+
+
+def extract_booking_html_error_message(
+    html: str,
+    *,
+    redact_values: Any = (),
+) -> str:
+    """Extract visible validation/rejection messages from an HTML error response."""
+    if not html or "<" not in html:
+        return ""
+    soup = BeautifulSoup(html, "html.parser")
+    for selector in (
+        ".validation-summary-errors",
+        ".field-validation-error",
+        ".alert-danger",
+        ".alert-error",
+        ".error-message",
+        "#error",
+    ):
+        el = soup.select_one(selector)
+        if el is not None:
+            text = " ".join(el.get_text(" ", strip=True).split())
+            if text:
+                return _redact_known_values(scrub_sensitive_fields(text[:400]), redact_values)
+    plain = html_to_plain_text(html, max_chars=600)
+    rejection_markers = (
+        "超過",
+        "超过",
+        "衝突",
+        "冲突",
+        "上限",
+        "拒絕",
+        "拒绝",
+        "不可借用",
+        "已被預約",
+        "已被预约",
+        "不符合",
+        "錯誤",
+        "失败",
+        "失敗",
+    )
+    if any(marker in plain for marker in rejection_markers):
+        return _redact_known_values(scrub_sensitive_fields(plain[:400]), redact_values)
     return ""

@@ -1,14 +1,14 @@
 services:
   cityu-tronclass-mcp:
     build: .
-    image: cityu-tronclass-mcp:0.8.5
+    image: cityu-tronclass-mcp:0.9.0
     container_name: cityu-tronclass-mcp
     restart: unless-stopped
     # Loopback-only binding; do not change to 0.0.0.0 without TLS/HTTPS reverse proxy and a strong token.
     ports:
       - "127.0.0.1:8765:8765"
     # Compose explicitly opts into container-wide binding while host publishing stays loopback-only.
-    command: ["serve", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8765", "--allow-remote", "--insecure-http"]
+    command: ["serve", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8765", "--allow-remote", "--insecure-http", "--allowed-hosts", "127.0.0.1,localhost,[::1]"]
     environment:
       CITYU_TRONCLASS_MCP_HOME: /data
       CITYU_TRONCLASS_MCP_DISABLE_KEYRING: "1"

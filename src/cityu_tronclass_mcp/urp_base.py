@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -39,6 +40,21 @@ from .vault import SessionRecord, SessionVault
 
 JS_REDIRECT_RE = re.compile(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]")
 LOGIN_PASSWORD_RE = re.compile(r"""<input[^>]+type\s*=\s*["']password["']""", re.IGNORECASE)
+
+
+def extract_js_json_value(text: str, lhs_pattern: str, default: Any = None) -> Any:
+    """Extract a JSON literal assigned after `lhs_pattern` using `JSONDecoder.raw_decode`."""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(lhs_pattern, text):
+        rest = text[match.end() :].lstrip()
+        if not rest:
+            continue
+        try:
+            value, _ = decoder.raw_decode(rest)
+            return value
+        except ValueError:
+            continue
+    return default
 
 
 class UrpBaseClient:
@@ -85,7 +101,13 @@ class UrpBaseClient:
     @contextmanager
     def _session_client(self) -> Iterator[httpx.Client]:
         record = self._load_record()
-        jar = build_valid_cookies(record)
+        jar = build_valid_cookies(record, allowed_hosts=ALLOWED_AUTH_HOSTS)
+        if not jar.jar:
+            raise AppError(
+                "not_authenticated",
+                "尚未登入 CityU TronClass 或本地會話已過期。",
+                hint="請執行 `cityu-tronclass-mcp login-browser` 完成登入。",
+            )
         sent_keys = collect_jar_keys(jar)
         kwargs: dict[str, object] = {
             "cookies": jar,

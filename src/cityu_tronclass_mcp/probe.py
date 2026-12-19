@@ -22,6 +22,11 @@ NAV_URL_RE = re.compile(
 )
 URP_API_RE = re.compile(r"""["']((?:/|[a-zA-Z0-9_.-]+/)[a-zA-Z0-9_./-]+\.(?:aspx|ashx|json)|/api/[a-zA-Z0-9_./-]+)["']""")
 PROBE_UID_TEXT_RE = re.compile(r"[A-Za-z]?\d{6,}")
+PROBE_COLON_VALUE_RE = re.compile(r"([:：]\s*)(.+)$")
+PROBE_IDENTITY_LABEL_RE = re.compile(
+    r"(姓名|學號|学号|學生|学生|證件|证件|電話|电话|電郵|邮箱|student\s*(?:name|id|no)|full\s*name|user\s*(?:name|id|no))",
+    re.IGNORECASE,
+)
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -31,13 +36,21 @@ def _is_sensitive_key(key: str) -> bool:
 def _sanitize_path(path: str) -> str:
     cleaned = path or "/"
     cleaned = re.sub(r"/users/[^/]+", "/users/{uid}", cleaned)
+    cleaned = re.sub(r"/students/[^/]+", "/students/{uid}", cleaned)
     cleaned = re.sub(r"/StudentClassList/[^/]+", "/StudentClassList/{uid}", cleaned)
+    cleaned = PROBE_UID_TEXT_RE.sub("{uid}", cleaned)
     return cleaned
 
 
 def _sanitize_probe_text(text: str, *, max_chars: int = 40) -> str:
     cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return ""
     cleaned = PROBE_UID_TEXT_RE.sub("<redacted>", cleaned)
+    if PROBE_COLON_VALUE_RE.search(cleaned):
+        cleaned = PROBE_COLON_VALUE_RE.sub(r"\1<redacted>", cleaned)
+    elif PROBE_IDENTITY_LABEL_RE.search(cleaned) and len(cleaned) > 6:
+        cleaned = "<redacted>"
     return cleaned[:max_chars]
 
 
@@ -230,7 +243,7 @@ def probe_urp_timetable(http_client: TronClassHttpClient) -> dict[str, Any]:
     for script in soup.find_all("script"):
         if script.string:
             for match in URP_API_RE.findall(script.string):
-                script_endpoints.add(match.split("?", 1)[0])
+                script_endpoints.add(_sanitize_path(match.split("?", 1)[0]))
 
     return {
         "status": "ok",

@@ -8,7 +8,34 @@ from typing import Any
 from bs4 import BeautifulSoup
 
 PERSONAL_OWNER_CONTAINERS = frozenset(
-    {"user", "student", "created_user", "updated_user", "created_by", "author", "submitter", "grader"}
+    {
+        "user",
+        "users",
+        "student",
+        "students",
+        "created_user",
+        "updated_user",
+        "created_by",
+        "updated_by",
+        "author",
+        "authors",
+        "submitter",
+        "submitters",
+        "grader",
+        "graders",
+        "sender",
+        "senders",
+        "receiver",
+        "receivers",
+        "recipient",
+        "recipients",
+        "uploader",
+        "uploaders",
+        "owner",
+        "owners",
+        "applicant",
+        "applicants",
+    }
 )
 PERSONAL_NAME_KEYS = frozenset({"name", "real_name", "nickname", "username", "user_name", "full_name", "display_name"})
 

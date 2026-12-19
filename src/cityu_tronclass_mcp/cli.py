@@ -10,18 +10,19 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from . import __version__
 from .auth import KeycloakCasAuth
 from .browser_login import is_ephemeral_env, login_via_browser, maybe_warn_profile_risk
 from .calendar_public import fetch_calendar_index, read_calendar_pdf
-from .clients import SUPPORTED_CLIENTS, connect_client
+from .clients import SUPPORTED_CLIENTS, connect_client, read_bundled_skill_markdown
 from .diagnostics import check_latest_release, run_doctor
 from .errors import AppError
 from .http_client import TronClassHttpClient
 from .http_server import HTTP_TOKEN_ENV, build_authenticated_http_app, is_loopback_host
 from .ics_export import build_sessions_ics, build_todos_ics, write_ics_file
-from .library_login import attach_existing_library_cookies, login_library_via_browser
+from .library_login import login_library_via_browser, save_preserving_library
 from .library_public import (
     get_library_hours,
     list_library_announcements,
@@ -51,8 +52,8 @@ def _configure_utf8_stdio() -> None:
                 reconfigure(encoding="utf-8", errors="replace")
 
 
-def _print_json(data: Any) -> None:
-    print(json.dumps(data, indent=2, ensure_ascii=False))
+def _print_json(data: Any, *, file: Any = None) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False), file=file or sys.stdout)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -167,6 +168,11 @@ def _build_parser() -> argparse.ArgumentParser:
     todos_p = sub.add_parser("export-todos-ics", help="Export TronClass todos to an .ics file")
     todos_p.add_argument("--out", default="cityu-todos.ics", help="Output .ics path")
     todos_p.add_argument("--reminder", type=int, default=60, help="Reminder minutes before deadline")
+    todos_p.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite output .ics file if it already exists",
+    )
 
     tt_p = sub.add_parser("timetable", help="Fetch official URP weekly/semester timetable JSON")
     tt_p.add_argument("--year", default="", help="Academic year start, e.g. 2026")
@@ -181,6 +187,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ett_p.add_argument("--merge-gap", type=int, default=15, help="Merge adjacent slots within N minutes (default 15)")
     ett_p.add_argument("--reminder", type=int, default=15, help="Reminder minutes before class (default 15)")
     ett_p.add_argument("--out", default="cityu-timetable.ics", help="Output .ics path")
+    ett_p.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite output .ics file if it already exists",
+    )
 
     files_p = sub.add_parser("files", help="List downloadable files in a TronClass course")
     files_p.add_argument("course_id", type=int, help="TronClass course ID")
@@ -227,6 +238,12 @@ def _build_parser() -> argparse.ArgumentParser:
     rooms_book.add_argument("--end", required=True, help="End time HH:MM")
     rooms_book.add_argument("--room", required=True, help="Room ID, e.g. HLG101 or GDCF2026")
     rooms_book.add_argument("--purpose", default="自習", help="自習 / 會議 / 其他")
+    rooms_book.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="Confirm booking submission after preview (required in non-interactive shells)",
+    )
 
     conn_p = sub.add_parser(
         "connect",
@@ -281,6 +298,11 @@ def _build_parser() -> argparse.ArgumentParser:
     imp_s = sub.add_parser("import-session", help="Import an encrypted portable session bundle")
     imp_s.add_argument("--in", dest="in_path", default="-", help="Input bundle file path or `-` for stdin")
 
+    skill_p = sub.add_parser("skill", help="Export bundled Agent SKILL.md guide")
+    skill_sub = skill_p.add_subparsers(dest="skill_cmd", required=True)
+    skill_exp = skill_sub.add_parser("export", help="Print or write bundled SKILL.md")
+    skill_exp.add_argument("--out", default="-", help="Output SKILL.md file path or `-` for stdout")
+
     return parser
 
 
@@ -295,53 +317,47 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if command == "serve":
-            transport = getattr(args, "transport", "stdio")
-            public_url = str(getattr(args, "public_url", "") or "").strip()
-            public_url_configured = bool(public_url)
-            if transport == "streamable-http" and not public_url:
-                import os
+            import os
 
-                public_url = os.environ.get("CITYU_TRONCLASS_MCP_PUBLIC_URL", "").strip()
-                public_url_configured = bool(public_url)
+            transport = getattr(args, "transport", "stdio")
+            explicit_public_url = str(getattr(args, "public_url", "") or "").strip()
+            if transport == "streamable-http" and not explicit_public_url:
+                explicit_public_url = os.environ.get("CITYU_TRONCLASS_MCP_PUBLIC_URL", "").strip()
             download_base_url = ""
             allow_local_download_server = True
             if transport == "streamable-http":
                 allow_local_download_server = False
-                if not public_url:
-                    ssl_configured = bool(args.ssl_certfile.strip() and args.ssl_keyfile.strip())
-                    url_scheme = "https" if ssl_configured else "http"
-                    url_host = args.host.strip() or "127.0.0.1"
-                    try:
-                        bind_ip = ipaddress.ip_address(url_host.strip("[]"))
-                    except ValueError:
-                        bind_ip = None
-                    remote_bind = False
-                    if bind_ip is not None and bind_ip.is_unspecified:
-                        url_host = "127.0.0.1"
-                    elif bind_ip is not None:
-                        remote_bind = not bind_ip.is_loopback
-                    elif ":" in url_host and not url_host.startswith("["):
-                        url_host = f"[{url_host}]"
-                        remote_bind = not is_loopback_host(args.host)
-                    else:
-                        remote_bind = not is_loopback_host(args.host)
-                    if remote_bind and url_scheme == "http":
+                ssl_configured = bool(args.ssl_certfile.strip() and args.ssl_keyfile.strip())
+                loopback_bind = is_loopback_host(args.host)
+                if explicit_public_url:
+                    parsed_pub = urlparse(explicit_public_url)
+                    if not loopback_bind and parsed_pub.scheme.lower() != "https" and not args.insecure_http:
                         print(
-                            "[cityu-tronclass-mcp] 提示：非本機位址未設定 --public-url 或 "
-                            "CITYU_TRONCLASS_MCP_PUBLIC_URL，將停用 Agent 一次性下載連結；"
-                            "請設定 HTTPS --public-url 後再使用課件下載。",
+                            "[cityu-tronclass-mcp] 提示：非本機位址設定了非 HTTPS --public-url，"
+                            "將停用 Agent 一次性下載連結；請改為 HTTPS URL。",
                             file=sys.stderr,
                         )
                     else:
-                        public_url = f"{url_scheme}://{url_host}:{args.port}"
-                elif not public_url_configured and not is_loopback_host(args.host):
+                        download_base_url = explicit_public_url.rstrip("/")
+                elif loopback_bind:
+                    url_scheme = "https" if ssl_configured else "http"
+                    raw_host = args.host.strip() or "127.0.0.1"
+                    try:
+                        parsed_ip = ipaddress.ip_address(raw_host.strip("[]"))
+                        url_host = (
+                            f"[{parsed_ip.compressed}]"
+                            if isinstance(parsed_ip, ipaddress.IPv6Address)
+                            else str(parsed_ip)
+                        )
+                    except ValueError:
+                        url_host = raw_host
+                    download_base_url = f"{url_scheme}://{url_host}:{args.port}"
+                else:
                     print(
-                        "[cityu-tronclass-mcp] 提示：未設定 --public-url 或 "
-                        "CITYU_TRONCLASS_MCP_PUBLIC_URL，Agent 下載連結將使用綁定位址；"
-                        "請確認外部 Agent 可連線。",
+                        "[cityu-tronclass-mcp] 提示：非本機位址未設定 HTTPS --public-url 或 "
+                        "CITYU_TRONCLASS_MCP_PUBLIC_URL，已停用 Agent 一次性下載連結。",
                         file=sys.stderr,
                     )
-                download_base_url = public_url.rstrip("/")
             server = build_server(
                 vault=vault,
                 download_base_url=download_base_url,
@@ -366,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
                     has_tls=bool(ssl_cert and ssl_key),
                     trust_proxy=args.trust_proxy,
                     allow_insecure_http=args.insecure_http,
-                    public_url=public_url,
+                    public_url=explicit_public_url,
                     allowed_hosts=[
                         item.strip()
                         for item in args.allowed_hosts.split(",")
@@ -416,8 +432,7 @@ def main(argv: list[str] | None = None) -> int:
                 username = args.username.strip() or input("學號 / 帳號：").strip()
                 password = getpass.getpass("密碼（僅用於本次驗證，不會儲存）：")
                 record = auth.login_with_password(username, password)
-            record = attach_existing_library_cookies(vault, record)
-            vault.save(record)
+            save_preserving_library(vault, record)
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 
@@ -430,8 +445,7 @@ def main(argv: list[str] | None = None) -> int:
                 include_urp_sso=not args.no_urp,
                 ephemeral=ephemeral,
             )
-            record = attach_existing_library_cookies(vault, record)
-            vault.save(record)
+            save_preserving_library(vault, record)
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 
@@ -461,7 +475,16 @@ def main(argv: list[str] | None = None) -> int:
 
         if command == "status":
             status = vault.status(include_local_path=True)
-            if args.verify and status.get("logged_in"):
+            if "error" in status:
+                _print_json({"ok": False, **status})
+                return 1
+            if args.verify:
+                if not status.get("tronclass_session"):
+                    raise AppError(
+                        "not_authenticated",
+                        "目前尚未登入 TronClass（或僅含圖書館會話），無法執行線上驗證。",
+                        hint="請執行 `cityu-tronclass-mcp login-browser` 完成登入後重試。",
+                    )
                 tc = TronClassClient(TronClassHttpClient(vault))
                 semesters = tc.list_semesters()
                 status["verified_online"] = True
@@ -503,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
                 todos_resp["todos"],
                 reminder_minutes=args.reminder,
             )
-            saved = write_ics_file(ics_text, Path(args.out))
+            saved = write_ics_file(ics_text, Path(args.out), overwrite=args.overwrite)
             _print_json({"ok": True, "output_path": str(saved), "summary": summary})
             return 0
 
@@ -535,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
                 reminder_minutes=args.reminder,
                 calendar_name=cal_name,
             )
-            saved = write_ics_file(ics_text, Path(args.out))
+            saved = write_ics_file(ics_text, Path(args.out), overwrite=args.overwrite)
             _print_json(
                 {
                     "ok": True,
@@ -627,6 +650,30 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
             if args.rooms_cmd == "book":
+                preview = urp_svc.book_seminar_room(
+                    campus=args.campus,
+                    date=args.date,
+                    start_time=args.start,
+                    end_time=args.end,
+                    room_id=args.room,
+                    purpose=args.purpose,
+                    submit=False,
+                )
+                if not args.yes:
+                    if not sys.stdin.isatty():
+                        raise AppError(
+                            "confirmation_required",
+                            "非互動式終端執行 `rooms book` 必須加上 `--yes` 以確認提交預約。",
+                            hint="請先核對預約資訊，再附加 `--yes` 執行。",
+                        )
+                    print(
+                        json.dumps({"preview": preview}, indent=2, ensure_ascii=False),
+                        file=sys.stderr,
+                    )
+                    answer = input("確認向 URP 提交上述研討室借用申請嗎？[y/N]：").strip().lower()
+                    if answer not in {"y", "yes"}:
+                        print("已取消研討室預約提交。", file=sys.stderr)
+                        return 1
                 _print_json(
                     urp_svc.book_seminar_room(
                         campus=args.campus,
@@ -727,12 +774,30 @@ def main(argv: list[str] | None = None) -> int:
                 if not passphrase:
                     passphrase = getpass.getpass("請輸入會話匯入口令：")
             record = import_portable_session(bundle_text, passphrase)
-            vault.save(record)
+            save_preserving_library(vault, record)
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 
+        if command == "skill" and args.skill_cmd == "export":
+            skill_text = read_bundled_skill_markdown()
+            if args.out == "-":
+                sys.stdout.write(skill_text)
+                if not skill_text.endswith("\n"):
+                    sys.stdout.write("\n")
+            else:
+                out_file = Path(args.out).expanduser().resolve()
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                out_file.write_text(skill_text, encoding="utf-8")
+                _print_json({"ok": True, "output_path": str(out_file)})
+            return 0
+
     except AppError as exc:
-        _print_json(exc.to_result())
+        err_stream = (
+            sys.stderr
+            if command == "serve" and getattr(args, "transport", "stdio") == "stdio"
+            else sys.stdout
+        )
+        _print_json(exc.to_result(), file=err_stream)
         return 1
 
     return 0

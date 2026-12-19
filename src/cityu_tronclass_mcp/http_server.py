@@ -118,6 +118,77 @@ class BearerTokenASGIApp:
         await self.app(scope, receive, send)
 
 
+def _canonical_host_literal(raw_host: str) -> str:
+    cleaned = raw_host.strip().lower().strip("[]")
+    if not cleaned:
+        return ""
+    try:
+        parsed_ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return cleaned
+    if isinstance(parsed_ip, ipaddress.IPv6Address):
+        return f"[{parsed_ip.compressed}]"
+    return str(parsed_ip)
+
+
+def _is_unspecified_host(raw_host: str) -> bool:
+    cleaned = raw_host.strip().lower().strip("[]")
+    if cleaned in {"", "*", "0.0.0.0", "::"}:
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_unspecified
+    except ValueError:
+        return False
+
+
+def _expand_host_entry(raw_entry: str) -> list[str]:
+    entry = raw_entry.strip().lower()
+    if not entry:
+        return []
+    if entry == "*" or entry.startswith("*.") or entry == "*:*":
+        raise AppError(
+            "invalid_allowed_hosts",
+            f"不支援萬用字元 Host 設定：{raw_entry}",
+            hint="請明確指定允許的主機名稱或 IP（例如 `mcp.example.com` 或 `127.0.0.1,localhost,[::1]`）。",
+        )
+    if entry.startswith("["):
+        bracket_end = entry.find("]")
+        if bracket_end == -1:
+            raise AppError("invalid_allowed_hosts", f"IPv6 Host 格式無效：{raw_entry}")
+        ipv6_lit = _canonical_host_literal(entry[1:bracket_end])
+        rest = entry[bracket_end + 1 :]
+        if not rest:
+            return [f"{ipv6_lit}:*", ipv6_lit]
+        if rest == ":*" or re.fullmatch(r":\d{1,5}", rest):
+            return [f"{ipv6_lit}{rest}"]
+        raise AppError("invalid_allowed_hosts", f"IPv6 Host 埠號格式無效：{raw_entry}")
+
+    # Bare IPv6 address without brackets (contains >=2 colons)
+    if entry.count(":") >= 2:
+        ipv6_lit = _canonical_host_literal(entry)
+        return [f"{ipv6_lit}:*", ipv6_lit]
+
+    if ":" in entry:
+        base, port_part = entry.rsplit(":", 1)
+        host_lit = _canonical_host_literal(base)
+        if not host_lit or (port_part != "*" and not port_part.isdigit()):
+            raise AppError("invalid_allowed_hosts", f"Host 埠號格式無效：{raw_entry}")
+        return [f"{host_lit}:{port_part}"]
+
+    host_lit = _canonical_host_literal(entry)
+    return [f"{host_lit}:*", host_lit] if host_lit else []
+
+
+def _dedup_preserve_order(items: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
 def build_authenticated_http_app(
     server: MCPServer,
     *,
@@ -172,49 +243,67 @@ def build_authenticated_http_app(
 
     explicit_hosts = [item.strip() for item in (allowed_hosts or []) if item.strip()]
     parsed_public = urlparse(public_url) if public_url else None
-    public_host = (parsed_public.hostname or "").lower() if parsed_public else ""
+    public_host_lit = (
+        _canonical_host_literal(parsed_public.hostname)
+        if parsed_public and parsed_public.hostname
+        else ""
+    )
     if loopback:
-        host_patterns = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+        host_patterns = [
+            "127.0.0.1:*",
+            "127.0.0.1",
+            "localhost:*",
+            "localhost",
+            "[::1]:*",
+            "[::1]",
+        ]
         origin_patterns = [
             "http://127.0.0.1:*",
+            "http://127.0.0.1",
             "https://127.0.0.1:*",
+            "https://127.0.0.1",
             "http://localhost:*",
+            "http://localhost",
             "https://localhost:*",
+            "https://localhost",
             "http://[::1]:*",
+            "http://[::1]",
             "https://[::1]:*",
+            "https://[::1]",
         ]
     else:
-        host_patterns = []
+        raw_host_patterns: list[str] = []
         for item in explicit_hosts:
-            host_patterns.append(item if ":" in item or item == "*" else f"{item}:*")
-            if item != "*" and ":" not in item:
-                host_patterns.append(item)
-        if public_host and public_host not in host_patterns:
-            host_patterns.append(f"{public_host}:*")
-            host_patterns.append(public_host)
-        normalized_bind = host.strip().lower().strip("[]")
-        if (
-            normalized_bind
-            and normalized_bind not in {"0.0.0.0", "::", "*"}
-            and normalized_bind not in host_patterns
-        ):
-            host_patterns.append(f"{normalized_bind}:*")
-            host_patterns.append(host.strip())
+            raw_host_patterns.extend(_expand_host_entry(item))
+        if public_host_lit:
+            raw_host_patterns.extend([f"{public_host_lit}:*", public_host_lit])
+        if not _is_unspecified_host(host):
+            bind_lit = _canonical_host_literal(host)
+            if bind_lit:
+                raw_host_patterns.extend([f"{bind_lit}:*", bind_lit])
+
+        host_patterns = _dedup_preserve_order(raw_host_patterns)
         if not host_patterns:
-            host_patterns = ["*"]
-        origin_patterns = []
+            raise AppError(
+                "allowed_hosts_required",
+                f"綁定至萬用位址（{host}）時必須指定允許的 Host 白名單。",
+                hint=(
+                    "請傳入 `--public-url https://your.domain` 或 `--allowed-hosts your.domain`；"
+                    "若為本機容器埠映射（如 127.0.0.1:8765:8765），請設定 "
+                    "`--allowed-hosts 127.0.0.1,localhost,[::1]`。"
+                ),
+            )
+
+        schemes: list[str] = ["https"]
+        if allow_insecure_http or (parsed_public and parsed_public.scheme == "http"):
+            schemes.append("http")
+        raw_origins: list[str] = []
         if parsed_public and parsed_public.scheme in {"http", "https"} and parsed_public.netloc:
-            origin_patterns.append(f"{parsed_public.scheme}://{parsed_public.netloc}")
+            raw_origins.append(f"{parsed_public.scheme}://{parsed_public.netloc.lower()}")
         for item in host_patterns:
-            if item == "*":
-                continue
-            base = item.split(":", 1)[0]
-            if base.startswith("["):
-                origin_patterns.append(f"https://{item}")
-            else:
-                origin_patterns.append(f"https://{item}")
-        if not origin_patterns:
-            origin_patterns = ["https://*"]
+            for scheme in schemes:
+                raw_origins.append(f"{scheme}://{item}")
+        origin_patterns = _dedup_preserve_order(raw_origins)
     security_settings = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=host_patterns,

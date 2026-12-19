@@ -34,6 +34,10 @@ from .errors import AppError
 from .vault import SessionRecord, SessionVault, StoredCookie
 
 
+def _default_sleep(delay: float) -> None:
+    time.sleep(delay)
+
+
 class RateLimiter:
     """Thread-safe minimum-interval rate limiter that sleeps outside the lock."""
 
@@ -42,7 +46,7 @@ class RateLimiter:
         rpm: int = 30,
         *,
         clock: Callable[[], float] = time.monotonic,
-        sleeper: Callable[[float], None] = time.sleep,
+        sleeper: Callable[[float], None] | None = None,
     ) -> None:
         self._min_interval = 60.0 / max(1, rpm)
         self._lock = threading.Lock()
@@ -56,7 +60,7 @@ class RateLimiter:
             delay = max(0.0, self._next_allowed - now)
             self._next_allowed = max(now, self._next_allowed) + self._min_interval
         if delay > 0:
-            self._sleeper(delay)
+            (self._sleeper or _default_sleep)(delay)
 
 
 CIRCUIT_FAILURE_STATUSES = frozenset({403, 429})
@@ -232,10 +236,11 @@ def request_with_retry(
     record_403: bool = True,
     max_retries: int = 2,
     base_delay: float = 0.5,
-    sleeper: Callable[[float], None] = time.sleep,
+    sleeper: Callable[[float], None] | None = None,
 ) -> httpx.Response:
     """Execute a read-only request with rate limiting, circuit breaker, and retry backoff."""
     normalized_method = method.upper()
+    sleep_fn = sleeper or _default_sleep
     last_exc: Exception | None = None
     for attempt in range(max_retries + 1):
         if circuit_breaker is not None:
@@ -252,7 +257,7 @@ def request_with_retry(
         except (httpx.TimeoutException, httpx.ConnectError) as exc:
             last_exc = exc
             if attempt < max_retries:
-                sleeper(base_delay * (2**attempt) + random.uniform(0.0, 0.1))
+                sleep_fn(base_delay * (2**attempt) + random.uniform(0.0, 0.1))
                 continue
             raise
 
@@ -265,7 +270,7 @@ def request_with_retry(
                 if retry_after is not None
                 else base_delay * (2**attempt) + random.uniform(0.0, 0.1)
             )
-            sleeper(delay)
+            sleep_fn(delay)
             continue
         return resp
     if last_exc is not None:
@@ -284,7 +289,7 @@ def request_get_with_retry(
     record_403: bool = True,
     max_retries: int = 2,
     base_delay: float = 0.5,
-    sleeper: Callable[[float], None] = time.sleep,
+    sleeper: Callable[[float], None] | None = None,
 ) -> httpx.Response:
     """Execute a read-only GET with rate limiting, circuit breaker, and retry backoff."""
     return request_with_retry(
@@ -315,7 +320,7 @@ def request_post_with_retry(
     record_403: bool = True,
     max_retries: int = 2,
     base_delay: float = 0.5,
-    sleeper: Callable[[float], None] = time.sleep,
+    sleeper: Callable[[float], None] | None = None,
 ) -> httpx.Response:
     """Execute a read-only form POST with rate limiting, circuit breaker, and retry backoff."""
     return request_with_retry(
@@ -555,17 +560,26 @@ def persist_cookie_jar_updates(
         return
 
 
-def build_valid_cookies(record: SessionRecord) -> httpx.Cookies:
+def build_valid_cookies(
+    record: SessionRecord,
+    *,
+    allowed_hosts: Iterable[str] | None = None,
+) -> httpx.Cookies:
     """Build an httpx.Cookies jar skipping expired or disallowed cookies."""
     now = time.time()
     jar = httpx.Cookies()
+    permitted = (
+        {host.lstrip(".").lower() for host in allowed_hosts}
+        if allowed_hosts is not None
+        else set(ALLOWED_SESSION_COOKIE_HOSTS)
+    )
     for cookie in record.cookies:
         if not cookie.name or not cookie.value:
             continue
         if cookie.expires is not None and cookie.expires <= now:
             continue
         domain = cookie.domain.lstrip(".").lower()
-        if domain not in ALLOWED_SESSION_COOKIE_HOSTS:
+        if domain not in permitted or domain not in ALLOWED_SESSION_COOKIE_HOSTS:
             continue
         expires = int(cookie.expires) if cookie.expires is not None else None
         jar.jar.set_cookie(
@@ -671,7 +685,9 @@ class TronClassHttpClient:
         max_hops: int = 8,
     ) -> httpx.Response:
         record = self._load_session()
-        cookies = build_valid_cookies(record)
+        cookies = build_valid_cookies(record, allowed_hosts=ALLOWED_AUTH_HOSTS)
+        if not cookies.jar:
+            raise _not_authenticated_error()
         sent_keys = collect_jar_keys(cookies)
         current_url = self._resolve_url(path_or_url)
         self._ensure_allowed_host(current_url)
@@ -740,7 +756,9 @@ class TronClassHttpClient:
     ):
         """Context manager returning `(status_code, headers_lower, final_url, iter_bytes_fn)` or raising."""
         record = self._load_session()
-        cookies = build_valid_cookies(record)
+        cookies = build_valid_cookies(record, allowed_hosts=ALLOWED_AUTH_HOSTS)
+        if not cookies.jar:
+            raise _not_authenticated_error()
         sent_keys = collect_jar_keys(cookies)
         target_url = self._resolve_url(path_or_url)
         self._ensure_allowed_host(target_url)
