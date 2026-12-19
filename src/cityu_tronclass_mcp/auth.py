@@ -23,7 +23,7 @@ from .config import (
 )
 from .errors import AppError
 from .http_client import ensure_allowed_url
-from .vault import SessionRecord, StoredCookie, mask_account
+from .vault import SessionRecord, StoredCookie, mask_account, new_login_lineage_id
 
 LOGIN_MAX_FAILURES = 5
 LOGIN_LOCKOUT_SECONDS = 60.0
@@ -323,6 +323,7 @@ class KeycloakCasAuth:
                 auth_method="keycloak_cas",
                 account_hint=account_hint,
                 base_url=self.base_url,
+                login_lineage_id=new_login_lineage_id(),
             )
 
     def import_cookie_header(self, cookie_header: str, *, verify: bool = True) -> SessionRecord:
@@ -345,4 +346,5 @@ class KeycloakCasAuth:
             auth_method="cookie_import",
             account_hint=account_hint,
             base_url=self.base_url,
+            login_lineage_id=new_login_lineage_id(),
         )

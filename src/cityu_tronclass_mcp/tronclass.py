@@ -14,7 +14,7 @@ from .attendance import build_course_attendance
 from .config import APPS_PANEL_BASE_URL
 from .errors import AppError
 from .http_client import TronClassHttpClient
-from .privacy import html_to_plain_text
+from .privacy import html_to_plain_text, sanitize_path_identifiers
 from .privacy import scrub_sensitive_fields as _scrub_sensitive_fields
 
 LOAD_APPS_UID_RE = re.compile(r"loadApps\([^,]+,\s*[^,]+,\s*['\"]([^'\"]+)['\"]")
@@ -89,6 +89,26 @@ LEARNING_METRIC_FIELDS = (
     "submission",
     "vote_count",
     "vote_percentage",
+)
+VIDEO_VISIT_SAFE_FIELDS = (
+    "video_id",
+    "id",
+    "video_name",
+    "title",
+    "courseware_id",
+    "material_id",
+    "duration",
+    "watched",
+    "watch_time",
+    "watch_count",
+    "progress",
+    "progress_percentage",
+    "completed",
+    "is_completed",
+    "last_viewed_at",
+    "last_view_time",
+    "created_at",
+    "updated_at",
 )
 
 
@@ -550,6 +570,7 @@ class TronClassClient:
         target_path = (
             service_parsed.path if service_parsed else (parsed.path if parsed else "")
         ) or ""
+        target_path = sanitize_path_identifiers(target_path) if target_path else ""
         return {
             "code": app.get("code") or "",
             "name": app.get("name") or "",
@@ -790,24 +811,9 @@ class TronClassClient:
                         filtered = {
                             key: value
                             for key, value in item.items()
-                            if key
-                            not in {
-                                "user_id",
-                                "student_id",
-                                "user_name",
-                                "username",
-                                "name",
-                                "nickname",
-                                "email",
-                                "student_no",
-                                "student_number",
-                                "created_by_id",
-                                "created_for_id",
-                            }
+                            if key in VIDEO_VISIT_SAFE_FIELDS
                         }
                         video_visits.append(_scrub_sensitive_fields(filtered))
-                    elif isinstance(item, (str, int, float, bool)):
-                        video_visits.append(item)
         return {
             "ok": True,
             "fetched_at": _now_iso(),

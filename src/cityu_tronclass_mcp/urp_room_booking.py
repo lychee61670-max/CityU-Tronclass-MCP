@@ -37,11 +37,35 @@ from .urp_rooms import (
     subtract_intervals,
 )
 from .urp_timetable import extract_aspnet_form_state
-from .urp_workflows import WORKFLOW_LIST_URL, WORKFLOW_MY_URL, WORKFLOW_NEW_URL
+from .urp_workflows import (
+    WORKFLOW_LIST_URL,
+    WORKFLOW_MY_URL,
+    WORKFLOW_NEW_URL,
+    parse_my_workflow_applications,
+)
 
 ROOM_CONFIG_URL = f"https://{URP_HOST}/RoomManagement/Reports/Room/customizedroomrental"
 ROOM_TIMETABLE_URL = f"https://{URP_HOST}/RoomManagement/WebPage/RoomListForForm.aspx?id=DiscussionRoom"
 ROOM_AVAILABLE_URL = f"https://{URP_HOST}/RoomManagement/Reports/Room/GetAvailableRoom"
+
+
+def _booking_flag(value: Any) -> bool | None:
+    """Interpret an explicit JSON success/failure flag; unknown values stay unknown."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if value == 0:
+            return False
+        if value == 1:
+            return True
+        return None
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes", "y", "ok", "success", "submitted"}:
+            return True
+        if lowered in {"false", "0", "no", "n", "error", "failed", "fail", "rejected", "denied"}:
+            return False
+    return None
 
 
 class UrpRoomBookingMixin(UrpBaseClient):
@@ -86,6 +110,36 @@ class UrpRoomBookingMixin(UrpBaseClient):
         if resp.status_code >= 400:
             raise AppError("urp_fetch_failed", f"讀取研討室時刻表失敗（HTTP {resp.status_code}）。")
         return parse_single_day_room_timetable(resp.text)
+
+    @staticmethod
+    def _application_signatures(
+        applications: list[dict[str, Any]],
+    ) -> set[tuple[str, str, str, str]]:
+        return {
+            (
+                str(item.get("application_no") or ""),
+                str(item.get("form_name") or ""),
+                str(item.get("submitted_at") or ""),
+                str(item.get("detail_path") or ""),
+            )
+            for item in applications
+            if isinstance(item, dict)
+        }
+
+    def _fetch_application_signatures(
+        self,
+        client: httpx.Client | None = None,
+    ) -> set[tuple[str, str, str, str]] | None:
+        try:
+            if client is None:
+                with self._session_client() as verify_client:
+                    return self._fetch_application_signatures(verify_client)
+            resp = self._follow_urp_url(client, WORKFLOW_MY_URL)
+            if resp.status_code != 200 or self._looks_like_login_response(resp):
+                return None
+            return self._application_signatures(parse_my_workflow_applications(resp.text))
+        except Exception:
+            return None
 
     def get_seminar_room_availability(
         self,
@@ -448,6 +502,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 "Referer": form_url,
                 "Origin": f"https://{URP_HOST}",
             }
+            before_apps = self._fetch_application_signatures(client)
             try:
                 post_resp = self._request_post_once(
                     client,
@@ -468,6 +523,11 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 ) from exc
 
         status = post_resp.status_code
+        redact_vals = (
+            form_info.get("create_for_no"),
+            form_info.get("create_for_id"),
+            form_info.get("title"),
+        )
         if 300 <= status < 400:
             location = post_resp.headers.get("location", "")
             next_url = urljoin(WORKFLOW_NEW_URL, location) if location else ""
@@ -485,6 +545,12 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     "urp_booking_failed",
                     f"URP 回傳未預期的重導向（HTTP {status}）。",
                 )
+        elif status in (502, 504):
+            raise AppError(
+                "booking_result_unknown",
+                f"URP 閘道在提交時逾時（HTTP {status}），無法確認學校是否已收到申請。",
+                hint="切勿自動重試；請先呼叫 list_my_service_applications 或到 URP「我發起的申請」檢查是否已產生新單號。",
+            )
         elif not (200 <= status < 300):
             if status in (401, 403):
                 raise AppError(
@@ -495,11 +561,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
             message = extract_booking_error_message(
                 post_resp.text,
                 form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
-                redact_values=(
-                    form_info.get("create_for_no"),
-                    form_info.get("create_for_id"),
-                    form_info.get("title"),
-                ),
+                redact_values=redact_vals,
             )
             raise AppError(
                 "urp_booking_failed",
@@ -509,12 +571,6 @@ class UrpRoomBookingMixin(UrpBaseClient):
             )
         else:
             body_text = post_resp.text.strip()
-            content_type = (post_resp.headers.get("content-type") or "").lower()
-            redact_vals = (
-                form_info.get("create_for_no"),
-                form_info.get("create_for_id"),
-                form_info.get("title"),
-            )
             if self._looks_like_login_response(post_resp):
                 raise AppError(
                     "needs_browser_sso",
@@ -523,6 +579,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 )
             parsed_body: Any = None
             json_valid = False
+            explicit_success = False
             if body_text:
                 try:
                     parsed_body = json.loads(body_text)
@@ -531,8 +588,8 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     parsed_body = None
 
             if json_valid and isinstance(parsed_body, dict):
-                failed_flag = any(
-                    parsed_body.get(key) is False
+                flag_values = [
+                    flag
                     for key in (
                         "ok",
                         "Ok",
@@ -543,15 +600,13 @@ class UrpRoomBookingMixin(UrpBaseClient):
                         "IsSuccess",
                         "result",
                         "Result",
+                        "status",
+                        "Status",
                     )
-                )
-                status_text = str(
-                    parsed_body.get("status")
-                    or parsed_body.get("Status")
-                    or parsed_body.get("result")
-                    or parsed_body.get("Result")
-                    or ""
-                ).strip().lower()
+                    if key in parsed_body
+                    for flag in (_booking_flag(parsed_body.get(key)),)
+                    if flag is not None
+                ]
                 error_present = bool(
                     parsed_body.get("error")
                     or parsed_body.get("Error")
@@ -559,9 +614,8 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     or parsed_body.get("Errors")
                     or parsed_body.get("errorMessage")
                     or parsed_body.get("ErrorMessage")
-                    or status_text in {"error", "failed", "fail", "false", "rejected", "denied"}
                 )
-                if failed_flag or error_present:
+                if any(flag is False for flag in flag_values) or error_present:
                     message = extract_booking_error_message(
                         body_text,
                         form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
@@ -573,22 +627,18 @@ class UrpRoomBookingMixin(UrpBaseClient):
                         + (f"：{message}" if message else "（伺服器回傳失敗狀態）。"),
                         hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
                     )
+                explicit_success = any(flag is True for flag in flag_values)
             elif json_valid and not isinstance(parsed_body, dict):
-                if parsed_body is False:
+                scalar_flag = _booking_flag(parsed_body)
+                if scalar_flag is False:
                     raise AppError(
                         "urp_booking_failed",
-                        "URP 拒絕研討室預約申請（伺服器回傳 false）。",
+                        "URP 拒絕研討室預約申請（伺服器回傳失敗狀態）。",
                         hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
                     )
-                if parsed_body is not True:
-                    msg = extract_booking_error_message(body_text, redact_values=redact_vals)
-                    raise AppError(
-                        "booking_result_unknown",
-                        "URP 回傳非預期的回應格式，無法確認預約申請是否已建立"
-                        + (f"：{msg}" if msg else "。"),
-                        hint="切勿自動重試；請先呼叫 list_my_service_applications 或到 URP「我發起的申請」檢查是否已產生新單號。",
-                    )
-            else:
+                explicit_success = scalar_flag is True
+
+            if not explicit_success:
                 lowered = body_text.lower()
                 if "<html" in lowered or "<!doctype" in lowered or "<script" in lowered:
                     if 'name="password"' in lowered or "/login" in lowered:
@@ -598,32 +648,25 @@ class UrpRoomBookingMixin(UrpBaseClient):
                             hint="請先執行 `cityu-tronclass-mcp login-browser` 重新登入，並檢查 URP「我發起的申請」。",
                         )
                     html_err = extract_booking_html_error_message(body_text, redact_values=redact_vals)
-                    if html_err or "error" in lowered:
+                    if html_err:
                         raise AppError(
                             "urp_booking_failed",
                             "URP 回傳拒絕或錯誤頁面，預約申請未成功"
                             + (f"：{html_err}" if html_err else "。"),
                             hint="請先到 URP「我發起的申請」檢查，確認未提交後再重試。",
                         )
-                if body_text or "application/json" not in content_type:
-                    confirmed_via_list = False
-                    try:
-                        with self._session_client() as verify_client:
-                            my_resp = self._follow_urp_url(verify_client, WORKFLOW_MY_URL)
-                            if (
-                                my_resp.status_code == 200
-                                and "研討室" in my_resp.text
-                                and api_room_id in my_resp.text
-                            ):
-                                confirmed_via_list = True
-                    except Exception:
-                        confirmed_via_list = False
-                    if not confirmed_via_list:
-                        raise AppError(
-                            "booking_result_unknown",
-                            "URP 回傳未識別的 HTTP 200 內容，無法正向確認預約申請是否已建立。",
-                            hint="切勿自動重試；請先呼叫 list_my_service_applications 或到 URP「我發起的申請」確認是否已有新申請紀錄。",
-                        )
+                after_apps = self._fetch_application_signatures()
+                confirmed_via_list = (
+                    before_apps is not None
+                    and after_apps is not None
+                    and bool(after_apps - before_apps)
+                )
+                if not confirmed_via_list:
+                    raise AppError(
+                        "booking_result_unknown",
+                        "URP 回傳未識別的 HTTP 200 內容，無法正向確認預約申請是否已建立。",
+                        hint="切勿自動重試；請先呼叫 list_my_service_applications 或到 URP「我發起的申請」檢查是否已產生新單號。",
+                    )
 
         return {
             "ok": True,

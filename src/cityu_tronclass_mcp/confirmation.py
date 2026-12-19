@@ -37,10 +37,10 @@ class ConfirmationStore:
         self.max_pending = max(1, int(max_pending))
         self._clock = clock
         self._lock = threading.Lock()
-        self._tokens: dict[str, tuple[str, float]] = {}
+        self._tokens: dict[str, tuple[str, str, float]] = {}
 
     def _prune_locked(self, now: float) -> None:
-        expired = [digest for digest, (_fp, expires) in self._tokens.items() if expires <= now]
+        expired = [digest for digest, (_action, _fp, expires) in self._tokens.items() if expires <= now]
         for digest in expired:
             self._tokens.pop(digest, None)
 
@@ -57,12 +57,40 @@ class ConfirmationStore:
                     "待確認的操作預覽過多，請完成確認或稍候過期後再試。",
                     hint="請先完成目前待確認的操作，或等待既有預覽令牌過期後再重試。",
                 )
-            self._tokens[digest] = (_fingerprint(action, payload), expires)
+            self._tokens[digest] = (action, _fingerprint(action, payload), expires)
         return {
             "confirmation_token": token,
             "expires_at": int(expires),
             "expires_in_seconds": int(self.ttl_seconds),
         }
+
+    def ensure_present(self, token: str, action: str) -> None:
+        """Validate a token without consuming it or mutating store state."""
+        cleaned = str(token or "").strip()
+        if not cleaned:
+            raise AppError(
+                "confirmation_required",
+                "此操作需要先完成預覽並提供 confirmation_token。",
+                hint="請先呼叫對應的 preview 工具，向使用者確認內容後，再以回傳的 confirmation_token 提交。",
+            )
+        digest = _token_digest(cleaned)
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            stored = self._tokens.get(digest)
+        if stored is None:
+            raise AppError(
+                "confirmation_invalid",
+                "確認令牌無效、已使用或已過期。",
+                hint="請重新呼叫對應的 preview 工具並取得新的 confirmation_token。",
+            )
+        stored_action, _stored_fp, _expires = stored
+        if not secrets.compare_digest(stored_action, action):
+            raise AppError(
+                "confirmation_mismatch",
+                "確認令牌與本次操作不一致。",
+                hint="請重新呼叫對應的 preview 工具並取得新的 confirmation_token。",
+            )
 
     def consume(self, token: str, action: str, payload: str) -> None:
         cleaned = str(token or "").strip()
@@ -83,8 +111,10 @@ class ConfirmationStore:
                 "確認令牌無效、已使用或已過期。",
                 hint="請重新呼叫對應的 preview 工具並取得新的 confirmation_token。",
             )
-        stored_fp, _expires = stored
-        if not secrets.compare_digest(stored_fp, _fingerprint(action, payload)):
+        stored_action, stored_fp, _expires = stored
+        if not secrets.compare_digest(stored_action, action) or not secrets.compare_digest(
+            stored_fp, _fingerprint(action, payload)
+        ):
             raise AppError(
                 "confirmation_mismatch",
                 "確認令牌與本次提交的參數或登入狀態不一致。",

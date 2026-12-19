@@ -152,6 +152,7 @@ def build_server(
     library_account: LibraryAccountClient | None = None,
     download_base_url: str = "",
     allow_local_download_server: bool = True,
+    allow_insecure_http: bool = False,
     profile: str = "full",
     disabled_tools: Iterable[str] | None = None,
 ) -> MCPServer:
@@ -174,20 +175,21 @@ def build_server(
             record = None
         if record is None:
             return "anonymous"
-        allowed = {d.lower() for d in domains if d}
-        entries = sorted(
-            f"{c.domain.lstrip('.').lower()}:{c.name}:{hashlib.sha256(c.value.encode('utf-8')).hexdigest()}"
-            for c in record.cookies
-            if c.name
-            and c.value
-            and (not allowed or c.domain.lstrip(".").lower() in allowed)
-        )
+        lineage = (record.login_lineage_id or "").strip()
+        if lineage:
+            return f"lineage:{lineage}"
         raw = json.dumps(
-            {"account_hint": record.account_hint, "cookies": entries},
+            {
+                "account_hint": record.account_hint,
+                "auth_method": record.auth_method,
+                "saved_at": record.saved_at,
+                "base_url": record.base_url,
+                "domains": sorted({d.lower() for d in domains if d}),
+            },
             ensure_ascii=False,
             sort_keys=True,
         )
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        return "legacy:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def _booking_fingerprint(
         campus: str,
@@ -244,6 +246,7 @@ def build_server(
         cache_dir=resolved_paths.cache_dir,
         public_base_url=download_base_url,
         allow_local_server=allow_local_download_server,
+        allow_insecure_http=allow_insecure_http,
     )
 
     @contextlib.asynccontextmanager
@@ -653,8 +656,7 @@ def build_server(
         ] = "",
     ) -> dict[str, Any]:
         """續借 CityU 圖書館個人帳戶的一筆借閱（loan_id）或全部可續借項目（renew_all=true）。必須先呼叫 preview_library_renewal 並取得 confirmation_token；僅在用戶明確要求時提交；提交不自動重試。"""
-        if not str(confirmation_token or "").strip():
-            confirmations.consume("", "renew_library_loans", "")
+        confirmations.ensure_present(confirmation_token, "renew_library_loans")
         target_ids: list[str] | None = None
         if renew_all:
             current_preview = lib_acct.renew_loans(loan_id=loan_id, renew_all=True, submit=False)
@@ -971,8 +973,7 @@ def build_server(
         ] = "",
     ) -> dict[str, Any]:
         """向 URP 服務申請提交指定校區研討室預約（taipa 氹仔／golden_dragon 金龍；purpose：自習／會議／其他）。必須先呼叫 preview_seminar_room_booking 並取得 confirmation_token；僅在用戶明確要求時提交；提交後仍需學校審批。"""
-        if not str(confirmation_token or "").strip():
-            confirmations.consume("", "book_seminar_room", "")
+        confirmations.ensure_present(confirmation_token, "book_seminar_room")
         confirmations.consume(
             confirmation_token,
             "book_seminar_room",

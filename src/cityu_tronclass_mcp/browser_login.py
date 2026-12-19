@@ -26,7 +26,9 @@ from .config import (
     BASE_URL,
     DEFAULT_USER_AGENT,
     EPHEMERAL_ENV,
+    LIBRARY_CAS_HOST,
     LOGIN_URL,
+    PRIMO_HOST,
     TRONCLASS_HOST,
     URP_HOST,
     AppPaths,
@@ -36,7 +38,14 @@ from .config import (
 from .errors import AppError
 from .http_client import ensure_allowed_url
 from .tronclass import LOAD_APPS_UID_RE
-from .vault import SessionRecord, SessionVault, StoredCookie, _cross_process_lock, mask_account
+from .vault import (
+    SessionRecord,
+    SessionVault,
+    StoredCookie,
+    _cross_process_lock,
+    mask_account,
+    new_login_lineage_id,
+)
 
 logger = logging.getLogger(__name__)
 PROFILE_RISK_WARNING_MARKER = ".browser-profile-risk-warning-shown"
@@ -156,6 +165,7 @@ def filter_allowed_cdp_cookies(
     allowed = {host.lower() for host in (allowed_hosts or ALLOWED_AUTH_HOSTS)}
     stored: list[StoredCookie] = []
     seen: set[tuple[str, str, str]] = set()
+    now = time.time()
     for item in raw_cookies:
         if not isinstance(item, dict):
             continue
@@ -167,11 +177,22 @@ def filter_allowed_cdp_cookies(
             continue
         path = str(item.get("path") or "/") or "/"
         key = (name, normalized, path)
+        raw_exp = item.get("expires")
+        raw_session = item.get("session")
+        expires: int | None = None
+        if isinstance(raw_exp, (int, float)):
+            exp_int = int(raw_exp)
+            if exp_int <= 0:
+                # CDP uses expires=0 + session=false for deleted cookie tombstones.
+                if raw_session is False:
+                    continue
+            else:
+                if exp_int <= now:
+                    continue
+                expires = exp_int
         if key in seen:
             continue
         seen.add(key)
-        raw_exp = item.get("expires")
-        expires = int(raw_exp) if isinstance(raw_exp, (int, float)) and raw_exp > 0 else None
         stored.append(
             StoredCookie(
                 name=name,
@@ -273,7 +294,13 @@ def _is_expected_auth_or_app_page(url: str) -> bool:
     if parsed.scheme.lower() != "https":
         return False
     host = (parsed.hostname or "").lower()
-    return host in ALLOWED_AUTH_HOSTS or host.endswith(".microsoftonline.com") or host.endswith(".msauth.net")
+    return (
+        host in ALLOWED_AUTH_HOSTS
+        or host.endswith(".microsoftonline.com")
+        or host.endswith(".msauth.net")
+        or host.endswith(".msftauth.net")
+        or host.endswith(".live.com")
+    )
 
 
 def _is_allowed_cdp_tab_url(url: str) -> bool:
@@ -282,7 +309,24 @@ def _is_allowed_cdp_tab_url(url: str) -> bool:
         return True
     parsed = urlparse(cleaned)
     scheme = parsed.scheme.lower()
-    if scheme in {"about", "edge", "chrome", "devtools"}:
+    if scheme in {
+        "about",
+        "edge",
+        "chrome",
+        "brave",
+        "devtools",
+        "chrome-extension",
+        "extension",
+        "chrome-search",
+        "chrome-untrusted",
+    }:
+        return True
+    if scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if host in {PRIMO_HOST, LIBRARY_CAS_HOST}:
+        return True
+    if host == "cityu.edu.mo" or host.endswith(".cityu.edu.mo"):
         return True
     return _is_expected_auth_or_app_page(cleaned)
 
@@ -449,6 +493,7 @@ def login_via_browser(
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-session-crashed-bubble",
+                "--disable-restore-session-state",
                 "--new-window",
                 LOGIN_URL,
             ]
@@ -537,6 +582,7 @@ def login_via_browser(
                 account_hint=account_hint,
                 base_url=BASE_URL,
                 urp_warning=urp_warning,
+                login_lineage_id=new_login_lineage_id(),
             )
         finally:
             if target_ws:

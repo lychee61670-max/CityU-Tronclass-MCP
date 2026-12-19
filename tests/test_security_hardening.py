@@ -130,13 +130,27 @@ def test_vault_key_pinning_and_complete_clear(isolated_env: Path, monkeypatch: p
         store.pop(f"{service}:{account}", None)
 
     monkeypatch.delenv("CITYU_TRONCLASS_MCP_DISABLE_KEYRING", raising=False)
+
     class NativeKeyring:
         __module__ = "keyring.backends.macOS"
 
+        def get_password(self, service: str, account: str) -> str | None:
+            return fake_get(service, account)
+
+        def set_password(self, service: str, account: str, pw: str) -> None:
+            fake_set(service, account, pw)
+
+        def delete_password(self, service: str, account: str) -> None:
+            fake_del(service, account)
+
     monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.get_keyring", lambda: NativeKeyring())
-    monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.get_password", fake_get)
-    monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.set_password", fake_set)
-    monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.delete_password", fake_del)
+    # The vault must call the concrete allowlisted backend directly, never global keyring.*.
+    def fail_global(*_args, **_kwargs):
+        raise AssertionError("global keyring API must not be used")
+
+    monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.get_password", fail_global)
+    monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.set_password", fail_global)
+    monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.delete_password", fail_global)
 
     vault = SessionVault(resolve_paths())
     vault.save(
@@ -152,14 +166,14 @@ def test_vault_key_pinning_and_complete_clear(isolated_env: Path, monkeypatch: p
     def broken_get(service: str, account: str) -> str | None:
         raise RuntimeError("keyring locked")
 
-    monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.get_password", broken_get)
+    monkeypatch.setattr(NativeKeyring, "get_password", broken_get)
     with pytest.raises(AppError) as kr_exc:
         SessionVault(resolve_paths()).load()
     assert kr_exc.value.code == "vault_keyring_unavailable"
     assert not vault.paths.fallback_key_file.exists()
 
     # Restore keyring and test complete wipe on clear()
-    monkeypatch.setattr("cityu_tronclass_mcp.vault.keyring.get_password", fake_get)
+    monkeypatch.setattr(NativeKeyring, "get_password", lambda self, service, account: fake_get(service, account))
     assert vault.clear() is True
     assert store == {}
     assert not vault.paths.session_file.exists()

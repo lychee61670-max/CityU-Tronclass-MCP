@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup
 from .config import IDENTITY_HOST, URP_HOST
 from .errors import AppError
 from .http_client import TronClassHttpClient
-from .privacy import is_probe_sensitive_key
+from .privacy import is_probe_sensitive_key, sanitize_path_identifiers
 from .tronclass import TronClassClient
 
 ISO_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?")
@@ -21,7 +21,7 @@ NAV_URL_RE = re.compile(
     r"""(?:https?://[a-zA-Z0-9.-]+)?/(?:api|app|apps|portal|user|schedule|timetable|calendar)[a-zA-Z0-9/_-]*"""
 )
 URP_API_RE = re.compile(r"""["']((?:/|[a-zA-Z0-9_.-]+/)[a-zA-Z0-9_./-]+\.(?:aspx|ashx|json)|/api/[a-zA-Z0-9_./-]+)["']""")
-PROBE_UID_TEXT_RE = re.compile(r"[A-Za-z]?\d{6,}")
+PROBE_UID_TEXT_RE = re.compile(r"[A-Za-z]{0,3}\d{6,}")
 PROBE_COLON_VALUE_RE = re.compile(r"([:：]\s*)(.+)$")
 PROBE_IDENTITY_LABEL_RE = re.compile(
     r"(姓名|學號|学号|學生|学生|證件|证件|電話|电话|電郵|邮箱|student\s*(?:name|id|no)|full\s*name|user\s*(?:name|id|no))",
@@ -34,12 +34,7 @@ def _is_sensitive_key(key: str) -> bool:
 
 
 def _sanitize_path(path: str) -> str:
-    cleaned = path or "/"
-    cleaned = re.sub(r"/users/[^/]+", "/users/{uid}", cleaned)
-    cleaned = re.sub(r"/students/[^/]+", "/students/{uid}", cleaned)
-    cleaned = re.sub(r"/StudentClassList/[^/]+", "/StudentClassList/{uid}", cleaned)
-    cleaned = PROBE_UID_TEXT_RE.sub("{uid}", cleaned)
-    return cleaned
+    return sanitize_path_identifiers(path)
 
 
 def _sanitize_probe_text(text: str, *, max_chars: int = 40) -> str:

@@ -4,6 +4,18 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.9.1] - 2026-12-19
+
+### Security & Correctness (Issue #12 P0)
+- **Docker & download entry**: `docker-compose.yml` now provides `CITYU_TRONCLASS_MCP_PUBLIC_URL` (default `http://127.0.0.1:8765`) and optional `CITYU_TRONCLASS_MCP_VAULT_KEY` passthrough so container courseware/graduation downloads work; explicit `--insecure-http` now propagates to the download broker with a clear warning instead of crashing startup on a non-loopback HTTP `--public-url`.
+- **Confirmation safety**: Added an immutable `login_lineage_id` to session records (created on login/import/library login), and confirmation fingerprints now bind to this stable lineage instead of rolling raw cookie values. `renew_library_loans` validates token existence/action before issuing any network preview request, preventing self-invalidating tokens and bogus-token upstream calls.
+- **Primo VE account parsing**: Added strict `_primo_truthy()` parsing so `"N"`/`"false"`/`"0"` are never truthy; loan/request/fine/block lookups are now case- and underscore-insensitive, and missing `historicLoans` defaults to `False`.
+- **Room booking positive confirmation**: `book_seminar_room` now returns `submitted` only for explicit JSON success, a redirect to the workflow list, or a newly appeared application number. Unknown/empty HTTP 200 bodies, historical same-room entries, and gateway timeouts (502/504) return `booking_result_unknown`; hidden/script-only HTML is ignored when extracting rejection messages.
+- **Keyring isolation**: `ChainerBackend` is unwrapped to a single allowlisted native backend instance, and all keyring reads/writes/deletes (including `logout`) call that instance directly so no operation can fall through to `PlaintextKeyring` or another unsafe sub-backend.
+- **Library session merge**: `save_preserving_library` now prefers newly imported/logged-in Primo cookies, strips disallowed/expired cookies, removes stale Primo/CAS entries, and refuses to inherit a previous student's library session when `account_hint` differs.
+- **Browser login reliability**: Unified the CDP tab allowlist across `login-browser` and `login-library` (including Primo, CAS, Brave, extension and Microsoft auth pages), disabled browser session restore, discarded `expires=0` cookie tombstones without hiding later valid cookies, and changed failed Primo verification to retry after a 5s cooldown instead of locking a fingerprint for the whole timeout.
+- **PII and HTML text**: Masked student IDs in application-center paths, expanded sensitive-key rules (`login_name`, `chinese_name`, `first_name`, `last_name`, `avatar_big_url`, `phone_no`, `tel`, `email1`) with nested personal-context propagation, switched video-visit output to a strict field whitelist, and limited HTML stripping to real HTML tag names so plain text like `std::vector<int>` is preserved.
+
 ## [0.9.0] - 2026-12-19
 
 ### Changed (Packaging)

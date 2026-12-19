@@ -10,6 +10,7 @@ import json
 import re
 import secrets
 import socket
+import sys
 import threading
 import time
 import weakref
@@ -65,7 +66,15 @@ class PreparedDownload:
     size_bytes: int
 
 
-def _validate_public_base_url(value: str) -> str:
+def _is_loopback_hostname(host: str) -> bool:
+    if host == "localhost":
+        return True
+    with contextlib.suppress(ValueError):
+        return ipaddress.ip_address(host).is_loopback
+    return False
+
+
+def _validate_public_base_url(value: str, *, allow_insecure_http: bool = False) -> str:
     cleaned = value.strip().rstrip("/")
     if not cleaned:
         return ""
@@ -82,11 +91,8 @@ def _validate_public_base_url(value: str) -> str:
             "invalid_download_public_url",
             "下載入口的 public URL 只能是 scheme + host + port，不可包含路徑、query 或 fragment。",
         )
-    loopback_download = host == "localhost"
-    if not loopback_download:
-        with contextlib.suppress(ValueError):
-            loopback_download = ipaddress.ip_address(host).is_loopback
-    if parsed.scheme == "http" and not loopback_download:
+    loopback_download = _is_loopback_hostname(host)
+    if parsed.scheme == "http" and not loopback_download and not allow_insecure_http:
         raise AppError(
             "insecure_download_public_url",
             "非本機下載入口必須使用 HTTPS。",
@@ -153,12 +159,28 @@ class DownloadLinkBroker:
         local_max_requests: int = DEFAULT_LOCAL_DOWNLOAD_MAX_REQUESTS,
         local_rate_window_seconds: float = DEFAULT_LOCAL_DOWNLOAD_RATE_WINDOW_SECONDS,
         local_rate_clock: Callable[[], float] = time.monotonic,
+        allow_insecure_http: bool = False,
     ) -> None:
         self.vault = vault
         self.http_client = http_client
         self.tronclass = tronclass
         self.cache_dir = cache_dir / "agent_downloads"
-        self.public_base_url = _validate_public_base_url(public_base_url)
+        self.allow_insecure_http = bool(allow_insecure_http)
+        self.public_base_url = _validate_public_base_url(
+            public_base_url,
+            allow_insecure_http=self.allow_insecure_http,
+        )
+        if self.public_base_url:
+            parsed_public = urlparse(self.public_base_url)
+            if (
+                parsed_public.scheme == "http"
+                and not _is_loopback_hostname((parsed_public.hostname or "").lower())
+            ):
+                print(
+                    "[cityu-tronclass-mcp] WARNING: --insecure-http 已允許非本機明文 HTTP 下載入口；"
+                    "下載連結與 Bearer Token 將以明文傳輸，請改用 HTTPS。",
+                    file=sys.stderr,
+                )
         self.allow_local_server = allow_local_server
         self.ttl_seconds = max(15, int(ttl_seconds))
         self.max_pending = max(1, int(max_pending))

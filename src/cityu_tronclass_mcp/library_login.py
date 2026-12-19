@@ -17,6 +17,7 @@ from .browser_login import (
     _cleanup_temp_dir,
     _cross_process_lock,
     _get_cdp_browser_ws,
+    _is_allowed_cdp_tab_url,
     _list_cdp_pages,
     _pick_free_port,
     _prepare_browser_profile,
@@ -25,6 +26,7 @@ from .browser_login import (
     find_system_browser,
 )
 from .config import (
+    ALLOWED_SESSION_COOKIE_HOSTS,
     BASE_URL,
     DEFAULT_USER_AGENT,
     LIBRARY_CAS_HOST,
@@ -40,13 +42,14 @@ from .http_client import (
     get_shared_rate_limiter,
     request_get_with_retry,
 )
-from .vault import SessionRecord, SessionVault, StoredCookie
+from .vault import SessionRecord, SessionVault, StoredCookie, new_login_lineage_id
 
 PRIMO_ACCOUNT_URL = (
     f"https://{PRIMO_HOST}/discovery/account?vid={PRIMO_VID}&lang=zh_TW"
 )
 LIBRARY_COOKIE_HOSTS = frozenset({PRIMO_HOST, LIBRARY_CAS_HOST})
 PERSISTED_LIBRARY_HOSTS = frozenset({PRIMO_HOST})
+LIBRARY_VERIFY_RETRY_SECONDS = 5.0
 
 
 def merge_library_cookies(
@@ -58,7 +61,8 @@ def merge_library_cookies(
     if existing is not None:
         for cookie in existing.cookies:
             domain = (cookie.domain or "").lstrip(".").lower()
-            if domain == LIBRARY_CAS_HOST:
+            # Remove every old Primo/CAS cookie before adding the new login set.
+            if domain in LIBRARY_COOKIE_HOSTS:
                 continue
             key = (cookie.name, domain, cookie.path or "/")
             merged[key] = cookie.model_copy(update={"domain": domain or cookie.domain})
@@ -77,24 +81,64 @@ def merge_library_cookies(
             auth_method="browser_sso",
             account_hint="",
             base_url=BASE_URL,
+            login_lineage_id=new_login_lineage_id(),
         )
     return existing.model_copy(update={"cookies": list(merged.values())})
+
+
+def _sanitize_session_cookies(record: SessionRecord) -> SessionRecord:
+    now = time.time()
+    deduped: dict[tuple[str, str, str], StoredCookie] = {}
+    for cookie in record.cookies:
+        name = str(cookie.name or "").strip()
+        value = str(cookie.value or "")
+        domain = (cookie.domain or "").lstrip(".").lower()
+        if not name or not value or domain not in ALLOWED_SESSION_COOKIE_HOSTS:
+            continue
+        if cookie.expires is not None and cookie.expires <= now:
+            continue
+        path = cookie.path or "/"
+        deduped[(name, domain, path)] = cookie.model_copy(
+            update={"name": name, "domain": domain, "path": path}
+        )
+    return record.model_copy(update={"cookies": list(deduped.values())})
 
 
 def _merge_preserving_existing_library(
     existing: SessionRecord | None,
     record: SessionRecord,
 ) -> SessionRecord:
+    incoming = _sanitize_session_cookies(record)
+    if not incoming.login_lineage_id.strip():
+        incoming = incoming.model_copy(update={"login_lineage_id": new_login_lineage_id()})
     if existing is None:
-        return record
+        return incoming
+    now = time.time()
+    incoming_has_primo = any(
+        (cookie.domain or "").lstrip(".").lower() == PRIMO_HOST
+        and (cookie.expires is None or cookie.expires > now)
+        for cookie in incoming.cookies
+        if cookie.name and cookie.value
+    )
+    if incoming_has_primo:
+        # A new import/login already carries newer Primo cookies; old local ones must not win.
+        return incoming
     library_cookies = [
         cookie
         for cookie in existing.cookies
         if (cookie.domain or "").lstrip(".").lower() in PERSISTED_LIBRARY_HOSTS
+        and cookie.name
+        and cookie.value
+        and (cookie.expires is None or cookie.expires > now)
     ]
     if not library_cookies:
-        return record
-    return merge_library_cookies(record, library_cookies)
+        return incoming
+    existing_account = (existing.account_hint or "").strip().lower()
+    incoming_account = (incoming.account_hint or "").strip().lower()
+    if existing_account and incoming_account and existing_account != incoming_account:
+        # Never carry another student's library session into a different account.
+        return incoming
+    return merge_library_cookies(incoming, library_cookies)
 
 
 def attach_existing_library_cookies(
@@ -120,25 +164,7 @@ def save_preserving_library(vault: SessionVault, record: SessionRecord) -> Sessi
 
 
 def _is_allowed_library_tab(url: str) -> bool:
-    cleaned = url.strip()
-    if not cleaned:
-        return True
-    parsed = urlparse(cleaned)
-    scheme = parsed.scheme.lower()
-    if scheme in {"about", "edge", "chrome", "devtools"}:
-        return True
-    if scheme != "https":
-        return False
-    host = (parsed.hostname or "").lower()
-    if host in LIBRARY_COOKIE_HOSTS:
-        return True
-    if host.endswith(".cityu.edu.mo"):
-        return True
-    return (
-        host == "login.microsoftonline.com"
-        or host.endswith(".microsoftonline.com")
-        or host.endswith(".msauth.net")
-    )
+    return _is_allowed_cdp_tab_url(url)
 
 
 def _verify_primo_cookies(cookies: list[StoredCookie]) -> bool:
@@ -249,6 +275,7 @@ def login_library_via_browser(
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-session-crashed-bubble",
+                "--disable-restore-session-state",
                 "--new-window",
                 PRIMO_ACCOUNT_URL,
             ]
@@ -263,7 +290,8 @@ def login_library_via_browser(
             deadline = time.monotonic() + max(30, timeout_seconds)
             verified_cookies: list[StoredCookie] = []
             last_primo_cookies: list[StoredCookie] = []
-            last_verified_fp: tuple[tuple[str, str, str], ...] | None = None
+            last_attempt_fp: tuple[tuple[str, str, str], ...] | None = None
+            last_attempt_at = 0.0
             verified = False
 
             while time.monotonic() < deadline:
@@ -309,16 +337,19 @@ def login_library_via_browser(
                 cookie_fp = tuple(
                     sorted((c.name, c.value, c.path) for c in candidate_cookies)
                 )
-                if (
-                    candidate_cookies
-                    and on_primo_page
-                    and cookie_fp != last_verified_fp
-                ):
-                    last_verified_fp = cookie_fp
-                    if _verify_primo_cookies(candidate_cookies):
-                        verified_cookies = candidate_cookies
-                        verified = True
-                        break
+                if candidate_cookies and on_primo_page:
+                    now_mono = time.monotonic()
+                    retry_ready = (
+                        cookie_fp != last_attempt_fp
+                        or (now_mono - last_attempt_at) >= LIBRARY_VERIFY_RETRY_SECONDS
+                    )
+                    if retry_ready:
+                        last_attempt_fp = cookie_fp
+                        last_attempt_at = now_mono
+                        if _verify_primo_cookies(candidate_cookies):
+                            verified_cookies = candidate_cookies
+                            verified = True
+                            break
                 time.sleep(1.0)
 
             if not verified:
@@ -334,9 +365,11 @@ def login_library_via_browser(
                     hint="請在開啟的瀏覽器視窗輸入 CityU 學號與 URP 密碼完成登入。",
                 )
 
-            return session_vault.merge_and_save(
-                lambda existing: merge_library_cookies(existing, verified_cookies)
-            )
+            def _merge_login(existing: SessionRecord | None) -> SessionRecord:
+                merged = merge_library_cookies(existing, verified_cookies)
+                return merged.model_copy(update={"login_lineage_id": new_login_lineage_id()})
+
+            return session_vault.merge_and_save(_merge_login)
         finally:
             _cdp_close_browser(_get_cdp_browser_ws(port), latest_page_ws)
             _terminate_browser_tree(proc)

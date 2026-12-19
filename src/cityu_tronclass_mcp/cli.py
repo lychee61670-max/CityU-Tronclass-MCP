@@ -362,6 +362,7 @@ def main(argv: list[str] | None = None) -> int:
                 vault=vault,
                 download_base_url=download_base_url,
                 allow_local_download_server=allow_local_download_server,
+                allow_insecure_http=args.insecure_http if transport == "streamable-http" else False,
                 profile=getattr(args, "profile", "full"),
             )
             if transport == "streamable-http":

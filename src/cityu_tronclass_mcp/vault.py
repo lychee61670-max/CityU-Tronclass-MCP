@@ -8,6 +8,7 @@ import errno
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import stat
 import subprocess
@@ -162,6 +163,12 @@ class SessionRecord(BaseModel):
     account_hint: str = ""
     base_url: str = BASE_URL
     urp_warning: str = ""
+    login_lineage_id: str = ""
+
+
+def new_login_lineage_id() -> str:
+    """Return an immutable lineage identifier for a new login/import event."""
+    return secrets.token_urlsafe(16)
 
 
 def _derive_env_fernet_key(raw: str) -> bytes:
@@ -215,34 +222,47 @@ SAFE_KEYRING_MODULE_PREFIXES = (
 UNSAFE_KEYRING_CLASS_MARKERS = ("plaintext", "encryptedkeyring", "filekeyring", "fail", "null")
 
 
-def _is_allowed_keyring_backend(backend: Any, *, depth: int = 0) -> bool:
+def _unwrap_safe_keyring_backend(backend: Any, *, depth: int = 0) -> Any | None:
     if backend is None or depth > 4:
-        return False
+        return None
     module = type(backend).__module__.lower()
     class_name = type(backend).__name__.lower()
     if module == "keyring.backends.chainer" or class_name == "chainerbackend":
         try:
             sub_backends = list(getattr(backend, "backends", ()) or ())
         except Exception:
-            return False
-        if not sub_backends:
-            return False
-        return _is_allowed_keyring_backend(sub_backends[0], depth=depth + 1)
+            return None
+        for sub in sub_backends:
+            allowed = _unwrap_safe_keyring_backend(sub, depth=depth + 1)
+            if allowed is not None:
+                return allowed
+        return None
     if any(marker in class_name for marker in UNSAFE_KEYRING_CLASS_MARKERS):
-        return False
-    return any(
+        return None
+    if any(
         module == prefix or module.startswith(f"{prefix}.")
         for prefix in SAFE_KEYRING_MODULE_PREFIXES
-    )
+    ):
+        return backend
+    return None
+
+
+def _resolve_safe_keyring_backend() -> Any | None:
+    """Return the concrete allowlisted native backend, never the mutable chain wrapper."""
+    try:
+        backend = keyring.get_keyring()
+    except Exception:
+        return None
+    return _unwrap_safe_keyring_backend(backend)
+
+
+def _is_allowed_keyring_backend(backend: Any, *, depth: int = 0) -> bool:
+    return _unwrap_safe_keyring_backend(backend, depth=depth) is not None
 
 
 def _keyring_backend_is_safe() -> bool:
     """Allow only native OS keyring backends (unwrapping ChainerBackend safely)."""
-    try:
-        backend = keyring.get_keyring()
-    except Exception:
-        return False
-    return _is_allowed_keyring_backend(backend)
+    return _resolve_safe_keyring_backend() is not None
 
 
 def _derive_passphrase_fernet_key(passphrase: str, salt: bytes) -> bytes:
@@ -398,7 +418,8 @@ class SessionVault:
             return False
 
     def _read_keyring_key(self) -> bytes | None:
-        if not _keyring_backend_is_safe():
+        backend = _resolve_safe_keyring_backend()
+        if backend is None:
             raise AppError(
                 "vault_keyring_unavailable",
                 "偵測到非原生的 keyring 後端（可能以明文檔案保存金鑰），已拒絕使用。",
@@ -410,7 +431,7 @@ class SessionVault:
             else (self._keyring_account,)
         )
         for account in candidate_accounts:
-            existing = keyring.get_password(APP_NAME, account)
+            existing = backend.get_password(APP_NAME, account)
             if existing:
                 self._used_keyring_account = account
                 return existing.encode("utf-8")
@@ -485,9 +506,12 @@ class SessionVault:
                     self._cached_key = ("keyring", key_bytes)
                     self._cached_key_stamp = self._key_cache_stamp("keyring")
                     return key_bytes
+                backend = _resolve_safe_keyring_backend()
+                if backend is None:
+                    raise AppError("vault_keyring_unavailable", "No safe keyring backend.")
                 generated = Fernet.generate_key().decode("utf-8")
-                keyring.set_password(APP_NAME, self._keyring_account, generated)
-                verified = keyring.get_password(APP_NAME, self._keyring_account)
+                backend.set_password(APP_NAME, self._keyring_account, generated)
+                verified = backend.get_password(APP_NAME, self._keyring_account)
                 if verified:
                     self._write_key_backend("keyring", keyring_account=self._keyring_account)
                     key_bytes = verified.encode("utf-8")
@@ -721,22 +745,24 @@ class SessionVault:
                 shutil.rmtree(agent_downloads, ignore_errors=True)
                 removed = True
             if not self._keyring_disabled():
-                allow_legacy = self._allow_legacy_keyring_account()
-                accounts = {self._keyring_account}
-                meta_account = str(meta_payload.get("keyring_account") or "")
-                if meta_account and (meta_account != KEYRING_ACCOUNT or allow_legacy):
-                    accounts.add(meta_account)
-                if self._used_keyring_account and (
-                    self._used_keyring_account != KEYRING_ACCOUNT or allow_legacy
-                ):
-                    accounts.add(self._used_keyring_account)
-                if allow_legacy:
-                    accounts.add(KEYRING_ACCOUNT)
-                for account in accounts:
-                    with contextlib.suppress(Exception):
-                        if keyring.get_password(APP_NAME, account) is not None:
-                            keyring.delete_password(APP_NAME, account)
-                            removed = True
+                backend = _resolve_safe_keyring_backend()
+                if backend is not None:
+                    allow_legacy = self._allow_legacy_keyring_account()
+                    accounts = {self._keyring_account}
+                    meta_account = str(meta_payload.get("keyring_account") or "")
+                    if meta_account and (meta_account != KEYRING_ACCOUNT or allow_legacy):
+                        accounts.add(meta_account)
+                    if self._used_keyring_account and (
+                        self._used_keyring_account != KEYRING_ACCOUNT or allow_legacy
+                    ):
+                        accounts.add(self._used_keyring_account)
+                    if allow_legacy:
+                        accounts.add(KEYRING_ACCOUNT)
+                    for account in accounts:
+                        with contextlib.suppress(Exception):
+                            if backend.get_password(APP_NAME, account) is not None:
+                                backend.delete_password(APP_NAME, account)
+                                removed = True
                 self._used_keyring_account = None
             return removed
 
@@ -849,4 +875,4 @@ def import_portable_session(bundle_text: str, passphrase: str) -> SessionRecord:
 
     if not record.cookies:
         raise AppError("invalid_session_bundle", "會話套件中不包含任何 Cookie。")
-    return record
+    return record.model_copy(update={"login_lineage_id": new_login_lineage_id()})

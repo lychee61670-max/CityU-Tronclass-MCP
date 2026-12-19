@@ -222,8 +222,12 @@ class RoomMockServer:
         self.booking_forms: list[dict[str, list[str]]] = []
         self.workflow_post_status = 200
         self.workflow_post_json: dict[str, Any] = {}
+        self.workflow_post_raw_text: str | None = None
+        self.workflow_post_content_type = "application/json"
         self.workflow_post_exc: Exception | None = None
         self.available_room_ids: list[str] | None = None
+        self.my_applications: list[tuple[str, str]] = []
+        self.record_successful_booking = True
 
     def _available_rooms(self, level_id: str) -> list[dict[str, Any]]:
         rooms = (
@@ -299,7 +303,38 @@ class RoomMockServer:
                 if self.workflow_post_exc is not None:
                     raise self.workflow_post_exc
                 self.booking_forms.append(parse_qs(request.content.decode("utf-8")))
+                if (
+                    self.record_successful_booking
+                    and 200 <= self.workflow_post_status < 300
+                ):
+                    app_no = str(9000 + len(self.my_applications) + 1)
+                    self.my_applications.append(
+                        (app_no, "圖書館（氹仔校區）研討室借用申請")
+                    )
+                if self.workflow_post_raw_text is not None:
+                    return httpx.Response(
+                        self.workflow_post_status,
+                        text=self.workflow_post_raw_text,
+                        headers={"Content-Type": self.workflow_post_content_type},
+                    )
                 return httpx.Response(self.workflow_post_status, json=self.workflow_post_json)
+        if path == "/urp/ican/workflow/my":
+            rows = []
+            for app_no, form_name in self.my_applications:
+                rows.append(
+                    f"<tr><td>{app_no} - Fake Name/F24TEST - {form_name}</td>"
+                    f"<td>{form_name}</td><td>Fake Name</td><td>圖書館</td>"
+                    f"<td>審批中</td><td>2026-12-19 10:00</td>"
+                    f'<td><a href="/urp/ican/workflow/{app_no}/history-task">查看</a></td></tr>'
+                )
+            return httpx.Response(
+                200,
+                text=(
+                    "<html><body><table><tbody>"
+                    + "".join(rows)
+                    + "</tbody></table></body></html>"
+                ),
+            )
         return httpx.Response(404)
 
 

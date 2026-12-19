@@ -1,7 +1,7 @@
 services:
   cityu-tronclass-mcp:
     build: .
-    image: cityu-tronclass-mcp:0.9.0
+    image: cityu-tronclass-mcp:0.9.1
     container_name: cityu-tronclass-mcp
     restart: unless-stopped
     # Loopback-only binding; do not change to 0.0.0.0 without TLS/HTTPS reverse proxy and a strong token.
@@ -12,6 +12,8 @@ services:
     environment:
       CITYU_TRONCLASS_MCP_HOME: /data
       CITYU_TRONCLASS_MCP_DISABLE_KEYRING: "1"
+      CITYU_TRONCLASS_MCP_PUBLIC_URL: ${CITYU_TRONCLASS_MCP_PUBLIC_URL:-http://127.0.0.1:8765}
+      CITYU_TRONCLASS_MCP_VAULT_KEY: ${CITYU_TRONCLASS_MCP_VAULT_KEY:-}
       CITYU_TRONCLASS_MCP_HTTP_TOKEN: ${CITYU_TRONCLASS_MCP_HTTP_TOKEN:?Please set a random CITYU_TRONCLASS_MCP_HTTP_TOKEN (for example secrets.token_urlsafe(32))}
     volumes:
       - cityu_mcp_data:/data

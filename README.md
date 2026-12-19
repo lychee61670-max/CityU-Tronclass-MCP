@@ -193,7 +193,7 @@ cityu-tronclass-mcp export-session \
       cityu-tronclass-mcp cityu-tronclass-mcp import-session --in -
 ```
 
-> 口令僅透過環境變數傳遞，請勿寫入命令參數或 shell history；匯入完成後可執行 `unset CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE`。容器預設停用 OS Keyring；若未設定 `CITYU_TRONCLASS_MCP_VAULT_KEY`，金鑰會以明文 `.vault.key` 與 `session.enc` 一起存放在資料卷中，建議透過環境變數或 Docker secret 注入金鑰。容器預設只綁定 loopback；對外部署請設定 TLS 或受信任的 HTTPS 反向代理，詳見 [SECURITY.md](SECURITY.md)。
+> 口令僅透過環境變數傳遞，請勿寫入命令參數或 shell history；匯入完成後可執行 `unset CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE`。容器預設停用 OS Keyring；若未設定 `CITYU_TRONCLASS_MCP_VAULT_KEY`，金鑰會以明文 `.vault.key` 與 `session.enc` 一起存放在資料卷中，建議透過環境變數或 Docker secret 注入金鑰。Compose 預設把下載入口設為 `http://127.0.0.1:8765`；若 Agent 從其他位址存取，請以 `CITYU_TRONCLASS_MCP_PUBLIC_URL` 覆寫為可達的 HTTPS 位址。容器預設只綁定 loopback；對外部署請設定 TLS 或受信任的 HTTPS 反向代理，詳見 [SECURITY.md](SECURITY.md)。
 
 ### 首次登入
 

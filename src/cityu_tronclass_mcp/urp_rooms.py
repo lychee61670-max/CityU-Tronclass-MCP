@@ -826,6 +826,14 @@ def extract_booking_html_error_message(
     if not html or "<" not in html:
         return ""
     soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style", "noscript", "template"]):
+        tag.decompose()
+    for node in list(soup.find_all(True)):
+        if getattr(node, "decomposed", False) or node.attrs is None:
+            continue
+        style = str(node.get("style") or "").lower().replace(" ", "")
+        if node.has_attr("hidden") or "display:none" in style or "visibility:hidden" in style:
+            node.decompose()
     for selector in (
         ".validation-summary-errors",
         ".field-validation-error",
@@ -839,7 +847,7 @@ def extract_booking_html_error_message(
             text = " ".join(el.get_text(" ", strip=True).split())
             if text:
                 return _redact_known_values(scrub_sensitive_fields(text[:400]), redact_values)
-    plain = html_to_plain_text(html, max_chars=600)
+    plain = " ".join(soup.get_text(" ", strip=True).split())[:600]
     rejection_markers = (
         "超過",
         "超过",

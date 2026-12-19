@@ -147,10 +147,30 @@ def _sanitize_record(value: Any, *, depth: int = 0) -> Any:
     return value
 
 
+def _primo_truthy(value: Any) -> bool:
+    """Parse Primo's mixed bool/string flags without treating ``"N"`` or ``"false"`` as true."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"y", "yes", "true", "1"}
+    return False
+
+
+def _lookup_ci(mapping: dict[str, Any], key: str) -> tuple[bool, Any]:
+    """Look up a key ignoring case and underscore/camelCase spelling differences."""
+    target = normalize_key_name(key).replace("_", "")
+    for candidate, value in mapping.items():
+        if normalize_key_name(str(candidate)).replace("_", "") == target:
+            return True, value
+    return False, None
+
+
 def _pick_first(mapping: dict[str, Any], *keys: str) -> Any:
     for key in keys:
-        val = mapping.get(key)
-        if val not in (None, ""):
+        found, val = _lookup_ci(mapping, key)
+        if found and val not in (None, ""):
             return val
     return None
 
@@ -161,7 +181,9 @@ def _extract_items(data: Any, candidate_keys: tuple[str, ...], *, depth: int = 0
     if not isinstance(data, dict) or depth > 3:
         return []
     for key in candidate_keys:
-        value = data.get(key)
+        found, value = _lookup_ci(data, key)
+        if not found:
+            continue
         if isinstance(value, list):
             return value
         if isinstance(value, dict):
@@ -194,7 +216,14 @@ def _format_loan(item: Any) -> dict[str, Any]:
         "sublocation",
     )
     call_number = _pick_first(sanitized, "callNumber", "call_number", "callnumber")
-    can_renew_val = _pick_first(sanitized, "canRenew", "can_renew", "canrenew")
+    can_renew = any(
+        _primo_truthy(value)
+        for value in (
+            _pick_first(sanitized, "canRenew", "can_renew", "canrenew"),
+            _pick_first(sanitized, "renew"),
+        )
+        if value is not None
+    )
     output: dict[str, Any] = {
         "loan_id": str(loan_id) if loan_id is not None else "",
         "title": str(title or ""),
@@ -204,7 +233,7 @@ def _format_loan(item: Any) -> dict[str, Any]:
         "status": str(sanitized.get("status") or ""),
         "location": str(location or ""),
         "call_number": str(call_number or ""),
-        "can_renew": str(sanitized.get("renew") or "").upper() == "Y" or bool(can_renew_val),
+        "can_renew": can_renew,
         "renewed": sanitized.get("renewed"),
         "details": sanitized,
     }
@@ -408,9 +437,23 @@ class LibraryAccountClient:
         loans_node = data.get("loans") if isinstance(data, dict) else {}
         items_raw = _extract_items(loans_node, ("loan", "loans"))
         loans = [loan for loan in (_format_loan(item) for item in items_raw) if loan]
-        showmore = loans_node.get("showmore") if isinstance(loans_node, dict) else []
-        has_more = bool(
-            isinstance(showmore, list) and showmore and str(showmore[0]).upper() == "Y"
+        found_showmore, showmore = (
+            _lookup_ci(loans_node, "showMore") if isinstance(loans_node, dict) else (False, None)
+        )
+        if isinstance(showmore, list):
+            has_more = bool(showmore) and _primo_truthy(showmore[0])
+        else:
+            has_more = found_showmore and _primo_truthy(showmore)
+        found_historic, historic_value = (
+            _lookup_ci(loans_node, "historicLoans")
+            if isinstance(loans_node, dict)
+            else (False, None)
+        )
+        historic_loans_available = found_historic and _primo_truthy(historic_value)
+        found_node_alerts, node_alerts = (
+            _lookup_ci(loans_node, "hasAlerts")
+            if isinstance(loans_node, dict)
+            else (False, None)
         )
         return {
             "ok": True,
@@ -419,14 +462,13 @@ class LibraryAccountClient:
             "count": len(loans),
             "has_more": has_more,
             "timezone": scrub_sensitive_fields(
-                loans_node.get("timezone") if isinstance(loans_node, dict) else ""
+                _pick_first(loans_node, "timezone") if isinstance(loans_node, dict) else ""
             ),
-            "historic_loans_available": (
-                str(loans_node.get("historicloans") or "").upper() != "N"
-                if isinstance(loans_node, dict)
-                else False
+            "historic_loans_available": historic_loans_available,
+            "has_alerts": (
+                _primo_truthy(_pick_first(payload, "hasAlerts") if isinstance(payload, dict) else None)
+                or (found_node_alerts and _primo_truthy(node_alerts))
             ),
-            "has_alerts": bool(payload.get("hasAlerts") or (isinstance(loans_node, dict) and loans_node.get("hasAlerts"))),
             "loans": loans,
             "source_path": path,
         }

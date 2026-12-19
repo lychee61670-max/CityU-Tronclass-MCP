@@ -507,7 +507,7 @@ def test_p0_6_and_p0_7_library_login_timeout_expired_cookie_and_status_split(
     with pytest.raises(AppError) as timeout_err:
         library_login.login_library_via_browser(timeout_seconds=30, ephemeral=True, vault=vault)
     assert timeout_err.value.code == "library_login_timeout"
-    assert verify_calls == 1  # Same anonymous cookie set verified only once across 3 iterations!
+    assert verify_calls == 3  # Retries are throttled by the 5s cooldown instead of locked forever.
 
 
 def test_p1_1_valid_download_ticket_survives_unauthenticated_probe_flood(isolated_env: Path) -> None:

@@ -37,7 +37,20 @@ PERSONAL_OWNER_CONTAINERS = frozenset(
         "applicants",
     }
 )
-PERSONAL_NAME_KEYS = frozenset({"name", "real_name", "nickname", "username", "user_name", "full_name", "display_name"})
+PERSONAL_NAME_KEYS = frozenset(
+    {
+        "name",
+        "real_name",
+        "nickname",
+        "username",
+        "user_name",
+        "full_name",
+        "display_name",
+        "chinese_name",
+        "first_name",
+        "last_name",
+    }
+)
 
 SENSITIVE_EXACT_KEYS = frozenset(
     {
@@ -48,8 +61,14 @@ SENSITIVE_EXACT_KEYS = frozenset(
         "cookie",
         "email",
         "email_address",
+        "login_name",
+        "chinese_name",
+        "first_name",
+        "last_name",
         "phone",
         "phone_number",
+        "phone_no",
+        "tel",
         "mobile",
         "mobile_phone",
         "telephone",
@@ -90,6 +109,7 @@ SENSITIVE_EXACT_KEYS = frozenset(
         "bank_account",
         "avatar",
         "avatar_url",
+        "avatar_big_url",
         "profile_picture",
         "photo",
         "photo_url",
@@ -112,8 +132,14 @@ _SENSITIVE_KEY_SUFFIXES = (
     "cookie",
     "email",
     "email_address",
+    "login_name",
+    "chinese_name",
+    "first_name",
+    "last_name",
     "phone",
     "phone_number",
+    "phone_no",
+    "tel",
     "mobile",
     "mobile_phone",
     "telephone",
@@ -150,6 +176,7 @@ _SENSITIVE_KEY_SUFFIXES = (
     "bank_account",
     "avatar",
     "avatar_url",
+    "avatar_big_url",
     "profile_picture",
     "photo",
     "photo_url",
@@ -164,6 +191,95 @@ _SENSITIVE_KEY_SUFFIXES = (
 )
 SENSITIVE_KEY_RE = re.compile(
     r"^(?:.*_)?(?:" + "|".join(re.escape(suffix) for suffix in _SENSITIVE_KEY_SUFFIXES) + r")$"
+)
+SENSITIVE_EMAIL_DIGIT_RE = re.compile(r"^(?:.*_)?email(?:_address)?\d+$")
+SENSITIVE_MEDIA_URL_RE = re.compile(
+    r"^(?:.*_)?(?:avatar|photo|profile_picture|profile_image)(?:_.*)?_url$"
+)
+
+# Only treat angle brackets as HTML when they look like real HTML tags. This
+# preserves plain text such as C++ templates (`std::vector<int>`) and math.
+HTML_TAG_NAMES = frozenset(
+    {
+        "a",
+        "abbr",
+        "article",
+        "aside",
+        "b",
+        "blockquote",
+        "body",
+        "br",
+        "button",
+        "caption",
+        "code",
+        "col",
+        "colgroup",
+        "dd",
+        "del",
+        "details",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "header",
+        "hr",
+        "html",
+        "i",
+        "iframe",
+        "img",
+        "input",
+        "label",
+        "li",
+        "link",
+        "main",
+        "meta",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "s",
+        "script",
+        "section",
+        "select",
+        "small",
+        "span",
+        "strong",
+        "style",
+        "sub",
+        "summary",
+        "sup",
+        "table",
+        "tbody",
+        "td",
+        "textarea",
+        "tfoot",
+        "th",
+        "thead",
+        "title",
+        "tr",
+        "u",
+        "ul",
+    }
+)
+HTML_TAG_RE = re.compile(
+    r"</?(?:" + "|".join(sorted(HTML_TAG_NAMES, key=len, reverse=True)) + r")(?:\s[^<>]*)?/?>",
+    re.IGNORECASE,
+)
+STUDENT_UID_TOKEN_RE = re.compile(r"\b[A-Za-z]{0,3}\d{6,}\b")
+USER_PATH_SEGMENT_RE = re.compile(
+    r"/(StudentClassList|students|users)/[^/?#]+",
+    re.IGNORECASE,
 )
 
 # Schema probes are extra conservative and redact by substring (including names).
@@ -226,7 +342,12 @@ def normalize_key_name(key: str) -> str:
 def is_sensitive_key(key: str) -> bool:
     """Return True for credential/PII keys in the data-response pipeline."""
     lowered = normalize_key_name(key)
-    return lowered in SENSITIVE_EXACT_KEYS or bool(SENSITIVE_KEY_RE.match(lowered))
+    return (
+        lowered in SENSITIVE_EXACT_KEYS
+        or bool(SENSITIVE_KEY_RE.match(lowered))
+        or bool(SENSITIVE_EMAIL_DIGIT_RE.match(lowered))
+        or bool(SENSITIVE_MEDIA_URL_RE.match(lowered))
+    )
 
 
 def is_probe_sensitive_key(key: str) -> bool:
@@ -235,11 +356,18 @@ def is_probe_sensitive_key(key: str) -> bool:
     return is_sensitive_key(lowered) or any(token in lowered for token in PROBE_SENSITIVE_KEY_TOKENS)
 
 
+def sanitize_path_identifiers(path: str) -> str:
+    """Mask student/user identifiers embedded in URL paths without changing structure."""
+    cleaned = path or "/"
+    cleaned = USER_PATH_SEGMENT_RE.sub(r"/\1/{uid}", cleaned)
+    return STUDENT_UID_TOKEN_RE.sub("{uid}", cleaned)
+
+
 def html_to_plain_text(value: str, *, max_chars: int = 8000) -> str:
     """Convert rich HTML fragments into normalized plain text bounded by `max_chars`."""
     if not value:
         return ""
-    if "<" in value and ">" in value:
+    if "<" in value and ">" in value and HTML_TAG_RE.search(value):
         soup = BeautifulSoup(value, "html.parser")
         for br in soup.find_all("br"):
             br.replace_with("\n")
@@ -261,6 +389,7 @@ def scrub_sensitive_fields(
     depth: int = 8,
     parent_key: str = "",
     strip_html_fields: bool = False,
+    _personal_context: bool = False,
 ) -> Any:
     """Redact credential/PII keys (including personal-container names), strip HTML, and bound depth."""
     if depth <= 0:
@@ -272,12 +401,15 @@ def scrub_sensitive_fields(
                 depth=depth - 1,
                 parent_key=parent_key,
                 strip_html_fields=strip_html_fields,
+                _personal_context=_personal_context,
             )
             for item in obj
         ]
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
-        in_personal_container = normalize_key_name(parent_key) in PERSONAL_OWNER_CONTAINERS
+        in_personal_container = (
+            _personal_context or normalize_key_name(parent_key) in PERSONAL_OWNER_CONTAINERS
+        )
         for k, v in obj.items():
             key_str = str(k)
             normalized = normalize_key_name(key_str)
@@ -291,6 +423,9 @@ def scrub_sensitive_fields(
                     depth=depth - 1,
                     parent_key=key_str,
                     strip_html_fields=strip_html_fields,
+                    _personal_context=(
+                        in_personal_container or normalized in PERSONAL_OWNER_CONTAINERS
+                    ),
                 )
         return cleaned
     return obj
