@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import math
 import os
@@ -10,11 +11,11 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable
-from http.cookiejar import Cookie
+from collections.abc import Callable, Iterable, Mapping
+from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
@@ -34,6 +35,7 @@ from .config import (
     configured_rpm,
 )
 from .errors import AppError
+from .privacy import sanitize_path_identifiers, strip_hidden_html
 from .vault import SessionRecord, SessionVault, StoredCookie
 
 
@@ -43,6 +45,106 @@ def _default_sleep(delay: float) -> None:
 
 def _is_library_cookie_domain(domain: str) -> bool:
     return domain.lstrip(".").lower() == PRIMO_HOST
+
+
+def _normalize_cookie_host(domain: str) -> str:
+    """Return the lower-case host portion of a stored or jar cookie domain."""
+    return str(domain or "").strip().lstrip(".").lower()
+
+
+def _cookie_is_domain_scoped(domain: str) -> bool:
+    """Return True when a cookie domain is explicitly domain-scoped (e.g. `.host`)."""
+    return str(domain or "").strip().startswith(".")
+
+
+def _canonical_stored_domain(domain: str) -> str:
+    host = _normalize_cookie_host(domain)
+    if not host:
+        return ""
+    return f".{host}" if _cookie_is_domain_scoped(domain) else host
+
+
+class _ScopedCookieJar(CookieJar):
+    """CookieJar that keeps one logical cookie per (name, host, path).
+
+    Python's ``CookieJar`` keys cookies by their raw domain string, so a host-only
+    cookie (``host``) and a ``Set-Cookie: ...; Domain=host`` cookie (``.host``)
+    coexist in separate buckets and are both sent on the next request. Updating
+    or deleting through this subclass reconciles both buckets so the newest
+    Set-Cookie instruction wins regardless of ``_cookies`` iteration order.
+    """
+
+    @staticmethod
+    def _matching_domains(cookies: dict[str, Any], domain: str) -> list[str]:
+        target = _normalize_cookie_host(domain)
+        return [
+            bucket_domain
+            for bucket_domain in cookies
+            if _normalize_cookie_host(bucket_domain) == target
+        ]
+
+    def set_cookie(self, cookie: Cookie) -> None:
+        with self._cookies_lock:
+            target_path = cookie.path or "/"
+            for bucket_domain in self._matching_domains(self._cookies, cookie.domain):
+                paths = self._cookies[bucket_domain]
+                for stored_path in list(paths):
+                    if (stored_path or "/") != target_path:
+                        continue
+                    paths[stored_path].pop(cookie.name, None)
+                    if not paths[stored_path]:
+                        paths.pop(stored_path, None)
+                if not paths:
+                    self._cookies.pop(bucket_domain, None)
+            super().set_cookie(cookie)
+
+    def clear(
+        self,
+        domain: str | None = None,
+        path: str | None = None,
+        name: str | None = None,
+    ) -> None:
+        if domain is None:
+            return super().clear(path=path, name=name)
+        if name is not None and path is None:
+            raise ValueError("domain and path must be given to remove a cookie by name")
+        target_path = None if path is None else (path or "/")
+        with self._cookies_lock:
+            removed = False
+            for bucket_domain in self._matching_domains(self._cookies, domain):
+                paths = self._cookies[bucket_domain]
+                if path is None and name is None:
+                    self._cookies.pop(bucket_domain, None)
+                    removed = True
+                    continue
+                for stored_path in list(paths):
+                    if target_path is not None and (stored_path or "/") != target_path:
+                        continue
+                    if name is None:
+                        paths.pop(stored_path, None)
+                        removed = True
+                        continue
+                    if name in paths[stored_path]:
+                        paths[stored_path].pop(name, None)
+                        removed = True
+                        if not paths[stored_path]:
+                            paths.pop(stored_path, None)
+                if not paths:
+                    self._cookies.pop(bucket_domain, None)
+            if not removed:
+                raise KeyError(domain)
+
+
+def install_scoped_cookie_jar(client: httpx.Client) -> None:
+    """Replace a client's jar with a scope-reconciling jar without losing cookies."""
+    cookies = getattr(client, "cookies", None)
+    jar = getattr(cookies, "jar", None)
+    if jar is None or isinstance(jar, _ScopedCookieJar):
+        return
+    scoped = _ScopedCookieJar(policy=getattr(jar, "_policy", None))
+    for cookie in list(jar):
+        scoped.set_cookie(cookie)
+    cookies.jar = scoped
 
 
 def _effective_lineage_for_subsystem(record: SessionRecord, subsystem: str) -> str:
@@ -226,12 +328,21 @@ def get_circuit_breaker_status(*, ensure_defaults: bool = True) -> dict[str, dic
 
 
 LOGIN_PATH_CANDIDATES = frozenset({"/login", "/user/login", "/cas/login", "/auth/login"})
+_LOGOUT_PATH_RE = re.compile(r"(?:^|/)(?:log[_-]?out|sign[_-]?out)(?:[./;]|$)", re.IGNORECASE)
 TRANSIENT_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def is_logout_redirect_url(url: str) -> bool:
+    """Return True when a URL points to a logout/sign-out endpoint rather than login."""
+    parsed = urlparse(url)
+    return bool(_LOGOUT_PATH_RE.search(parsed.path or ""))
 
 
 def is_login_redirect_url(url: str) -> bool:
     """Return True only when a URL points to an authentication host or login endpoint."""
     parsed = urlparse(url)
+    if is_logout_redirect_url(url):
+        return False
     host = (parsed.hostname or "").lower()
     if (
         host in {IDENTITY_HOST, LIBRARY_CAS_HOST, "login.microsoftonline.com"}
@@ -241,6 +352,126 @@ def is_login_redirect_url(url: str) -> bool:
         return True
     path = parsed.path.rstrip("/").lower()
     return path in LOGIN_PATH_CANDIDATES
+
+
+_EXTERNAL_SSO_EXACT_HOSTS = frozenset({"login.microsoftonline.com", "login.live.com"})
+_EXTERNAL_SSO_SUFFIXES = (".microsoftonline.com", ".msauth.net", ".msftauth.net", ".live.com")
+
+
+def is_external_sso_url(url: str) -> bool:
+    """Return True only for known Microsoft interactive SSO endpoints."""
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or port not in (None, 443):
+        return False
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return False
+    return host in _EXTERNAL_SSO_EXACT_HOSTS or host.endswith(_EXTERNAL_SSO_SUFFIXES)
+
+
+def _external_sso_app_error(url: str, *, status_code: int | None = None) -> AppError:
+    parsed = urlparse(url)
+    details: dict[str, Any] = {
+        "final_host": (parsed.hostname or "").lower().rstrip("."),
+        "final_path": sanitize_path_identifiers(parsed.path or "/"),
+    }
+    if status_code is not None:
+        details["status_code"] = status_code
+    return AppError(
+        "needs_browser_sso",
+        "請求被重導向至微軟統一身份認證，需要完整的瀏覽器 SSO 會話。",
+        hint="請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 完成一次登入後重試。",
+        details=details,
+    )
+
+
+def _split_content_disposition_parameters(value: str) -> list[str]:
+    """Split Content-Disposition parameters on semicolons outside quoted strings."""
+    parts: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    escaped = False
+    for char in value:
+        if escaped:
+            current.append(char)
+            escaped = False
+            continue
+        if in_quotes and char == "\\":
+            current.append(char)
+            escaped = True
+            continue
+        if char == '"':
+            in_quotes = not in_quotes
+        if char == ";" and not in_quotes:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    parts.append("".join(current))
+    return parts
+
+
+def _unquote_content_disposition_value(value: str) -> str:
+    raw = value.strip()
+    if not raw.startswith('"'):
+        return raw
+    chars: list[str] = []
+    index = 1
+    while index < len(raw):
+        char = raw[index]
+        if char == '"':
+            break
+        if char == "\\" and index + 1 < len(raw):
+            index += 1
+            char = raw[index]
+        chars.append(char)
+        index += 1
+    return "".join(chars).strip()
+
+
+def _decode_content_disposition_ext_value(value: str) -> str:
+    """Decode an RFC 5987 ext-value (charset'language'percent-encoded-value)."""
+    raw = _unquote_content_disposition_value(value)
+    if not raw:
+        return ""
+    charset, separator, remainder = raw.partition("'")
+    if not separator:
+        return ""
+    _language, separator, encoded = remainder.partition("'")
+    if not separator:
+        return ""
+    charset = charset.strip() or "utf-8"
+    try:
+        codecs.lookup(charset)
+        return unquote(encoded.strip(), encoding=charset, errors="replace").strip()
+    except (LookupError, UnicodeError, ValueError):
+        return ""
+
+
+def _filename_from_content_disposition(value: str) -> str:
+    """Extract a filename, preferring RFC 5987 filename* over RFC 6266 filename."""
+    if not value:
+        return ""
+    extended_filename = ""
+    plain_filename = ""
+    for parameter in _split_content_disposition_parameters(value):
+        if "=" not in parameter:
+            continue
+        name, raw_value = parameter.split("=", 1)
+        name = name.strip().lower()
+        if name == "filename*":
+            decoded = _decode_content_disposition_ext_value(raw_value)
+            if decoded:
+                extended_filename = decoded
+        elif name == "filename":
+            decoded = _unquote_content_disposition_value(raw_value)
+            if decoded and not plain_filename:
+                plain_filename = decoded
+    return (extended_filename or plain_filename).strip()
 
 
 def _parse_retry_after(header_val: str) -> float | None:
@@ -274,6 +505,7 @@ def request_with_retry(
     normalized_method = method.upper()
     sleep_fn = sleeper or _default_sleep
     last_exc: Exception | None = None
+    install_scoped_cookie_jar(client)
     for attempt in range(max_retries + 1):
         if circuit_breaker is not None:
             circuit_breaker.ensure_allowed()
@@ -417,37 +649,241 @@ def ensure_allowed_url(
         )
 
 
-def _looks_like_login_html(head: bytes) -> bool:
-    """Best-effort detection of an HTML login interstitial returned with HTTP 200."""
-    lowered = head.lower()
-    if not any(marker in lowered for marker in (b"<html", b"<!doctype html", b"<form", b"<title")):
+_LOGIN_HTML_MARKERS = (b"<html", b"<!doctype html", b"<form", b"<title")
+_LOGIN_HEURISTIC_EXEMPT_EXTENSIONS = frozenset(
+    {
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".shtml",
+        ".md",
+        ".markdown",
+        ".mdown",
+        ".mkd",
+        ".txt",
+        ".text",
+        ".rst",
+        ".csv",
+        ".tsv",
+        ".log",
+        ".json",
+        ".jsonl",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".properties",
+        ".py",
+        ".pyw",
+        ".ipynb",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".css",
+        ".scss",
+        ".sass",
+        ".less",
+        ".java",
+        ".kt",
+        ".kts",
+        ".scala",
+        ".groovy",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".hpp",
+        ".hh",
+        ".cs",
+        ".vb",
+        ".go",
+        ".rs",
+        ".swift",
+        ".m",
+        ".mm",
+        ".rb",
+        ".php",
+        ".pl",
+        ".pm",
+        ".lua",
+        ".r",
+        ".jl",
+        ".sql",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".fish",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".vue",
+        ".svelte",
+        ".tex",
+        ".bib",
+        ".asm",
+    }
+)
+_NON_HTML_TEXT_CONTENT_TYPES = frozenset(
+    {
+        "text/markdown",
+        "text/x-markdown",
+        "text/csv",
+        "text/tab-separated-values",
+        "text/css",
+        "text/javascript",
+        "application/javascript",
+        "application/x-javascript",
+        "application/json",
+        "text/json",
+        "application/xml",
+        "text/xml",
+        "application/yaml",
+        "application/x-yaml",
+        "application/toml",
+    }
+)
+_LOGIN_WORD_RE = re.compile(r"(?:log\s*in|login|sign\s*in|signin|登入|登录)")
+_LOGIN_PROMPT_RE = re.compile(
+    r"(?:please\s+(?:log\s*in|login|sign\s*in)|"
+    r"(?:log\s*in|login|sign\s*in)\s+to\s+continue|"
+    r"(?:login|sign[\s-]?in)\s+required|authentication\s+required|"
+    r"session\s+(?:has\s+)?(?:expired|timed?\s*out)|"
+    r"請(?:先)?登入|请(?:先)?登录|需要登入|需要登录|"
+    r"登入(?:以|後)?(?:繼續|继续)|登录(?:以|后)?(?:继续|繼續))"
+)
+_PASSWORD_FIELD_RE = re.compile(
+    r"""<(?:input|textarea)\b[^>]*(?:type|name|id)\s*=\s*["']?password\b"""
+)
+_USERNAME_FIELD_RE = re.compile(
+    r"""<(?:input|textarea)\b[^>]*(?:name|id)\s*=\s*["']?username\b"""
+)
+_FORM_ACTION_RE = re.compile(
+    r"""<form\b[^>]*\baction\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"""
+)
+_AUTH_ACTION_RE = re.compile(
+    r"(?:^|[/.])(?:login|log-in|signin|sign-in|cas|auth|sso)(?:[/.?&#]|$)|login\.microsoftonline\.com"
+)
+_JS_LOGIN_REDIRECT_RE = re.compile(
+    rb"""(?:window\.)?location(?:\.href)?\s*=\s*["'][^"']*"""
+    rb"""(?:/login|/signin|/sign-in|/cas/login|/auth/login|/user/login|login\.microsoftonline\.com)[^"']*["']"""
+    rb"""|location\.(?:replace|assign)\(\s*["'][^"']*"""
+    rb"""(?:/login|/signin|/sign-in|/cas/login|/auth/login|/user/login|login\.microsoftonline\.com)[^"']*["']"""
+)
+_SUBMIT_INPUT_RE = re.compile(r"""type\s*=\s*["']?submit\b""")
+
+
+def _strip_html_tags(value: str) -> str:
+    return " ".join(re.sub(r"<[^>]+>", " ", value).split())
+
+
+def _login_heuristic_filename_suffix(name: str) -> str:
+    raw = str(name or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        raw = urlparse(raw).path
+    raw = unquote(raw).replace("\\", "/")
+    base = raw.rsplit("/", 1)[-1]
+    if not base or "." not in base or (base.startswith(".") and base.count(".") == 1):
+        return ""
+    suffix = f".{base.rsplit('.', 1)[1].lower()}"
+    if not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
+        return ""
+    return suffix
+
+
+def _should_check_login_html(
+    headers_lower: Mapping[str, str],
+    *,
+    final_url: str,
+    current_url: str = "",
+    filename_hint: str = "",
+    has_cookies: bool = True,
+) -> bool:
+    """Return False for responses that are requested files rather than login interstitials."""
+    if not has_cookies:
+        # Signed object-storage/public URLs are downloaded without auth cookies; an HTML
+        # body there is the requested object, not a login challenge for the user's session.
         return False
-    if re.search(rb"""(?:type|name|id)\s*=\s*["']?password\b""", lowered):
+    disposition = headers_lower.get("content-disposition", "")
+    if disposition and disposition.split(";", 1)[0].strip().lower() == "attachment":
+        return False
+    names = [filename_hint, _filename_from_content_disposition(disposition)]
+    for url in (final_url, current_url):
+        if url:
+            names.append(unquote(urlparse(url).path))
+    for name in names:
+        if _login_heuristic_filename_suffix(name) in _LOGIN_HEURISTIC_EXEMPT_EXTENSIONS:
+            return False
+    media_type = headers_lower.get("content-type", "").split(";", 1)[0].strip().lower()
+    return media_type not in _NON_HTML_TEXT_CONTENT_TYPES
+
+
+def _looks_like_login_html(head: bytes) -> bool:
+    """Best-effort detection of an HTML login interstitial returned with HTTP 200.
+
+    Scripts, styles, comments, and hidden elements are ignored; a page only counts as
+    a login interstitial when visible login fields/actions/challenges are present.
+    """
+    if not head:
+        return False
+    lowered = head.lower()
+    if not lowered.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<"):
+        return False
+    if not any(marker in lowered for marker in _LOGIN_HTML_MARKERS):
+        return False
+    if _JS_LOGIN_REDIRECT_RE.search(lowered):
         return True
-    if any(
-        marker in lowered
-        for marker in (
-            b"login.microsoftonline.com",
-            b"/cas/login",
-            b"/auth/login",
-            b"/user/login",
-            b"name=\"username\"",
-            b"name='username'",
-            b"id=\"username\"",
-            b"id='username'",
-        )
-    ):
+    html_text = head.decode("utf-8", errors="replace")
+    cleaned = strip_hidden_html(html_text)
+    cleaned_lower = cleaned.lower()
+    if not any(tag in cleaned_lower for tag in ("<html", "<head", "<body", "<form", "<title", "<input")):
+        return False
+    if _PASSWORD_FIELD_RE.search(cleaned_lower):
         return True
-    return any(
-        marker in lowered or marker in head
-        for marker in (
-            b"login",
-            b"sign in",
-            b"sign-in",
-            "登入".encode(),
-            "登录".encode(),
-        )
-    )
+    if _USERNAME_FIELD_RE.search(cleaned_lower) and "<form" in cleaned_lower:
+        return True
+    for marker in ("login.microsoftonline.com", "/cas/login", "/auth/login", "/user/login"):
+        if marker in cleaned_lower:
+            return True
+    action_match = _FORM_ACTION_RE.search(cleaned_lower)
+    if action_match:
+        action = next((group for group in action_match.groups() if group is not None), "")
+        if _AUTH_ACTION_RE.search(action):
+            return True
+    for segment in re.split(r"</form\s*>", cleaned_lower):
+        start = segment.find("<form")
+        if start == -1:
+            continue
+        form = segment[start:]
+        if _USERNAME_FIELD_RE.search(form) and (
+            _SUBMIT_INPUT_RE.search(form) or "<button" in form
+        ):
+            return True
+        if _LOGIN_WORD_RE.search(form) and any(
+            tag in form for tag in ("<input", "<button", "<select", "<textarea")
+        ):
+            return True
+    title_match = re.search(r"<title\b[^>]*>(.*?)(?:</title\s*>|$)", cleaned_lower, re.S)
+    if title_match and _LOGIN_WORD_RE.search(_strip_html_tags(title_match.group(1))):
+        return True
+    for heading in re.findall(r"<h[123]\b[^>]*>(.*?)</h[123]\s*>", cleaned_lower, re.S):
+        if _LOGIN_WORD_RE.search(_strip_html_tags(heading)) and (
+            "<form" in cleaned_lower or "<input" in cleaned_lower
+        ):
+            return True
+    visible_text = _strip_html_tags(cleaned).lower()
+    if _LOGIN_PROMPT_RE.search(visible_text):
+        return True
+    compact = visible_text.strip(" .!！。…:-_")
+    return bool(compact and _LOGIN_WORD_RE.fullmatch(compact))
 
 
 def stream_download_verified(
@@ -465,10 +901,18 @@ def stream_download_verified(
     size_error_code: str = "file_too_large",
     fetch_error_code: str = "download_failed",
     expect_pdf: bool | None = None,
+    filename_hint: str = "",
 ) -> tuple[Path, dict[str, str], str]:
     """Stream a file to disk safely, checking every redirect hop and aborting on size overflow."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     current_url = url
+    has_cookies = False
+    if cookies is not None:
+        try:
+            has_cookies = len(cookies.jar) > 0
+        except (AttributeError, TypeError):
+            has_cookies = True
+    effective_filename_hint = filename_hint or dest_path.name
     ensure_allowed_url(
         current_url,
         allowed_hosts=allowed_hosts,
@@ -489,6 +933,7 @@ def stream_download_verified(
         client_kwargs["transport"] = transport
 
     with httpx.Client(**client_kwargs) as client:
+        install_scoped_cookie_jar(client)
         for _ in range(max_hops):
             if is_login_redirect_url(current_url):
                 raise AppError(
@@ -528,6 +973,8 @@ def stream_download_verified(
                         continue
 
                     if resp.status_code >= 400:
+                        if has_cookies and resp.status_code in (401, 403):
+                            raise _not_authenticated_error(f"HTTP {resp.status_code}")
                         raise AppError(fetch_error_code, f"下載失敗（HTTP {resp.status_code}）。")
 
                     content_len = resp.headers.get("content-length")
@@ -548,10 +995,18 @@ def stream_download_verified(
                         if expect_pdf is not None
                         else (
                             dest_path.suffix.lower() == ".pdf"
+                            or _login_heuristic_filename_suffix(effective_filename_hint) == ".pdf"
                             or urlparse(final_url).path.lower().endswith(".pdf")
                             or urlparse(current_url).path.lower().endswith(".pdf")
                             or "application/pdf" in content_type
                         )
+                    )
+                    login_check_active = _should_check_login_html(
+                        headers_lower,
+                        final_url=final_url,
+                        current_url=current_url,
+                        filename_hint=effective_filename_hint,
+                        has_cookies=has_cookies,
                     )
                     if require_pdf and "text/html" in content_type:
                         raise AppError(
@@ -591,7 +1046,7 @@ def stream_download_verified(
                                     )
                                 pdf_magic_checked = True
                             if not require_pdf and not html_checked and len(head) >= 8192:
-                                if _looks_like_login_html(bytes(head)):
+                                if login_check_active and _looks_like_login_html(bytes(head)):
                                     raise AppError(
                                         "not_authenticated",
                                         "下載會話已失效：伺服器回傳登入頁面而非檔案。",
@@ -613,7 +1068,12 @@ def stream_download_verified(
                                 fetch_error_code,
                                 "下載內容不是有效的 PDF 檔案（缺少 %PDF- 標頭）。",
                             )
-                    if not require_pdf and not html_checked and _looks_like_login_html(head_bytes):
+                    if (
+                        not require_pdf
+                        and not html_checked
+                        and login_check_active
+                        and _looks_like_login_html(head_bytes)
+                    ):
                         raise AppError(
                             "not_authenticated",
                             "下載會話已失效：伺服器回傳登入頁面而非檔案。",
@@ -639,6 +1099,41 @@ def normalize_cookie_key(name: str, domain: str, path: str = "/") -> tuple[str, 
     return (name, domain.lstrip(".").lower(), path or "/")
 
 
+def _normalized_stored_cookie(cookie: StoredCookie) -> StoredCookie:
+    host = _normalize_cookie_host(cookie.domain)
+    if not host:
+        host = str(cookie.domain or "")
+    domain = f".{host}" if _cookie_is_domain_scoped(cookie.domain) and host else host
+    return StoredCookie(
+        name=cookie.name,
+        value=cookie.value,
+        domain=domain,
+        path=cookie.path or "/",
+        expires=cookie.expires,
+    )
+
+
+def _same_cookie_state(first: StoredCookie, second: StoredCookie) -> bool:
+    return (
+        first.name == second.name
+        and first.value == second.value
+        and (first.path or "/") == (second.path or "/")
+        and _canonical_stored_domain(first.domain) == _canonical_stored_domain(second.domain)
+        and first.expires == second.expires
+    )
+
+
+def _updated_stored_domain(host: str, raw_domain: str, baseline: StoredCookie | None) -> str:
+    domain_scoped = _cookie_is_domain_scoped(raw_domain)
+    if domain_scoped and baseline is not None and not _cookie_is_domain_scoped(baseline.domain):
+        # Never widen an existing host-only cookie into a domain cookie while merging
+        # a server update; keeping it host-only avoids reintroducing the old split.
+        domain_scoped = False
+    if domain_scoped and host:
+        return f".{host}"
+    return host or TRONCLASS_HOST
+
+
 def persist_cookie_jar_updates(
     vault: SessionVault,
     record: SessionRecord,
@@ -648,47 +1143,70 @@ def persist_cookie_jar_updates(
 ) -> None:
     """Merge refreshed allowlisted cookies (and remove server-deleted ones) in SessionVault."""
     now = time.time()
-    jar_map: dict[tuple[str, str, str], StoredCookie] = {}
+    initial_map: dict[tuple[str, str, str], StoredCookie] = {}
+    initial_states: dict[tuple[str, str, str], list[StoredCookie]] = {}
+    for cookie in record.cookies:
+        canonical = _normalized_stored_cookie(cookie)
+        key = normalize_cookie_key(canonical.name, canonical.domain, canonical.path)
+        initial_map[key] = canonical
+        initial_states.setdefault(key, []).append(canonical)
+
+    def _is_baseline(key: tuple[str, str, str], cookie: StoredCookie) -> bool:
+        return any(_same_cookie_state(cookie, state) for state in initial_states.get(key, ()))
+
+    candidates: dict[tuple[str, str, str], list[tuple[tuple[Any, ...], StoredCookie]]] = {}
+    expired_keys: set[tuple[str, str, str]] = set()
     for cookie in jar:
-        domain = (cookie.domain or "").lstrip(".").lower()
-        if domain not in ALLOWED_SESSION_COOKIE_HOSTS:
+        host = _normalize_cookie_host(cookie.domain)
+        if host not in ALLOWED_SESSION_COOKIE_HOSTS:
             continue
-        if not cookie.name or not cookie.value:
+        name = str(cookie.name or "")
+        value = str(cookie.value or "")
+        if not name:
             continue
         exp = int(cookie.expires) if cookie.expires is not None else None
-        if exp is not None and exp <= now:
-            continue
         path = cookie.path or "/"
-        key = normalize_cookie_key(cookie.name, domain, path)
-        jar_map[key] = StoredCookie(
-            name=cookie.name,
-            value=cookie.value,
-            domain=domain or TRONCLASS_HOST,
+        key = normalize_cookie_key(name, host, path)
+        baseline = initial_map.get(key)
+        if exp is not None and exp <= now:
+            if not value or baseline is None or value == baseline.value:
+                expired_keys.add(key)
+            continue
+        if not value:
+            continue
+        stored_domain = _updated_stored_domain(host, cookie.domain, baseline)
+        candidate = StoredCookie(
+            name=name,
+            value=value,
+            domain=stored_domain,
             path=path,
             expires=exp,
         )
+        changed = baseline is None or not _same_cookie_state(candidate, baseline)
+        # Deterministically prefer a value that changed relative to the sent baseline
+        # (the fresh Set-Cookie) rather than depending on CookieJar bucket order.
+        priority = (
+            1 if changed else 0,
+            1 if _cookie_is_domain_scoped(cookie.domain) else 0,
+            1 if exp is not None else 0,
+            exp if exp is not None else -1,
+            value,
+        )
+        candidates.setdefault(key, []).append((priority, candidate))
+    jar_map = {
+        key: max(options, key=lambda item: item[0])[1]
+        for key, options in candidates.items()
+    }
 
-    removed_keys = (sent_keys - set(jar_map.keys())) if sent_keys else set()
+    removed_keys = ((sent_keys - set(jar_map.keys())) if sent_keys else set()) | {
+        key for key in expired_keys if key not in jar_map
+    }
     if not jar_map and not removed_keys:
         return
-    initial_map: dict[tuple[str, str, str], StoredCookie] = {}
-    for cookie in record.cookies:
-        key = normalize_cookie_key(cookie.name, cookie.domain, cookie.path)
-        initial_map[key] = StoredCookie(
-            name=cookie.name,
-            value=cookie.value,
-            domain=cookie.domain.lstrip(".").lower(),
-            path=cookie.path or "/",
-            expires=cookie.expires,
-        )
     changed_domains: set[str] = {key[1] for key in removed_keys}
     for key, updated in jar_map.items():
         baseline = initial_map.get(key)
-        if (
-            baseline is None
-            or baseline.value != updated.value
-            or baseline.expires != updated.expires
-        ):
+        if baseline is None or not _same_cookie_state(baseline, updated):
             changed_domains.add(key[1])
 
     def _merge(latest: SessionRecord) -> SessionRecord | None:
@@ -701,27 +1219,22 @@ def persist_cookie_jar_updates(
         merged: dict[tuple[str, str, str], StoredCookie] = {}
         changed = False
         for existing in latest.cookies:
-            norm_key = normalize_cookie_key(existing.name, existing.domain, existing.path)
-            if norm_key in removed_keys:
-                baseline = initial_map.get(norm_key)
-                if (
-                    baseline is not None
-                    and baseline.value == existing.value
-                    and baseline.expires == existing.expires
-                ):
-                    changed = True
-                    continue
-            normalized_domain = norm_key[1] or existing.domain
-            if existing.domain != normalized_domain and norm_key in merged:
+            canonical = _normalized_stored_cookie(existing)
+            norm_key = normalize_cookie_key(canonical.name, canonical.domain, canonical.path)
+            if norm_key in removed_keys and _is_baseline(norm_key, canonical):
                 changed = True
                 continue
-            merged[norm_key] = StoredCookie(
-                name=existing.name,
-                value=existing.value,
-                domain=normalized_domain,
-                path=norm_key[2],
-                expires=existing.expires,
-            )
+            if norm_key in merged:
+                changed = True
+                previous = merged[norm_key]
+                if (
+                    not _is_baseline(norm_key, previous)
+                    and _is_baseline(norm_key, canonical)
+                ):
+                    continue
+                merged[norm_key] = canonical
+                continue
+            merged[norm_key] = canonical
 
         for key, upd in jar_map.items():
             prev = merged.get(key)
@@ -734,10 +1247,10 @@ def persist_cookie_jar_updates(
             if prev is None:
                 # Do not resurrect a cookie deleted by a newer request.
                 continue
-            if prev.value != baseline.value or prev.expires != baseline.expires:
+            if not _is_baseline(key, prev):
                 # A newer request already rotated this cookie; never roll it back.
                 continue
-            if prev.value != upd.value or prev.expires != upd.expires:
+            if not _same_cookie_state(prev, upd):
                 merged[key] = upd
                 changed = True
         if not changed:
@@ -749,27 +1262,28 @@ def persist_cookie_jar_updates(
         return
 
 
-def build_valid_cookies(
-    record: SessionRecord,
+def build_cookie_jar(
+    cookies: Iterable[StoredCookie],
     *,
     allowed_hosts: Iterable[str] | None = None,
 ) -> httpx.Cookies:
-    """Build an httpx.Cookies jar skipping expired or disallowed cookies."""
+    """Build a scope-reconciling cookie jar skipping expired or disallowed cookies."""
     now = time.time()
-    jar = httpx.Cookies()
+    jar = httpx.Cookies(_ScopedCookieJar())
     permitted = (
         {host.lstrip(".").lower() for host in allowed_hosts}
         if allowed_hosts is not None
         else set(ALLOWED_SESSION_COOKIE_HOSTS)
     )
-    for cookie in record.cookies:
+    for cookie in cookies:
         if not cookie.name or not cookie.value:
             continue
         if cookie.expires is not None and cookie.expires <= now:
             continue
-        domain = cookie.domain.lstrip(".").lower()
-        if domain not in permitted or domain not in ALLOWED_SESSION_COOKIE_HOSTS:
+        host = _normalize_cookie_host(cookie.domain)
+        if host not in permitted or host not in ALLOWED_SESSION_COOKIE_HOSTS:
             continue
+        domain_scoped = _cookie_is_domain_scoped(cookie.domain)
         expires = int(cookie.expires) if cookie.expires is not None else None
         jar.jar.set_cookie(
             Cookie(
@@ -778,9 +1292,9 @@ def build_valid_cookies(
                 value=cookie.value,
                 port=None,
                 port_specified=False,
-                domain=domain,
-                domain_specified=True,
-                domain_initial_dot=False,
+                domain=f".{host}" if domain_scoped else host,
+                domain_specified=domain_scoped,
+                domain_initial_dot=domain_scoped,
                 path=cookie.path or "/",
                 path_specified=True,
                 secure=True,
@@ -793,6 +1307,15 @@ def build_valid_cookies(
             )
         )
     return jar
+
+
+def build_valid_cookies(
+    record: SessionRecord,
+    *,
+    allowed_hosts: Iterable[str] | None = None,
+) -> httpx.Cookies:
+    """Build an httpx.Cookies jar skipping expired or disallowed cookies."""
+    return build_cookie_jar(record.cookies, allowed_hosts=allowed_hosts)
 
 
 def collect_jar_keys(jar: httpx.Cookies) -> set[tuple[str, str, str]]:
@@ -897,6 +1420,8 @@ class TronClassHttpClient:
             raise _not_authenticated_error()
         sent_keys = collect_jar_keys(cookies)
         current_url = self._resolve_url(path_or_url)
+        if allow_identity_redirect and is_external_sso_url(current_url):
+            raise _external_sso_app_error(current_url)
         self._ensure_allowed_host(current_url)
 
         client_kwargs: dict[str, Any] = {
@@ -912,6 +1437,8 @@ class TronClassHttpClient:
 
         with httpx.Client(**client_kwargs) as client:
             for hop in range(max_hops):
+                if allow_identity_redirect and is_external_sso_url(current_url):
+                    raise _external_sso_app_error(current_url)
                 self._ensure_allowed_host(current_url)
                 try:
                     response = request_get_with_retry(
@@ -937,8 +1464,13 @@ class TronClassHttpClient:
                         return response
                     location = response.headers.get("location", "")
                     if not location:
-                        break
+                        persist_cookie_jar_updates(
+                            self.vault, record, client.cookies.jar, sent_keys=sent_keys
+                        )
+                        return response
                     next_url = urljoin(current_url, location)
+                    if allow_identity_redirect and is_external_sso_url(next_url):
+                        raise _external_sso_app_error(next_url, status_code=response.status_code)
                     if not allow_identity_redirect and is_login_redirect_url(next_url):
                         raise _not_authenticated_error("會話已失效並被重導向至統一認證")
                     current_url = next_url
@@ -984,6 +1516,7 @@ class TronClassHttpClient:
         @contextlib.contextmanager
         def _cm():
             with httpx.Client(**client_kwargs) as client:
+                install_scoped_cookie_jar(client)
                 self.circuit_breaker.ensure_allowed()
                 self.rate_limiter.wait()
                 try:

@@ -125,18 +125,71 @@ _RAW_PRIMO_SAFE_KEYS = (
 PRIMO_SAFE_KEYS = frozenset(normalize_key_name(key) for key in _RAW_PRIMO_SAFE_KEYS)
 PRIMO_SAFE_COLLAPSED = frozenset(key.replace("_", "") for key in PRIMO_SAFE_KEYS)
 PRIMO_DROP_NORMALIZED = frozenset(normalize_key_name(key) for key in PRIMO_DROP_KEYS)
+_PRIMO_EXEMPT_KEYS = frozenset({"author"})
+_PRIMO_COLLECTION_META_KEYS = frozenset(
+    normalize_key_name(key).replace("_", "")
+    for key in ("showMore", "hasMore", "historicLoans", "timezone", "hasAlerts", "count", "total")
+)
 _PRIMO_AUTH_ERROR_CODES = frozenset({"401", "403", "0002", "0003", "0004"})
 _PRIMO_AUTH_MESSAGE_TOKENS = (
-    "expired",
-    "unauthor",
+    "unauthorized",
+    "unauthorised",
+    "unauthenticated",
+    "not authenticated",
     "not login",
     "not logged",
     "login required",
-    "session",
-    "token",
-    "jwt",
-    "patron",
-    "unauthenticated",
+    "patron not logged",
+    "invalid patron",
+    "session expired",
+    "session has expired",
+    "session is expired",
+    "session timeout",
+    "session timed out",
+    "session has timed out",
+    "session is timed out",
+    "login expired",
+    "login has expired",
+    "login is expired",
+    "login timeout",
+    "login timed out",
+    "login has timed out",
+    "expired login",
+    "invalid session",
+    "expired session",
+    "token expired",
+    "token has expired",
+    "token is expired",
+    "token timeout",
+    "token timed out",
+    "token has timed out",
+    "invalid token",
+    "expired token",
+    "jwt expired",
+    "jwt has expired",
+    "jwt timed out",
+    "authentication expired",
+    "authentication has expired",
+    "authentication timeout",
+    "authentication timed out",
+    "authentication has timed out",
+    "auth expired",
+    "auth has expired",
+    "auth timeout",
+    "auth timed out",
+    "authentication required",
+    "authentication failed",
+    "reauthentication required",
+    "re-authentication required",
+    "please log in again",
+    "please login again",
+    "please sign in again",
+    "please re-login",
+    "please relogin",
+    "must log in again",
+    "must login again",
+    "must sign in again",
+    "invalid credentials",
 )
 
 
@@ -155,9 +208,9 @@ def _sanitize_record(value: Any, *, depth: int = 0) -> Any:
             if normalized not in PRIMO_SAFE_KEYS and normalized.replace("_", "") not in PRIMO_SAFE_COLLAPSED:
                 continue
             cleaned[key_str] = _sanitize_record(item, depth=depth + 1)
-        return scrub_sensitive_fields(cleaned)
+        return scrub_sensitive_fields(cleaned, exempt_keys=_PRIMO_EXEMPT_KEYS)
     if isinstance(value, str):
-        return scrub_sensitive_fields(value)
+        return scrub_sensitive_fields(value, exempt_keys=_PRIMO_EXEMPT_KEYS)
     return value
 
 
@@ -166,6 +219,30 @@ def _primo_truthy(value: Any) -> bool:
     if value is None:
         return False
     return value is True or str(value).strip().lower() in {"y", "yes", "true", "1"}
+
+
+def _primo_errors_present(value: Any) -> bool:
+    """Return whether a Primo ``errors`` field carries an actual error payload."""
+    if value is None or value is False:
+        return False
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().casefold() not in {"", "false", "0", "no", "none", "null"}
+    if isinstance(value, (list, tuple, dict, set, frozenset)):
+        return bool(value)
+    return bool(value)
+
+
+def _primo_auth_failure(error_code: str, error_message: str) -> bool:
+    """Classify only explicit authentication codes/phrases as re-login failures."""
+    normalized_code = error_code.strip().casefold()
+    if normalized_code in _PRIMO_AUTH_ERROR_CODES:
+        return True
+    normalized_message = " ".join(error_message.casefold().split())
+    return any(token in normalized_message for token in _PRIMO_AUTH_MESSAGE_TOKENS)
 
 
 def _parse_money(value: Any) -> float | None:
@@ -222,7 +299,7 @@ def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
     error_container = False
     code = ""
     message = ""
-    if errors_found and errors_value not in (None, "", [], {}):
+    if errors_found and _primo_errors_present(errors_value):
         error_container = True
         first: Any = errors_value
         if isinstance(errors_value, list) and errors_value:
@@ -311,9 +388,16 @@ def _extract_items(data: Any, candidate_keys: tuple[str, ...], *, depth: int = 0
         if isinstance(value, list):
             return value
         if isinstance(value, dict):
-            nested = _extract_items(value, candidate_keys, depth=depth + 1)
-            if nested:
-                return nested
+            if any(_lookup_ci(value, nested_key)[0] for nested_key in candidate_keys):
+                return _extract_items(value, candidate_keys, depth=depth + 1)
+            only_collection_metadata = bool(value) and all(
+                normalize_key_name(str(nested_key)).replace("_", "") in _PRIMO_COLLECTION_META_KEYS
+                for nested_key in value
+            )
+            if value and not only_collection_metadata:
+                # Primo may return a single object where its list endpoint otherwise
+                # returns an array (for example {"loans": {"loan": {...}}}).
+                return [value]
     return []
 
 
@@ -537,12 +621,7 @@ class LibraryAccountClient:
             )
         failed, error_code, error_message = _classify_primo_error(payload)
         if failed:
-            lowered_message = error_message.lower()
-            lowered_code = error_code.lower()
-            if error_code in _PRIMO_AUTH_ERROR_CODES or any(
-                token in lowered_message or token in lowered_code
-                for token in _PRIMO_AUTH_MESSAGE_TOKENS
-            ):
+            if _primo_auth_failure(error_code, error_message):
                 raise AppError(
                     "library_login_required",
                     "圖書館個人帳戶尚未登入或登入已失效。",
@@ -676,7 +755,14 @@ class LibraryAccountClient:
             "source_path": path,
         }
 
-    def get_account(self, *, section: str = "summary", loan_type: str = "active") -> dict[str, Any]:
+    def get_account(
+        self,
+        *,
+        section: str = "summary",
+        loan_type: str = "active",
+        bulk: int = 50,
+        offset: int = 1,
+    ) -> dict[str, Any]:
         """Return an account summary or a specific section (`loans`, `requests`, `fines`, `blocks`)."""
         normalized = (section or "summary").strip().lower()
         allowed = {"summary", "loans", "requests", "fines", "blocks", "all"}
@@ -692,7 +778,7 @@ class LibraryAccountClient:
             "section": normalized,
         }
         if normalized == "loans":
-            output["loans"] = self.get_loans(loan_type=loan_type)
+            output["loans"] = self.get_loans(loan_type=loan_type, bulk=bulk, offset=offset)
             return output
         if normalized == "requests":
             output["requests"] = self.get_requests()
@@ -706,7 +792,7 @@ class LibraryAccountClient:
 
         output["counters"] = self.get_counters()
         if normalized in {"summary", "all"}:
-            output["loans"] = self.get_loans(loan_type=loan_type)
+            output["loans"] = self.get_loans(loan_type=loan_type, bulk=bulk, offset=offset)
         if normalized == "all":
             output["requests"] = self.get_requests()
             output["fines"] = self.get_fines()
@@ -756,6 +842,44 @@ class LibraryAccountClient:
             hint="請先分批手動續借，或稍後再試。",
         )
 
+    def _find_active_loan(self, loan_id: str) -> dict[str, Any] | None:
+        """Search active-loans pages for one loan, stopping as soon as it is found."""
+        seen_markers: set[tuple[str, str, str, str]] = set()
+        offset = 1
+        max_pages = 50
+        for _ in range(max_pages):
+            page = self.get_loans(loan_type="active", bulk=100, offset=offset)
+            page_loans = [loan for loan in (page.get("loans") or []) if isinstance(loan, dict)]
+            target = next((loan for loan in page_loans if loan.get("loan_id") == loan_id), None)
+            if target is not None:
+                return target
+            if not page.get("has_more"):
+                return None
+            added = 0
+            for loan in page_loans:
+                marker = (
+                    str(loan.get("loan_id") or "").strip(),
+                    str(loan.get("title") or ""),
+                    str(loan.get("due_date") or ""),
+                    str(loan.get("loan_date") or ""),
+                )
+                if marker in seen_markers:
+                    continue
+                seen_markers.add(marker)
+                added += 1
+            if not page_loans or added == 0:
+                raise AppError(
+                    "library_renew_preview_incomplete",
+                    "圖書館借閱清單分頁未完整取得，無法確認目標借閱項目是否存在，已拒絕續借。",
+                    hint="請稍後重試；本次尚未提交任何續借。",
+                )
+            offset += 1
+        raise AppError(
+            "library_renew_preview_incomplete",
+            "圖書館借閱清單超過安全分頁上限，無法確認目標借閱項目是否存在，已拒絕續借。",
+            hint="請稍後重試；本次尚未提交任何續借。",
+        )
+
     def renew_loans(
         self,
         *,
@@ -786,9 +910,7 @@ class LibraryAccountClient:
                     )
                 action = "renew_all"
             else:
-                active = self.get_loans(loan_type="active", bulk=100)
-                loans = active.get("loans") or []
-                target = next((loan for loan in loans if loan.get("loan_id") == cleaned_id), None)
+                target = self._find_active_loan(cleaned_id)
                 if target is None:
                     raise AppError("loan_not_found", f"找不到借閱項目：{cleaned_id}")
                 if not target.get("can_renew"):
@@ -828,6 +950,12 @@ class LibraryAccountClient:
         renewed_items = [loan for loan in (_format_loan(item) for item in items_raw) if loan]
         if renew_all:
             scoped_items = renewed_items
+            if not scoped_items:
+                raise AppError(
+                    "library_renew_result_unknown",
+                    "圖書館續借回應未包含任何借閱項目，無法確認全部續借結果。",
+                    hint="請先重新查詢目前借閱清單確認狀態，勿立即重複續借。",
+                )
         else:
             scoped_items = [
                 loan for loan in renewed_items if str(loan.get("loan_id") or "").strip() == cleaned_id

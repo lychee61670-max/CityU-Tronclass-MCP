@@ -81,7 +81,7 @@ def test_p0_1_docker_compose_supplies_download_public_url_and_vault_key(
     assert "CITYU_TRONCLASS_MCP_PUBLIC_URL" in compose
     assert "http://127.0.0.1:8765" in compose
     assert "CITYU_TRONCLASS_MCP_VAULT_KEY" in compose
-    assert "image: cityu-tronclass-mcp:0.9.2" in compose
+    assert "image: cityu-tronclass-mcp:0.9.3" in compose
 
     monkeypatch.setenv("CITYU_TRONCLASS_MCP_PUBLIC_URL", "http://127.0.0.1:8765")
     token = "http-security-strong-token-987654"

@@ -174,6 +174,29 @@ def _absent_bonus(counts_by_status: Counter[str], setting: dict[str, Any]) -> in
     return bonus
 
 
+def _effective_student_status(record: dict[str, Any]) -> str | None:
+    """Derive one scored record's student-status group without aggregate fallback."""
+    raw_student_status = record.get("student_status")
+    if isinstance(raw_student_status, str):
+        student_status = raw_student_status.strip()
+        if student_status:
+            return student_status
+
+    raw_status = record.get("status")
+    if not isinstance(raw_status, str):
+        return None
+    status = raw_status.strip().lower()
+    if not status:
+        return None
+    if status == "absent":
+        return "absent"
+    if status.startswith("on_call"):
+        return "on_call"
+    if status.startswith("on_"):
+        return "on_leave"
+    return None
+
+
 def build_course_attendance(
     score: Any,
     setting: Any,
@@ -202,11 +225,11 @@ def build_course_attendance(
     status_counts: Counter[str] = Counter(
         str(record["status"]) for record in scored_records if record.get("status")
     )
-    group_counts: Counter[str] = Counter(
-        str(record["student_status"])
-        for record in scored_records
-        if record.get("student_status")
-    )
+    group_counts: Counter[str] = Counter()
+    for record in scored_records:
+        group = _effective_student_status(record)
+        if group:
+            group_counts[group] += 1
 
     by_status = {
         key: int(status_counts.get(key, 0))
@@ -224,25 +247,9 @@ def build_course_attendance(
         if key not in by_student_status:
             by_student_status[key] = int(value)
 
-    absent_count = int(group_counts.get("absent", status_counts.get("absent", 0)))
-    on_call_count = (
-        int(group_counts["on_call"])
-        if "on_call" in group_counts
-        else sum(
-            int(count)
-            for status, count in status_counts.items()
-            if status.startswith("on_call")
-        )
-    )
-    on_leave_count = (
-        int(group_counts["on_leave"])
-        if "on_leave" in group_counts
-        else sum(
-            int(count)
-            for status, count in status_counts.items()
-            if status.startswith("on_") and not status.startswith("on_call")
-        )
-    )
+    absent_count = int(group_counts.get("absent", 0))
+    on_call_count = int(group_counts.get("on_call", 0))
+    on_leave_count = int(group_counts.get("on_leave", 0))
     by_student_status["on_call"] = on_call_count
     by_student_status["on_leave"] = on_leave_count
     by_student_status["absent"] = absent_count

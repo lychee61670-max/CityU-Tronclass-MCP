@@ -11,7 +11,12 @@ from bs4 import BeautifulSoup
 
 from .config import IDENTITY_HOST, URP_HOST
 from .errors import AppError
-from .http_client import TronClassHttpClient
+from .http_client import (
+    TronClassHttpClient,
+    _looks_like_login_html,
+    is_external_sso_url,
+    is_login_redirect_url,
+)
 from .privacy import is_probe_sensitive_key, sanitize_path_identifiers
 from .tronclass import TronClassClient
 
@@ -21,6 +26,7 @@ NAV_URL_RE = re.compile(
     r"""(?:https?://[a-zA-Z0-9.-]+)?/(?:api|app|apps|portal|user|schedule|timetable|calendar)[a-zA-Z0-9/_-]*"""
 )
 URP_API_RE = re.compile(r"""["']((?:/|[a-zA-Z0-9_.-]+/)[a-zA-Z0-9_./-]+\.(?:aspx|ashx|json)|/api/[a-zA-Z0-9_./-]+)["']""")
+URP_LOGIN_PATH_RE = re.compile(r"(?:^|/)(?:login|signin|sign-in)(?:[./]|$)", re.IGNORECASE)
 PROBE_UID_TEXT_RE = re.compile(r"[A-Za-z]{0,3}\d{6,}")
 PROBE_COLON_VALUE_RE = re.compile(r"([:：]\s*)(.+)$")
 PROBE_IDENTITY_LABEL_RE = re.compile(
@@ -52,6 +58,60 @@ def _sanitize_probe_text(text: str, *, max_chars: int = 40) -> str:
     if PROBE_COLON_VALUE_RE.search(cleaned):
         cleaned = PROBE_COLON_VALUE_RE.sub(r"\1<redacted>", cleaned)
     return cleaned[:max_chars]
+
+
+def _sso_probe_result(
+    *,
+    final_host: str = "",
+    final_path: str = "",
+    status_code: int | None = None,
+    message: str = "",
+    hint: str = "",
+) -> dict[str, Any]:
+    result: dict[str, Any] = {"status": "needs_browser_sso"}
+    if final_host:
+        result["final_host"] = final_host
+    if final_path:
+        result["final_path"] = final_path
+    if status_code is not None:
+        result["status_code"] = status_code
+    result["message"] = message or "課表單點登入需要完整的統一身份認證瀏覽器會話。"
+    result["hint"] = hint or (
+        "請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 完成一次登入後再探測。"
+    )
+    return result
+
+
+def _probe_fetch_error(exc: AppError) -> dict[str, Any]:
+    if exc.code == "needs_browser_sso":
+        details = exc.details if isinstance(exc.details, dict) else {}
+        raw_status = details.get("status_code")
+        status_code = (
+            raw_status
+            if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+            else None
+        )
+        return _sso_probe_result(
+            final_host=str(details.get("final_host") or ""),
+            final_path=str(details.get("final_path") or ""),
+            status_code=status_code,
+            message=exc.message,
+            hint=exc.hint,
+        )
+    return {"status": "error", "error_code": exc.code}
+
+
+def _is_login_response(resp: Any) -> bool:
+    final_url = str(resp.url)
+    final_host = (resp.url.host or "").lower()
+    if final_host == IDENTITY_HOST or is_external_sso_url(final_url):
+        return True
+    if final_host == URP_HOST and (
+        is_login_redirect_url(final_url) or URP_LOGIN_PATH_RE.search(resp.url.path or "")
+    ):
+        return True
+    content = getattr(resp, "content", b"") or b""
+    return bool(content and _looks_like_login_html(content[:65536]))
 
 
 def sanitize_structure(data: Any, *, max_depth: int = 6) -> Any:
@@ -176,12 +236,12 @@ def probe_urp_timetable(http_client: TronClassHttpClient) -> dict[str, Any]:
             max_hops=12,
         )
     except AppError as exc:
-        return {"status": "error", "error_code": exc.code}
+        return _probe_fetch_error(exc)
 
     for _ in range(3):
         final_host = (resp.url.host or "").lower()
         final_path = resp.url.path or "/"
-        if final_host == URP_HOST and len(resp.text) < 2000:
+        if resp.status_code == 200 and final_host == URP_HOST and len(resp.text) < 2000:
             js_redir = re.search(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]", resp.text)
             if js_redir:
                 next_url = urljoin(str(resp.url), js_redir.group(1))
@@ -194,23 +254,18 @@ def probe_urp_timetable(http_client: TronClassHttpClient) -> dict[str, Any]:
                     )
                     continue
                 except AppError as exc:
-                    return {"status": "error", "error_code": exc.code}
+                    return _probe_fetch_error(exc)
         break
 
     final_host = (resp.url.host or "").lower()
+    final_url = str(resp.url)
     final_path = _sanitize_path(resp.url.path or "/")
     raw_query = resp.url.query
     query_str = raw_query.decode("utf-8", errors="ignore") if isinstance(raw_query, bytes) else str(raw_query or "")
     query_keys = sorted(str(k) for k in parse_qs(query_str))
 
-    if final_host == IDENTITY_HOST:
-        return {
-            "status": "needs_browser_sso",
-            "final_host": final_host,
-            "final_path": final_path,
-            "message": "課表單點登入需要完整的統一身份認證瀏覽器會話。",
-            "hint": "請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 完成一次登入後再探測。",
-        }
+    if final_host == IDENTITY_HOST or is_external_sso_url(final_url):
+        return _sso_probe_result(final_host=final_host, final_path=final_path)
 
     if final_host != URP_HOST:
         return {
@@ -219,6 +274,29 @@ def probe_urp_timetable(http_client: TronClassHttpClient) -> dict[str, Any]:
             "final_path": final_path,
             "status_code": resp.status_code,
         }
+
+    if resp.status_code in (401, 403):
+        return _sso_probe_result(
+            final_host=final_host,
+            final_path=final_path,
+            status_code=resp.status_code,
+            message="URP 課表會話已失效或無權存取，需要透過瀏覽器重新登入。",
+        )
+    if resp.status_code >= 300:
+        return {
+            "status": "error",
+            "error_code": "urp_fetch_failed",
+            "status_code": resp.status_code,
+            "final_host": final_host,
+            "final_path": final_path,
+        }
+    if _is_login_response(resp):
+        return _sso_probe_result(
+            final_host=final_host,
+            final_path=final_path,
+            status_code=resp.status_code,
+            message="URP 課表回傳登入頁面，會話已過期，需要透過瀏覽器重新登入。",
+        )
 
     soup = BeautifulSoup(resp.text, "html.parser")
     tables_meta: list[dict[str, Any]] = []
@@ -263,6 +341,34 @@ def probe_urp_timetable(http_client: TronClassHttpClient) -> dict[str, Any]:
     }
 
 
+def _extract_first_course_id(courses_payload: Any) -> int | None:
+    if not isinstance(courses_payload, dict):
+        raise AppError(
+            "unexpected_upstream_schema",
+            "TronClass 課程列表回傳非預期格式，無法選取範例課程。",
+        )
+    courses = courses_payload.get("courses")
+    if not isinstance(courses, list):
+        raise AppError(
+            "unexpected_upstream_schema",
+            "TronClass 課程列表缺少 courses 陣列，無法選取範例課程。",
+        )
+    if not courses:
+        return None
+    first_course = courses[0]
+    if not isinstance(first_course, dict):
+        raise AppError(
+            "unexpected_upstream_schema",
+            "TronClass 課程列表項目格式異常，無法選取範例課程。",
+        )
+    course_id = first_course.get("id")
+    if isinstance(course_id, bool):
+        return None
+    if isinstance(course_id, int):
+        return course_id
+    return None
+
+
 def run_probe(http_client: TronClassHttpClient) -> dict[str, Any]:
     """Run read-only GET probes across TronClass & Application Center endpoints, returning sanitized schemas."""
     core_paths = [
@@ -281,14 +387,17 @@ def run_probe(http_client: TronClassHttpClient) -> dict[str, Any]:
     app_results = [_probe_json_endpoint(http_client, p) for p in app_center_candidates]
 
     first_course_id: int | None = None
+    course_probe_error: dict[str, Any] | None = None
     try:
         courses_payload, _ = http_client.get_json("/api/my-courses")
-        if isinstance(courses_payload, dict) and courses_payload.get("courses"):
-            cid = courses_payload["courses"][0].get("id")
-            if isinstance(cid, int):
-                first_course_id = cid
-    except AppError:
-        pass
+        first_course_id = _extract_first_course_id(courses_payload)
+    except AppError as exc:
+        course_probe_error = {
+            "path": "/api/my-courses",
+            "status": "error",
+            "error_code": exc.code,
+            "message": exc.message,
+        }
 
     course_results: list[dict[str, Any]] = []
     if first_course_id is not None:
@@ -312,7 +421,7 @@ def run_probe(http_client: TronClassHttpClient) -> dict[str, Any]:
     except AppError:
         pass
 
-    return {
+    report: dict[str, Any] = {
         "ok": True,
         "generated_at": datetime.now(UTC).isoformat(),
         "note": "所有個人姓名、學號、Token、文字內容與 URL Query 參數均已自動脫敏，僅保留欄位結構與端點狀態。",
@@ -323,3 +432,6 @@ def run_probe(http_client: TronClassHttpClient) -> dict[str, Any]:
         "sample_course_endpoints": course_results,
         "user_index_discovered_paths": discovered_nav_paths,
     }
+    if course_probe_error is not None:
+        report["sample_course_endpoints_error"] = course_probe_error
+    return report

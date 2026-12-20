@@ -78,12 +78,7 @@ def build_client_snippet(client: str) -> dict[str, Any]:
         "command": command,
         "args": args,
     }
-    # JSON string literals are valid TOML basic strings and safely escape Windows backslashes.
-    codex_toml = (
-        "[mcp_servers.cityu-tronclass]\n"
-        f"command = {json.dumps(command)}\n"
-        f"args = {json.dumps(args)}\n"
-    )
+    codex_toml = _codex_target_snippet(command, args)
     return {
         "client": client,
         "config": {
@@ -162,7 +157,7 @@ def _ensure_compatible_existing_entry(existing_entry: Any, target: Path) -> None
     combined = f"{raw_cmd} {args_text}".lower()
     looks_like_this_server = any(
         marker in combined
-        for marker in ("cityu-tronclass-mcp", "cityu_tronclass_mcp")
+        for marker in ("cityu-tronclass-mcp", "cityu_tronclass_mcp", "cityu-mcp")
     )
     if _is_foreign_runner_command(cmd_base) and not looks_like_this_server:
         raise AppError(
@@ -517,17 +512,47 @@ def read_bundled_skill_markdown() -> str:
     """Load the bundled `SKILL.md` guide from package resources or source checkout."""
     import importlib.resources
 
-    with contextlib.suppress(Exception):
-        pkg_res = importlib.resources.files("cityu_tronclass_mcp").joinpath("resources/SKILL.md")
-        if pkg_res.is_file():
-            return pkg_res.read_text(encoding="utf-8")
-
-    repo_fallback = Path(__file__).resolve().parents[2] / "skills" / "cityu-tronclass" / "SKILL.md"
+    candidates: list[Any] = []
     try:
-        if repo_fallback.is_file():
-            return repo_fallback.read_text(encoding="utf-8")
+        candidates.append(
+            importlib.resources.files("cityu_tronclass_mcp").joinpath("resources/SKILL.md")
+        )
+    except FileNotFoundError:
+        pass
+    except UnicodeError as exc:
+        raise AppError(
+            "skill_export_io_failed",
+            "內建的 SKILL.md 不是有效的 UTF-8 文字。",
+            hint="請重新安裝 CityU-Tronclass-MCP 套件。",
+        ) from exc
     except OSError as exc:
-        raise AppError("skill_not_found", "找不到內建的 SKILL.md 資源檔案。") from exc
+        raise AppError(
+            "skill_export_io_failed",
+            "無法讀取內建的 SKILL.md 資源檔案。",
+            hint="請確認套件檔案完整且可讀取，或重新安裝 CityU-Tronclass-MCP。",
+        ) from exc
+    repo_fallback = Path(__file__).resolve().parents[2] / "skills" / "cityu-tronclass" / "SKILL.md"
+    candidates.append(repo_fallback)
+
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            return candidate.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except UnicodeError as exc:
+            raise AppError(
+                "skill_export_io_failed",
+                "內建的 SKILL.md 不是有效的 UTF-8 文字。",
+                hint="請重新安裝 CityU-Tronclass-MCP 套件。",
+            ) from exc
+        except OSError as exc:
+            raise AppError(
+                "skill_export_io_failed",
+                "無法讀取內建的 SKILL.md 資源檔案。",
+                hint="請確認套件檔案完整且可讀取，或重新安裝 CityU-Tronclass-MCP。",
+            ) from exc
 
     raise AppError(
         "skill_not_found",

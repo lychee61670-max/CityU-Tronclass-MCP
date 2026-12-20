@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 import httpx
 import websocket
 
+from .auth import _looks_like_semester_payload, _payload_indicates_error
 from .config import (
     ALLOWED_AUTH_HOSTS,
     BASE_URL,
@@ -36,7 +37,12 @@ from .config import (
     resolve_paths,
 )
 from .errors import AppError
-from .http_client import ensure_allowed_url
+from .http_client import (
+    build_cookie_jar,
+    ensure_allowed_url,
+    install_scoped_cookie_jar,
+    is_login_redirect_url,
+)
 from .tronclass import LOAD_APPS_UID_RE
 from .vault import (
     SessionRecord,
@@ -167,20 +173,32 @@ def filter_allowed_cdp_cookies(
     *,
     allowed_hosts: Iterable[str] | None = None,
 ) -> list[StoredCookie]:
-    """Keep only non-empty cookies belonging to CityU TronClass / Identity / URP hosts."""
+    """Keep valid allowlisted CDP cookies, one per logical ``(name, host, path)``.
+
+    Standard CDP Cookie records do not include creation/last-access timestamps and
+    response order is not a recency guarantee. Conflicts between host-only and
+    domain-scoped buckets are therefore resolved deterministically: narrower
+    host-only scope wins, then stricter Secure/HttpOnly flags, session cookies,
+    later expiry, and finally value as a stable tie-breaker.
+    """
     allowed = {host.lower() for host in (allowed_hosts or ALLOWED_AUTH_HOSTS)}
-    stored: list[StoredCookie] = []
-    seen: set[tuple[str, str, str]] = set()
+    winners: dict[tuple[str, str, str], tuple[tuple[Any, ...], StoredCookie]] = {}
+    key_order: list[tuple[str, str, str]] = []
     now = time.time()
     for item in raw_cookies:
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or "").strip()
         value = str(item.get("value") or "")
-        domain = str(item.get("domain") or "").strip()
-        normalized = domain.lstrip(".").lower()
+        raw_domain = str(item.get("domain") or "").strip().lower()
+        normalized = raw_domain.lstrip(".")
         if not name or not value or normalized not in allowed:
             continue
+        domain_scoped = raw_domain.startswith(".")
+        raw_host_only = item.get("hostOnly")
+        if isinstance(raw_host_only, bool):
+            domain_scoped = not raw_host_only
+        stored_domain = f".{normalized}" if domain_scoped and normalized else normalized
         path = str(item.get("path") or "/") or "/"
         key = (name, normalized, path)
         raw_exp = item.get("expires")
@@ -196,19 +214,29 @@ def filter_allowed_cdp_cookies(
                 if exp_int <= now:
                     continue
                 expires = exp_int
-        if key in seen:
-            continue
-        seen.add(key)
-        stored.append(
-            StoredCookie(
-                name=name,
-                value=value,
-                domain=normalized or TRONCLASS_HOST,
-                path=path,
-                expires=expires,
-            )
+        is_session = raw_session is True or (raw_exp is None and raw_session is not False)
+        rank = (
+            1 if not domain_scoped else 0,
+            1 if item.get("secure") is True else 0,
+            1 if item.get("httpOnly") is True else 0,
+            1 if is_session else 0,
+            expires if expires is not None else -1,
+            value,
         )
-    return stored
+        candidate = StoredCookie(
+            name=name,
+            value=value,
+            domain=stored_domain or TRONCLASS_HOST,
+            path=path,
+            expires=expires,
+        )
+        existing = winners.get(key)
+        if existing is None:
+            key_order.append(key)
+            winners[key] = (rank, candidate)
+        elif rank > existing[0]:
+            winners[key] = (rank, candidate)
+    return [winners[key][1] for key in key_order]
 
 
 def _cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, msg_id: int = 1) -> dict[str, Any]:
@@ -321,6 +349,27 @@ def _is_expected_auth_or_app_page(url: str) -> bool:
         or host.endswith(".msftauth.net")
         or host.endswith(".live.com")
     )
+
+
+def _is_login_complete_tronclass_url(url: str) -> bool:
+    """Return True only for an authenticated TronClass /user/ page."""
+    cleaned = url.strip()
+    if not cleaned:
+        return False
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.netloc.lower() != TRONCLASS_HOST:
+        return False
+    path = parsed.path.lower()
+    if not path.startswith("/user/"):
+        return False
+    normalized_path = path.rstrip("/")
+    if normalized_path == "/user/logout" or normalized_path.startswith("/user/logout/"):
+        return False
+    if normalized_path == "/user/login" or normalized_path.startswith("/user/login/"):
+        return False
+    return not is_login_redirect_url(cleaned)
 
 
 def _is_allowed_cdp_tab_url(url: str) -> bool:
@@ -445,6 +494,15 @@ def _prepare_browser_profile(
     return profile_dir, False
 
 
+def _clean_account_identifier(value: Any) -> str:
+    if value is None or isinstance(value, (bool, dict, list, tuple, set)):
+        return ""
+    text = str(value).strip()
+    if not text or text.lower() in {"none", "null"}:
+        return ""
+    return text
+
+
 def _account_identifier_from_user_payload(payload: Any) -> str:
     if not isinstance(payload, dict):
         return ""
@@ -479,8 +537,8 @@ def _account_identifier_from_user_payload(payload: Any) -> str:
             return
         for raw_key, value in node.items():
             normalized = "".join(ch for ch in str(raw_key).strip().lower() if ch.isalnum())
-            if normalized in preferred_keys and not isinstance(value, (bool, dict, list, tuple, set)):
-                text = str(value).strip()
+            if normalized in preferred_keys and not isinstance(value, (dict, list, tuple, set)):
+                text = _clean_account_identifier(value)
                 if text:
                     found.setdefault(normalized, []).append(text)
             if isinstance(value, dict) and normalized in container_keys:
@@ -497,9 +555,7 @@ def _account_identifier_from_user_payload(payload: Any) -> str:
 def _verify_and_find_timetable_url(
     cookies: list[StoredCookie],
 ) -> tuple[str, str | None, str]:
-    jar = httpx.Cookies()
-    for c in cookies:
-        jar.set(c.name, c.value, domain=c.domain, path=c.path)
+    jar = build_cookie_jar(cookies, allowed_hosts=ALLOWED_AUTH_HOSTS)
 
     with httpx.Client(
         cookies=jar,
@@ -509,11 +565,28 @@ def _verify_and_find_timetable_url(
         follow_redirects=False,
         trust_env=False,
     ) as client:
+        install_scoped_cookie_jar(client)
         sem = client.get(f"{BASE_URL}/api/my-semesters")
         if sem.status_code != 200:
             raise AppError(
                 "auth_verify_failed",
                 f"瀏覽器登入後驗證 TronClass API 失敗（HTTP {sem.status_code}）。",
+            )
+        try:
+            semesters_payload = sem.json()
+        except (TypeError, ValueError) as exc:
+            raise AppError(
+                "auth_verify_failed",
+                "瀏覽器登入後驗證 TronClass API 失敗（回應不是有效 JSON）。",
+            ) from exc
+        if (
+            not isinstance(semesters_payload, dict)
+            or _payload_indicates_error(semesters_payload)
+            or not _looks_like_semester_payload(semesters_payload)
+        ):
+            raise AppError(
+                "auth_verify_failed",
+                "瀏覽器登入後驗證 TronClass API 失敗（回應不是有效的已登入學期資料）。",
             )
 
         account_hint = ""
@@ -646,7 +719,7 @@ def login_via_browser(
                     ws_url = str(page.get("webSocketDebuggerUrl") or "")
                     if _is_expected_auth_or_app_page(url):
                         saw_expected_tab = True
-                    if saw_expected_tab and url.startswith(f"{BASE_URL}/user/") and ws_url:
+                    if saw_expected_tab and _is_login_complete_tronclass_url(url) and ws_url:
                         target_ws = ws_url
                         break
                 if target_ws:
@@ -679,6 +752,11 @@ def login_via_browser(
                         urp_deadline = time.monotonic() + 15.0
                         reached_urp = False
                         while time.monotonic() < urp_deadline:
+                            if proc is not None and proc.poll() is not None:
+                                raise AppError(
+                                    "browser_closed",
+                                    "瀏覽器在 URP SSO 預熱期間已關閉。",
+                                )
                             try:
                                 pages = _list_cdp_pages(port)
                             except (httpx.HTTPError, ValueError):
@@ -698,7 +776,8 @@ def login_via_browser(
                             pass
                         else:
                             _validate_cdp_pages(latest_pages)
-                        refreshed = filter_allowed_cdp_cookies(_cdp_get_cookies(target_ws))
+                        cookie_ws = _get_cdp_browser_ws(port) or target_ws
+                        refreshed = filter_allowed_cdp_cookies(_cdp_get_cookies(cookie_ws))
                         if refreshed:
                             cookies = refreshed
                         has_urp_cookie = any(c.domain.lstrip(".").lower() == URP_HOST for c in cookies)
@@ -709,8 +788,10 @@ def login_via_browser(
                                 if not reached_urp
                                 else "已跳轉至 URP 頁面但未捕獲到 urp.cityu.edu.mo 會話 Cookie。"
                             )
-                    except AppError:
-                        raise
+                    except AppError as exc:
+                        if exc.code == "unexpected_browser_target":
+                            raise
+                        urp_warning = f"URP SSO 預熱過程發生異常（{exc.code}），課表／成績工具可能需要重新登入。"
                     except Exception as exc:
                         urp_warning = f"URP SSO 預熱過程發生異常（{type(exc).__name__}），課表／成績工具可能需要重新登入。"
 

@@ -651,7 +651,7 @@ def test_p1_05_api_user_fallback_supplies_account_key(
 
         def get(self, url: str, **_kwargs: Any) -> FakeResp:
             if url.endswith("/api/my-semesters"):
-                return FakeResp(200, payload={})
+                return FakeResp(200, payload={"semesters": []})
             if url.endswith("/user/index"):
                 return FakeResp(200, text="<html>no loadApps marker</html>")
             if url.endswith("/api/user"):

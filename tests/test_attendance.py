@@ -181,7 +181,8 @@ def test_get_course_attendance_fetches_internal_uid_once_and_scrubs(isolated_env
                 },
             )
         if request.url.path == "/api/course/49190/student/85584/rollcalls":
-            assert request.url.params.get("page_size") == "1000"
+            assert request.url.params.get("page") == "1"
+            assert request.url.params.get("page_size") == "100"
             return httpx.Response(
                 200,
                 json={

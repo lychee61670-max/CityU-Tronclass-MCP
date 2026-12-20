@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import copy
 import json
+import math
 import os
 import re
 import shutil
@@ -13,6 +15,8 @@ import threading
 import time
 import weakref
 import zipfile
+import zlib
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,7 +29,9 @@ from .config import ALLOWED_MEDIA_HOSTS, BASE_URL, AppPaths, resolve_paths
 from .errors import AppError
 from .http_client import (
     TronClassHttpClient,
+    _filename_from_content_disposition,
     _looks_like_login_html,
+    _should_check_login_html,
     ensure_allowed_url,
     is_login_redirect_url,
     stream_download_verified,
@@ -45,7 +51,58 @@ MAX_ARCHIVE_ENTRIES = 2000
 MAX_ARCHIVE_ENTRY_BYTES = 40 * 1024 * 1024
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 80 * 1024 * 1024
 TEXT_EXTENSIONS = frozenset({".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm", ".py", ".sql", ".js", ".ts"})
-CD_FILENAME_RE = re.compile(r"""filename\*?=(?:UTF-8''|"?)([^";]+)""", re.IGNORECASE)
+CONTENT_TYPE_EXTENSIONS: dict[str, str] = {
+    "application/pdf": ".pdf",
+    "application/x-pdf": ".pdf",
+    "application/acrobat": ".pdf",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.oasis.opendocument.text": ".odt",
+    "application/vnd.oasis.opendocument.presentation": ".odp",
+    "application/vnd.oasis.opendocument.spreadsheet": ".ods",
+    "application/rtf": ".rtf",
+    "text/rtf": ".rtf",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+    "text/x-markdown": ".md",
+    "text/csv": ".csv",
+    "application/csv": ".csv",
+    "application/json": ".json",
+    "text/json": ".json",
+    "application/xml": ".xml",
+    "text/xml": ".xml",
+    "text/html": ".html",
+    "application/xhtml+xml": ".html",
+    "text/css": ".css",
+    "text/javascript": ".js",
+    "application/javascript": ".js",
+    "application/x-javascript": ".js",
+    "application/zip": ".zip",
+    "application/x-zip-compressed": ".zip",
+    "application/x-rar-compressed": ".rar",
+    "application/vnd.rar": ".rar",
+    "application/x-7z-compressed": ".7z",
+    "application/gzip": ".gz",
+    "application/x-tar": ".tar",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/svg+xml": ".svg",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tiff",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "video/mp4": ".mp4",
+    "video/mpeg": ".mpeg",
+    "video/quicktime": ".mov",
+}
+_FILENAME_EXTENSION_RE = re.compile(r"^[a-z0-9]{1,10}$")
 UPLOAD_ORPHAN_RE = re.compile(r"^\.?upload_(\d+)(?:_.*)?\.download$")
 UPLOAD_CACHE_META_RE = re.compile(r"^upload_(\d+)\.meta\.json$")
 UPLOAD_CACHE_FILE_RE = re.compile(r"^upload_(\d+)\..+$")
@@ -97,6 +154,93 @@ def _safe_filename(name: str, fallback: str) -> str:
     cleaned = Path(name.strip()).name if name.strip() else fallback
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", cleaned).strip(" .")
     return cleaned or fallback
+
+
+def _filename_extension(name: str) -> str:
+    """Return a lowercase extension only when the trailing segment looks like one."""
+    cleaned = name.strip()
+    if not cleaned:
+        return ""
+    base = Path(cleaned).name
+    if "." not in base or (base.startswith(".") and base.count(".") == 1):
+        return ""
+    candidate = base.rsplit(".", 1)[1].strip().lower()
+    if not _FILENAME_EXTENSION_RE.fullmatch(candidate) or candidate.isdigit():
+        return ""
+    return f".{candidate}"
+
+
+def _has_pdf_magic(head: bytes) -> bool:
+    return head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-")
+
+
+def _expect_pdf_for_filename(name: str) -> bool | None:
+    """Tri-state PDF expectation: True for .pdf, False only for explicit other suffixes."""
+    extension = _filename_extension(name)
+    if not extension:
+        return None
+    return extension == ".pdf"
+
+
+def _extension_from_content_type(value: str) -> str:
+    media_type = value.split(";", 1)[0].strip().lower()
+    if not media_type:
+        return ""
+    mapped = CONTENT_TYPE_EXTENSIONS.get(media_type)
+    if mapped:
+        return mapped
+    if media_type.endswith("+json"):
+        return ".json"
+    if media_type.endswith("+xml"):
+        return ".xml"
+    return ""
+
+
+def _complete_filename_extension(
+    name: str,
+    headers_lower: dict[str, str],
+    final_url: str,
+    *,
+    head_bytes: bytes = b"",
+) -> str:
+    """Fill a missing suffix from Content-Disposition, final URL, Content-Type, or magic bytes."""
+    if not name or _filename_extension(name):
+        return name
+    cd_name = _filename_from_content_disposition(headers_lower.get("content-disposition", ""))
+    extension = _filename_extension(cd_name)
+    if not extension:
+        url_name = Path(urlparse(final_url).path).name
+        extension = _filename_extension(unquote(url_name))
+    if not extension:
+        extension = _extension_from_content_type(headers_lower.get("content-type", ""))
+    if not extension and _has_pdf_magic(head_bytes):
+        extension = ".pdf"
+    return f"{name}{extension}" if extension else name
+
+
+def _validate_pdf_payload(head_bytes: bytes) -> None:
+    if _has_pdf_magic(head_bytes):
+        return
+    if head_bytes.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<") or _looks_like_login_html(head_bytes):
+        raise AppError(
+            "not_authenticated",
+            "課件下載會話已失效：伺服器回傳 HTML 頁面而非 PDF。",
+            hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+        )
+    raise AppError(
+        "download_failed",
+        "下載內容不是有效的 PDF 檔案（缺少 %PDF- 標頭）。",
+    )
+
+
+def _requested_filename_matches(requested: str, stored: str) -> bool:
+    if requested == stored:
+        return True
+    requested_ext = _filename_extension(requested)
+    stored_ext = _filename_extension(stored)
+    if not requested_ext and stored_ext:
+        return stored[: -len(stored_ext)] == requested
+    return False
 
 
 def _cache_lookup(
@@ -183,7 +327,7 @@ def _validate_office_archive(file_path: Path) -> None:
                             )
     except zipfile.BadZipFile as exc:
         raise AppError("document_parse_failed", "Office 文件壓縮結構損壞。") from exc
-    except (RuntimeError, NotImplementedError, OSError) as exc:
+    except (zlib.error, EOFError, RuntimeError, NotImplementedError, OSError) as exc:
         raise AppError("document_parse_failed", "Office 文件壓縮內容無法安全解壓。") from exc
 
 
@@ -211,9 +355,34 @@ def _load_docx_module() -> Any:
     return docx
 
 
+def _iter_pptx_shapes(shapes: Any) -> Iterator[Any]:
+    """Yield slide shapes depth-first, including shapes nested in GroupShape objects."""
+    for shape in shapes:
+        yield shape
+        child_shapes = getattr(shape, "shapes", None)
+        if child_shapes is not None:
+            yield from _iter_pptx_shapes(child_shapes)
+
+
+def _decode_text_bytes(raw: bytes) -> str:
+    """Decode text preferring an explicit UTF-16/32 BOM before legacy fallbacks."""
+    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        encodings = ("utf-32", "utf-8-sig", "utf-8", "gb18030", "latin-1")
+    elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encodings = ("utf-16", "utf-8-sig", "utf-8", "gb18030", "latin-1")
+    else:
+        encodings = ("utf-8-sig", "utf-8", "gb18030", "latin-1")
+    for encoding in encodings:
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1", errors="replace")
+
+
 def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dict[str, Any]]:
     """Extract readable text from PDF, PPTX, DOCX, or plain-text files."""
-    ext = Path(filename or file_path.name).suffix.lower()
+    ext = _filename_extension(filename or file_path.name)
 
     if ext == ".pdf":
         try:
@@ -278,7 +447,7 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
             truncated = False
             for idx, slide in enumerate(prs.slides, start=1):
                 lines: list[str] = []
-                for shape in slide.shapes:
+                for shape in _iter_pptx_shapes(slide.shapes):
                     if getattr(shape, "has_text_frame", False):
                         for para in shape.text_frame.paragraphs:
                             txt = " ".join(para.text.split())
@@ -366,13 +535,7 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
 
     if ext in TEXT_EXTENSIONS:
         raw = file_path.read_bytes()
-        decoded = ""
-        for enc in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
-            try:
-                decoded = raw.decode(enc)
-                break
-            except UnicodeDecodeError:
-                continue
+        decoded = _decode_text_bytes(raw)
         decoded, truncated = _truncate_text(decoded)
         return decoded, {"supported_text": True, "format": ext.lstrip("."), "truncated": truncated}
 
@@ -522,6 +685,27 @@ def _extracted_text_path(target_dir: Path, upload_id: int) -> Path:
     return target_dir / f"upload_{upload_id}.extracted.txt"
 
 
+def _read_upload_cache_meta(meta_path: Path) -> tuple[dict[str, Any], float] | None:
+    """Read and validate a cache sidecar, rejecting non-dict, non-finite, or damaged data."""
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    raw_cached_at = meta.get("cached_at")
+    if raw_cached_at is None or raw_cached_at == "":
+        cached_at = 0.0
+    else:
+        try:
+            cached_at = float(raw_cached_at)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if not math.isfinite(cached_at):
+        return None
+    return meta, cached_at
+
+
 def purge_expired_material_cache(
     target_dir: Path,
     cache_ttl_seconds: int,
@@ -560,12 +744,15 @@ def purge_expired_material_cache(
                 cached_name = ""
                 extracted_name = ""
                 try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    cached_name = str(meta.get("cached_file") or "")
-                    extracted_name = str(meta.get("extracted_file") or "")
-                    cached_at = float(meta.get("cached_at") or 0)
-                    if (time.time() - cached_at) >= cache_ttl_seconds:
+                    parsed_meta = _read_upload_cache_meta(meta_path)
+                    if parsed_meta is None:
                         expired = True
+                    else:
+                        meta, cached_at = parsed_meta
+                        cached_name = str(meta.get("cached_file") or "")
+                        extracted_name = str(meta.get("extracted_file") or "")
+                        if (time.time() - cached_at) >= cache_ttl_seconds:
+                            expired = True
                 except Exception:
                     expired = True
 
@@ -634,19 +821,24 @@ def _load_fresh_cached_upload(
     requested_filename: str = "",
     cache_ttl_seconds: int = DEFAULT_MATERIAL_CACHE_TTL_SECONDS,
 ) -> tuple[Path, str, Path | None, dict[str, Any] | None] | None:
+    if cache_ttl_seconds <= 0:
+        return None
     meta_path = _meta_file_path(target_dir, upload_id)
     if not meta_path.exists():
         return None
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except Exception:
+    parsed_meta = _read_upload_cache_meta(meta_path)
+    if parsed_meta is None:
         return None
+    meta, cached_at = parsed_meta
     cached_name = str(meta.get("cached_file") or "")
     stored_filename = str(meta.get("filename") or "")
-    cached_at = float(meta.get("cached_at") or 0)
-    if not cached_name or (time.time() - cached_at) >= max(0, cache_ttl_seconds):
+    if not cached_name or (time.time() - cached_at) >= cache_ttl_seconds:
         return None
-    if requested_filename and stored_filename and requested_filename != stored_filename:
+    if (
+        requested_filename
+        and stored_filename
+        and not _requested_filename_matches(requested_filename, stored_filename)
+    ):
         return None
     candidate = target_dir / Path(cached_name).name
     if not candidate.is_file() or candidate.stat().st_size == 0:
@@ -766,25 +958,20 @@ def _download_upload_to_staged_path(
                         head.extend(chunk[: 8192 - len(head)])
                     fh.write(chunk)
             downloaded_head = bytes(head)
-            content_type = headers_lower.get("content-type", "").lower()
-            if is_login_redirect_url(final_url) or _looks_like_login_html(downloaded_head):
+            if is_login_redirect_url(final_url) or (
+                _should_check_login_html(
+                    headers_lower,
+                    final_url=final_url,
+                    current_url=source_url,
+                    filename_hint=resolved_name,
+                    has_cookies=True,
+                )
+                and _looks_like_login_html(downloaded_head)
+            ):
                 raise AppError(
                     "not_authenticated",
                     "課件下載會話已失效：伺服器回傳登入頁面而非檔案。",
                     hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
-                )
-            if (
-                resolved_name.lower().endswith(".pdf") or "application/pdf" in content_type
-            ) and not downloaded_head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-"):
-                if downloaded_head.lstrip().startswith(b"<"):
-                    raise AppError(
-                        "not_authenticated",
-                        "課件下載會話已失效：伺服器回傳 HTML 頁面而非 PDF。",
-                        hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
-                    )
-                raise AppError(
-                    "download_failed",
-                    "下載內容不是有效的 PDF 檔案（缺少 %PDF- 標頭）。",
                 )
 
     if signed_redirect_url is not None:
@@ -799,32 +986,31 @@ def _download_upload_to_staged_path(
             host_error_code="disallowed_media_host",
             size_error_code="file_too_large",
             fetch_error_code="download_failed",
-            expect_pdf=(resolved_name.lower().endswith(".pdf") if resolved_name else None),
+            expect_pdf=_expect_pdf_for_filename(resolved_name),
+            filename_hint=resolved_name,
         )
 
     if not resolved_name:
-        cd = headers_lower.get("content-disposition", "")
-        cd_match = CD_FILENAME_RE.search(cd)
-        if cd_match:
-            resolved_name = _safe_filename(unquote(cd_match.group(1).strip('"')), "")
+        cd_name = _filename_from_content_disposition(headers_lower.get("content-disposition", ""))
+        if cd_name:
+            resolved_name = _safe_filename(cd_name, "")
     if not resolved_name:
-        url_name = Path(urlparse(final_url).path).name
+        parsed_final = urlparse(final_url)
+        url_name = Path(parsed_final.path).name
+        if url_name.lower() == "blob" and parsed_final.path.lower().startswith("/api/uploads/"):
+            url_name = ""
         resolved_name = _safe_filename(unquote(url_name), f"upload_{upload_id}")
-    if (
-        signed_redirect_url is None
-        and resolved_name.lower().endswith(".pdf")
-        and not downloaded_head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-")
-    ):
-        if downloaded_head.lstrip().startswith(b"<"):
-            raise AppError(
-                "not_authenticated",
-                "課件下載會話已失效：伺服器回傳 HTML 頁面而非 PDF。",
-                hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
-            )
-        raise AppError(
-            "download_failed",
-            "下載內容不是有效的 PDF 檔案（缺少 %PDF- 標頭）。",
-        )
+    if not downloaded_head and staged_path.exists():
+        with contextlib.suppress(OSError), staged_path.open("rb") as fh:
+            downloaded_head = fh.read(8192)
+    resolved_name = _complete_filename_extension(
+        resolved_name,
+        headers_lower,
+        final_url,
+        head_bytes=downloaded_head,
+    )
+    if _filename_extension(resolved_name) == ".pdf":
+        _validate_pdf_payload(downloaded_head)
     return resolved_name, headers_lower, final_url
 
 
@@ -949,7 +1135,7 @@ def download_and_read_upload(
                     http_client=client,
                     media_transport=media_transport,
                 )
-                ext = Path(resolved_name).suffix.lower() or ".bin"
+                ext = _filename_extension(resolved_name) or ".bin"
                 cached_path = target_dir / f"upload_{upload_id}{ext}"
 
                 # Extract from the staged temp file first so a failed refresh never

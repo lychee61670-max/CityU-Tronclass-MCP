@@ -456,7 +456,7 @@ def test_issue1_item11_browser_login_resilient_permissions_and_cdp_suppress_orig
         def json(self):
             if self._json_err:
                 raise ValueError("not json")
-            return {}
+            return {"semesters": []}
 
     class FakeHttpClient:
         def __init__(self, **_kwargs):

@@ -74,6 +74,22 @@ SENSITIVE_TABLE_HEADER_RE = re.compile(
     r"身份證|身份证|id\s*card|passport|護照|护照)",
     re.IGNORECASE,
 )
+TABLE_HEADER_LABEL_RE = re.compile(
+    r"(?:"
+    r"科目(?:名稱|代號|編號|類別)?|學分(?:數)?|狀態|備註|專業|學院|學系|課程|"
+    r"年級|班別|年度|年份|學期|成績|分數|等級|學位|類別|項目|日期|時間|地點|"
+    r"教室|教師|老師|指導教授|任課老師|論文題目|電子全文|作者|題目|編號|序號|"
+    r"名稱|說明|內容|操作|結果|原因|收費項目|收費金額|應繳金額|上傳日期|檔案|"
+    r"文件名|性別|出生日期|國籍|籍貫|地址|通訊地址|郵遞區號|監護人|緊急聯絡人|"
+    r"student\s*(?:no\.?|id|number|name)|student_id|student_no|"
+    r"name|subject|course|credits?|status|remark|remarks|note|notes|date|time|"
+    r"type|category|department|program(?:me)?|year|semester|grade|score|"
+    r"teacher|instructor|advisor|supervisor|title|author|email|e-mail|phone|"
+    r"mobile|gender|birthday|address|no\.?|seq(?:uence)?|code|class|room|"
+    r"location|file(?:name)?|result|reason|fee|amount|action|description"
+    r")",
+    re.IGNORECASE,
+)
 LABELED_PII_RE = re.compile(
     r"(?P<label>學號|学号|學生姓名|学生姓名|姓名|Student\s*(?:No\.?|ID|Number|Name)|Name)"
     r"\s*[:：]\s*(?P<value>[^\n]+)",
@@ -94,26 +110,113 @@ def _is_sensitive_table_header(value: Any) -> bool:
     return bool(SENSITIVE_TABLE_HEADER_RE.search(str(value or "")))
 
 
+def _looks_like_table_header_label(value: Any) -> bool:
+    text = " ".join(str(value or "").split()).strip(":：")
+    if not text or "@" in text:
+        return False
+    if _is_sensitive_table_header(text):
+        return True
+    return TABLE_HEADER_LABEL_RE.fullmatch(text) is not None
+
+
 def _redact_vertical_pairs(cells: list[str]) -> list[str]:
-    """Redact the value cell that follows a sensitive label in a row."""
+    """Redact value cells in `(label, value)` pairs whose label is sensitive."""
     cleaned = list(cells)
-    for index in range(len(cleaned) - 1):
-        if (
-            _is_sensitive_table_header(cleaned[index])
-            and str(cleaned[index + 1]).strip()
-            and not _is_sensitive_table_header(cleaned[index + 1])
-        ):
+    for index in range(0, len(cleaned) - 1, 2):
+        if _is_sensitive_table_header(cleaned[index]) and str(cleaned[index + 1]).strip():
             cleaned[index + 1] = "<redacted>"
     return cleaned
 
 
-def _looks_like_vertical_pair_row(row: list[str]) -> bool:
-    return (
-        len(row) >= 2
-        and _is_sensitive_table_header(row[0])
-        and str(row[1]).strip() != ""
-        and not _is_sensitive_table_header(row[1])
+TableCell = tuple[str, bool]
+
+
+def _is_pair_shaped_row(row: list[TableCell]) -> bool:
+    """Return True when a row is laid out as one or more `(label, value)` pairs."""
+    if len(row) < 2 or len(row) % 2 != 0:
+        return False
+    return all(str(row[index][0]).strip() for index in range(0, len(row), 2))
+
+
+def _row_has_label_value_tags(row: list[TableCell]) -> bool:
+    """Return True when even cells are `<th>` labels and odd cells are `<td>` values."""
+    if len(row) < 2 or len(row) % 2 != 0:
+        return False
+    return all(
+        row[index][1] and not row[index + 1][1]
+        for index in range(0, len(row), 2)
     )
+
+
+def _is_sensitive_pair_row(row: list[TableCell]) -> bool:
+    if not _is_pair_shaped_row(row):
+        return False
+    for index in range(0, len(row), 2):
+        label = str(row[index][0])
+        value = str(row[index + 1][0]).strip()
+        if not value or not _is_sensitive_table_header(label):
+            continue
+        if not _looks_like_table_header_label(value):
+            return True
+    return False
+
+
+def _looks_like_vertical_pair_row(row: list[str]) -> bool:
+    return _is_sensitive_pair_row([(cell, False) for cell in row])
+
+
+def _is_vertical_table(rows: list[list[TableCell]]) -> bool:
+    if not rows:
+        return False
+    first = rows[0]
+    # A horizontal header row made entirely of `<th>` cells is never a key/value row,
+    # even when a later data row happens to start with a word like "電郵確認".
+    if first and all(is_th for _, is_th in first):
+        return False
+    # Explicit `<th>label</th><td>value</td>` pairs (including two pairs per row).
+    if _row_has_label_value_tags(first):
+        return True
+    # Content fallback for legacy tables without th/td semantics.
+    if not all(_is_pair_shaped_row(row) for row in rows):
+        return False
+    # If every first-row cell reads like a column header, this is a horizontal
+    # header row even when its length is even (e.g. ["姓名", "科目", "電郵", "狀態"]).
+    if all(_looks_like_table_header_label(text) for text, _ in first):
+        return False
+    return any(_is_sensitive_pair_row(row) for row in rows)
+
+
+def _sanitize_cell_rows(rows: list[list[TableCell]]) -> list[list[str]]:
+    if not rows:
+        return []
+    if _is_vertical_table(rows):
+        cleaned_rows: list[list[str]] = []
+        for row in rows:
+            sanitized_row = [sanitize_student_text(text) for text, _ in row]
+            cleaned_rows.append(_redact_vertical_pairs(sanitized_row))
+        return cleaned_rows
+    header_texts = [text for text, _ in rows[0]]
+    sensitive_cols = {
+        index
+        for index, header in enumerate(header_texts)
+        if _is_sensitive_table_header(header)
+    }
+    cleaned_rows = [[sanitize_student_text(text) for text, _ in rows[0]]]
+    for row in rows[1:]:
+        sanitized_row = [sanitize_student_text(text) for text, _ in row]
+        clean_row: list[str] = []
+        for index, cell in enumerate(sanitized_row):
+            if index in sensitive_cols:
+                clean_row.append("<redacted>" if str(cell).strip() else cell)
+            else:
+                clean_row.append(cell)
+        cleaned_rows.append(clean_row)
+    return cleaned_rows
+
+
+def sanitize_table_cell_rows(rows: list[list[TableCell]]) -> list[list[str]]:
+    """Sanitize a table whose rows retain `(text, is_th)` HTML cell semantics."""
+    return _sanitize_cell_rows(rows)
 
 
 def sanitize_table_with_headers(
@@ -121,26 +224,37 @@ def sanitize_table_with_headers(
     rows: list[list[str]],
 ) -> tuple[list[str], list[list[str]]]:
     """Mask sensitive columns (student ID/name) and student identifiers in table output."""
-    vertical_table = any(_looks_like_vertical_pair_row(row) for row in rows) or (
-        not rows and _looks_like_vertical_pair_row(headers)
+    return sanitize_table_with_header_cells(
+        [(header, False) for header in headers],
+        [[(cell, False) for cell in row] for row in rows],
     )
-    clean_headers = [sanitize_student_text(header) for header in headers]
-    if vertical_table:
-        clean_headers = _redact_vertical_pairs(clean_headers)
-    sensitive_cols = (
-        set()
-        if vertical_table
-        else {
-            index
-            for index, header in enumerate(headers)
-            if _is_sensitive_table_header(header)
-        }
-    )
+
+
+def sanitize_table_with_header_cells(
+    headers: list[TableCell],
+    rows: list[list[TableCell]],
+) -> tuple[list[str], list[list[str]]]:
+    """Sanitize a table while preserving `<th>`/`<td>` semantics for orientation checks."""
+    grid = [headers, *rows]
+    if _is_vertical_table(grid):
+        clean_headers = _redact_vertical_pairs(
+            [sanitize_student_text(text) for text, _ in headers]
+        )
+        clean_rows = [
+            _redact_vertical_pairs([sanitize_student_text(text) for text, _ in row])
+            for row in rows
+        ]
+        return clean_headers, clean_rows
+    header_texts = [text for text, _ in headers]
+    clean_headers = [sanitize_student_text(header) for header in header_texts]
+    sensitive_cols = {
+        index
+        for index, header in enumerate(header_texts)
+        if _is_sensitive_table_header(header)
+    }
     clean_rows: list[list[str]] = []
     for row in rows:
-        sanitized_row = [sanitize_student_text(cell) for cell in row]
-        if vertical_table:
-            sanitized_row = _redact_vertical_pairs(sanitized_row)
+        sanitized_row = [sanitize_student_text(text) for text, _ in row]
         clean_row: list[str] = []
         for index, cell in enumerate(sanitized_row):
             if index in sensitive_cols:
@@ -155,33 +269,7 @@ def sanitize_table_rows(rows: list[list[str]]) -> list[list[str]]:
     """Mask sensitive columns/labels in a table whose first row is its header row."""
     if not rows:
         return []
-    vertical_rows = sum(1 for row in rows if _looks_like_vertical_pair_row(row))
-    vertical_table = vertical_rows >= 2 or (
-        len(rows) == 1 and vertical_rows == 1
-    )
-    first = rows[0]
-    sensitive_cols = (
-        set()
-        if vertical_table
-        else {
-            index
-            for index, header in enumerate(first)
-            if _is_sensitive_table_header(header)
-        }
-    )
-    cleaned_rows: list[list[str]] = []
-    for row_index, row in enumerate(rows):
-        sanitized_row = [sanitize_student_text(cell) for cell in row]
-        if vertical_table:
-            sanitized_row = _redact_vertical_pairs(sanitized_row)
-        clean_row: list[str] = []
-        for index, cell in enumerate(sanitized_row):
-            if index in sensitive_cols and row_index > 0:
-                clean_row.append("<redacted>" if str(cell).strip() else cell)
-            else:
-                clean_row.append(cell)
-        cleaned_rows.append(clean_row)
-    return cleaned_rows
+    return _sanitize_cell_rows([[(cell, False) for cell in row] for row in rows])
 
 
 def format_semester_code(value: Any) -> str:
@@ -301,19 +389,25 @@ def parse_thesis_plan_html(html: str) -> dict[str, Any]:
             rows = table.find_all("tr")
             if not rows:
                 continue
-            raw_headers = [
-                _clean_text(cell.get_text(" ", strip=True), max_chars=100)
+            raw_headers: list[TableCell] = [
+                (
+                    _clean_text(cell.get_text(" ", strip=True), max_chars=100),
+                    cell.name == "th",
+                )
                 for cell in rows[0].find_all(["th", "td"])
             ]
-            raw_rows: list[list[str]] = []
+            raw_rows: list[list[TableCell]] = []
             for row in rows[1:101]:
                 cells = [
-                    _clean_text(cell.get_text(" ", strip=True), max_chars=300)
+                    (
+                        _clean_text(cell.get_text(" ", strip=True), max_chars=300),
+                        cell.name == "th",
+                    )
                     for cell in row.find_all(["th", "td"])
                 ]
-                if any(cells):
+                if any(text for text, _ in cells):
                     raw_rows.append(cells)
-            headers, body_rows = sanitize_table_with_headers(raw_headers, raw_rows)
+            headers, body_rows = sanitize_table_with_header_cells(raw_headers, raw_rows)
             if headers or body_rows:
                 tables.append({"headers": headers, "rows": body_rows})
 
@@ -387,6 +481,118 @@ def parse_thesis_categories_html(html: str) -> dict[str, Any]:
     return {"count": len(categories), "categories": categories}
 
 
+THESIS_SEARCH_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
+    "title": (
+        "論文題目",
+        "论文题目",
+        "論文名稱",
+        "论文名称",
+        "論文標題",
+        "论文标题",
+        "論文中文題目",
+        "论文中文题目",
+        "題目",
+        "题目",
+        "題名",
+        "题名",
+        "thesis title",
+        "thesis name",
+        "paper title",
+        "dissertation title",
+        "title",
+    ),
+    "author": (
+        "作者",
+        "研究生",
+        "學生",
+        "学生",
+        "author",
+        "authors",
+        "student",
+        "student name",
+    ),
+    "advisor": (
+        "指導教授",
+        "指导教授",
+        "指導老師",
+        "指导老师",
+        "指導教師",
+        "指导教师",
+        "論文指導教授",
+        "论文指导教授",
+        "advisor",
+        "adviser",
+        "advisors",
+        "advisers",
+        "supervisor",
+        "supervisors",
+        "thesis advisor",
+        "thesis adviser",
+    ),
+    "year": (
+        "年度",
+        "年份",
+        "學年度",
+        "学年度",
+        "畢業年度",
+        "毕业年度",
+        "year",
+        "academic year",
+        "graduation year",
+    ),
+    "degree": (
+        "學位",
+        "学位",
+        "學位類別",
+        "学位类别",
+        "學位種類",
+        "学位种类",
+        "degree",
+        "degree type",
+        "degree awarded",
+    ),
+    "fulltext": (
+        "電子全文",
+        "电子全文",
+        "全文",
+        "電子檔",
+        "电子档",
+        "全文下載",
+        "全文下载",
+        "full text",
+        "fulltext",
+        "full-text",
+        "electronic full text",
+        "full text download",
+    ),
+}
+
+
+def _normalize_thesis_header_label(value: Any) -> str:
+    return re.sub(r"[\W_]+", "", _clean_text(value, max_chars=80).casefold())
+
+
+def _thesis_search_header_field(label: Any) -> str | None:
+    normalized = _normalize_thesis_header_label(label)
+    if not normalized:
+        return None
+    for field_name, aliases in THESIS_SEARCH_HEADER_ALIASES.items():
+        for alias in aliases:
+            if normalized == _normalize_thesis_header_label(alias):
+                return field_name
+    matches: list[tuple[int, str]] = []
+    for field_name, aliases in THESIS_SEARCH_HEADER_ALIASES.items():
+        for alias in aliases:
+            normalized_alias = _normalize_thesis_header_label(alias)
+            if normalized_alias and normalized_alias in normalized:
+                matches.append((len(normalized_alias), field_name))
+    if not matches:
+        return None
+    # Prefer the most specific alias so bilingual or annotated headers still map
+    # to the intended column (for example "Degree Title Type" -> degree).
+    return max(matches, key=lambda item: item[0])[1]
+
+
 def parse_thesis_search_result_html(html: str) -> dict[str, Any]:
     soup = BeautifulSoup(html, "html.parser")
     table = soup.select_one("#tblList")
@@ -407,13 +613,16 @@ def parse_thesis_search_result_html(html: str) -> dict[str, Any]:
         _clean_text(cell.get_text(" ", strip=True), max_chars=50)
         for cell in table_rows[0].find_all(["th", "td"])
     ]
-    col = {name: idx for idx, name in enumerate(headers)}
+    col: dict[str, int] = {}
+    for idx, name in enumerate(headers):
+        field_name = _thesis_search_header_field(name)
+        if field_name is not None and field_name not in col:
+            col[field_name] = idx
 
-    def _cell(cells: list[Any], *names: str) -> Any:
-        for name in names:
-            idx = col.get(name)
-            if idx is not None and idx < len(cells):
-                return cells[idx]
+    def _cell(cells: list[Any], field_name: str) -> Any:
+        idx = col.get(field_name)
+        if idx is not None and idx < len(cells):
+            return cells[idx]
         return None
 
     results: list[dict[str, Any]] = []
@@ -422,19 +631,19 @@ def parse_thesis_search_result_html(html: str) -> dict[str, Any]:
         cells = row.find_all("td")
         if len(cells) < 4:
             continue
-        title_cell = _cell(cells, "論文題目")
+        title_cell = _cell(cells, "title")
         if title_cell is None:
             continue
         link = title_cell.find("a", href=True)
         href = str(link.get("href") or "") if link is not None else ""
         match = re.search(r"/TopicDetail/(\d+)", href)
         thesis_id = int(match.group(1)) if match else None
-        fulltext_cell = _cell(cells, "電子全文")
+        fulltext_cell = _cell(cells, "fulltext")
         fulltext_text = _clean_text(fulltext_cell.get_text(" ", strip=True), max_chars=120) if fulltext_cell else ""
-        author_cell = _cell(cells, "作者")
-        advisor_cell = _cell(cells, "指導教授")
-        year_cell = _cell(cells, "年度")
-        degree_cell = _cell(cells, "學位")
+        author_cell = _cell(cells, "author")
+        advisor_cell = _cell(cells, "advisor")
+        year_cell = _cell(cells, "year")
+        degree_cell = _cell(cells, "degree")
         results.append(
             {
                 "thesis_id": thesis_id,
@@ -551,68 +760,248 @@ def _sanitize_survey_plan(item: Any) -> dict[str, Any]:
 
 
 def parse_survey_plans(payload: Any) -> list[dict[str, Any]]:
-    if payload is None:
-        return []
-    if isinstance(payload, dict):
-        error_present = bool(payload.get("error"))
-        success_flag = payload.get("success", payload.get("ok"))
-        if success_flag is False or (
-            isinstance(success_flag, str)
-            and success_flag.strip().lower() in {"false", "0", "no", "n"}
+    if not isinstance(payload, (dict, list)):
+        raise AppError("urp_parse_error", "URP 問卷端點回傳格式異常，無法確認問卷狀態。")
+    if isinstance(payload, list):
+        items = payload
+    else:
+        entries = [
+            (re.sub(r"[^a-z0-9]", "", key.casefold()), value)
+            for key, value in payload.items()
+            if isinstance(key, str)
+        ]
+        normalized_keys = {key for key, _ in entries}
+
+        # The success and ok flags are independent; a null success value must
+        # not hide an explicit ok: false (or vice versa).
+        success_key_names = {"success", "ok", "issuccess"}
+        true_flag_tokens = {"true", "1", "yes", "y", "ok", "success", "succeeded"}
+        false_flag_tokens = {"false", "0", "no", "n", "failed", "fail", "error", "ko"}
+        for key, value in entries:
+            if key not in success_key_names:
+                continue
+            flag_failed = False
+            if value is False:
+                flag_failed = True
+            elif value is None or isinstance(value, bool):
+                pass
+            elif isinstance(value, (int, float)):
+                flag_failed = value == 0
+            elif isinstance(value, str):
+                token = value.strip().lower()
+                if token in false_flag_tokens or (token and token not in true_flag_tokens):
+                    flag_failed = True
+            else:
+                flag_failed = True
+            if flag_failed:
+                raise AppError(
+                    "urp_parse_error", "URP 問卷端點回傳錯誤資料，無法確認問卷狀態。"
+                )
+
+        error_key_names = {"error", "errors", "errormessage", "errorcode", "errcode"}
+        if any(
+            key in error_key_names
+            and value not in (None, False, 0, "", [], {})
+            for key, value in entries
         ):
-            error_present = True
-        for key in ("code", "status", "statusCode", "httpStatus"):
-            if key not in payload:
-                continue
-            value = payload.get(key)
-            if isinstance(value, bool):
-                if value is False:
-                    error_present = True
-                continue
-            if isinstance(value, (int, float)):
-                if not (value == 0 or 200 <= value < 300):
-                    error_present = True
-                continue
-            if isinstance(value, str):
-                lowered = value.strip().lower()
-                if lowered in {"ok", "success", "succeeded", "true"}:
-                    continue
-                if lowered.lstrip("-").isdigit():
-                    numeric = int(lowered)
-                    if not (numeric == 0 or 200 <= numeric < 300):
-                        error_present = True
-                elif lowered:
-                    error_present = True
-        if error_present:
             raise AppError("urp_parse_error", "URP 問卷端點回傳錯誤資料，無法確認問卷狀態。")
+
+        # RFC 7807 / ASP.NET Core ProblemDetails, either nested or direct.
+        if any(
+            key == "problemdetails" and value not in (None, False, "", [], {})
+            for key, value in entries
+        ) or (
+            "type" in normalized_keys
+            and any(
+                key in normalized_keys
+                for key in ("title", "detail", "status", "instance", "traceid")
+            )
+        ):
+            raise AppError("urp_parse_error", "URP 問卷端點回傳錯誤資料，無法確認問卷狀態。")
+
+        numeric_status_key_names = {
+            "code",
+            "status",
+            "statuscode",
+            "httpstatus",
+            "httpcode",
+        }
+        status_success_tokens = {"ok", "success", "succeeded", "true"}
+        for key, value in entries:
+            if key not in numeric_status_key_names:
+                continue
+            failed = False
+            if isinstance(value, bool):
+                failed = value is False
+            elif isinstance(value, (int, float)):
+                failed = not (value == 0 or 200 <= value < 300)
+            elif isinstance(value, str):
+                lowered = value.strip().lower()
+                if lowered in status_success_tokens:
+                    failed = False
+                elif re.fullmatch(r"[+-]?[0-9]+", lowered):
+                    numeric = int(lowered)
+                    failed = not (numeric == 0 or 200 <= numeric < 300)
+                elif lowered:
+                    failed = True
+            if failed:
+                raise AppError(
+                    "urp_parse_error", "URP 問卷端點回傳錯誤資料，無法確認問卷狀態。"
+                )
+
         list_value = next(
             (
-                payload.get(key)
-                for key in ("items", "plans", "data")
-                if isinstance(payload.get(key), list)
+                value
+                for target_key in ("items", "plans", "data")
+                for key, value in entries
+                if key == target_key and isinstance(value, list)
             ),
             None,
         )
         if list_value is not None:
             items = list_value
-        elif any(key in payload for key in ("items", "plans", "data")):
+        elif normalized_keys & {"items", "plans", "data"}:
             raise AppError("urp_parse_error", "URP 問卷端點回傳格式異常，無法確認問卷狀態。")
-        elif any(key in payload for key in ("error", "message", "detail", "status", "code")):
+        elif normalized_keys & {
+            "error",
+            "errors",
+            "errormessage",
+            "errorcode",
+            "errcode",
+            "message",
+            "detail",
+            "details",
+            "title",
+            "type",
+            "instance",
+            "traceid",
+            "status",
+            "statuscode",
+            "httpstatus",
+            "httpcode",
+            "code",
+            "success",
+            "ok",
+            "issuccess",
+            "problemdetails",
+            "problem",
+        }:
             raise AppError("urp_parse_error", "URP 問卷端點回傳錯誤資料，無法確認問卷狀態。")
         else:
             items = []
-    elif isinstance(payload, list):
-        items = payload
-    else:
-        items = []
-    if not isinstance(items, list):
-        return []
     return [plan for plan in (_sanitize_survey_plan(item) for item in items) if plan]
+
+
+def ensure_json_not_error_envelope(payload: dict[str, Any], *, context: str) -> None:
+    """Reject successful-looking HTTP responses that carry an application-level error."""
+    entries = [
+        (re.sub(r"[^a-z0-9]", "", key.casefold()), value)
+        for key, value in payload.items()
+        if isinstance(key, str)
+    ]
+    normalized_keys = {key for key, _ in entries}
+    true_tokens = {"true", "1", "yes", "y", "ok", "success", "succeeded"}
+    false_tokens = {"false", "0", "no", "n", "failed", "fail", "error", "ko"}
+
+    for key, value in entries:
+        if key in {"success", "ok", "issuccess"}:
+            failed = False
+            if value is False:
+                failed = True
+            elif value is None or isinstance(value, bool):
+                pass
+            elif isinstance(value, (int, float)):
+                failed = value == 0
+            elif isinstance(value, str):
+                token = value.strip().lower()
+                failed = token in false_tokens or (bool(token) and token not in true_tokens)
+            else:
+                failed = True
+            if failed:
+                raise AppError("urp_parse_error", f"{context}回傳錯誤資料，無法確認結果。")
+
+        if key in {"error", "errors", "errormessage"} and value not in (
+            None,
+            False,
+            0,
+            "",
+            [],
+            {},
+        ):
+            raise AppError("urp_parse_error", f"{context}回傳錯誤資料，無法確認結果。")
+
+        if key in {"errorcode", "errcode"} and value not in (None, False, 0, "", [], {}):
+            if isinstance(value, str):
+                token = value.strip().lower()
+                if token in {"", "0", "ok", "success"} or re.fullmatch(r"[+-]?0+", token):
+                    continue
+            raise AppError("urp_parse_error", f"{context}回傳錯誤資料，無法確認結果。")
+
+    if (
+        any(
+            key in {"problemdetails", "problem"} and value not in (None, False, "", [], {})
+            for key, value in entries
+        )
+        or (
+            "type" in normalized_keys
+            and normalized_keys
+            & {"title", "detail", "status", "instance", "traceid"}
+        )
+    ):
+        raise AppError("urp_parse_error", f"{context}回傳錯誤資料，無法確認結果。")
+
+    for key, value in entries:
+        if key not in {"code", "status", "statuscode", "httpstatus", "httpcode"}:
+            continue
+        failed = False
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            failed = value is False
+        elif isinstance(value, (int, float)):
+            failed = not (value == 0 or 200 <= value < 300)
+        elif isinstance(value, str):
+            token = value.strip().lower()
+            if not token or token in {"ok", "success", "succeeded", "true"}:
+                failed = False
+            elif re.fullmatch(r"[+-]?[0-9]+", token):
+                numeric = int(token)
+                failed = not (numeric == 0 or 200 <= numeric < 300)
+            else:
+                failed = True
+        else:
+            failed = True
+        if failed:
+            raise AppError("urp_parse_error", f"{context}回傳錯誤資料，無法確認結果。")
 
 
 def parse_course_selection_step(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise AppError("unexpected_upstream_schema", "URP 選課階段資料格式異常。")
+    ensure_json_not_error_envelope(payload, context="URP 選課階段")
+    selection_fields = {
+        "SemeYear",
+        "SemeSter",
+        "ScasNo",
+        "StepNo",
+        "StepEnterType",
+        "ScasTitle",
+        "StepTitle",
+        "StepStatus",
+        "StepStartDate",
+        "StepEndDate",
+        "IsInClassSelectStep",
+        "UserTime",
+        "UserLimit",
+        "ScasAnnouncement",
+        "StepAnnouncement",
+        "ScasStepTargetDtos",
+    }
+    if not selection_fields.intersection(payload):
+        raise AppError(
+            "unexpected_upstream_schema",
+            "URP 選課階段資料缺少可解析欄位，無法確認目前選課狀態。",
+        )
     raw_targets = payload.get("ScasStepTargetDtos")
     targets: list[dict[str, Any]] = []
     if isinstance(raw_targets, list):

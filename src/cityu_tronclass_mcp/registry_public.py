@@ -45,7 +45,8 @@ def _extract_doc_attachments(raw_html: str, *, base_url: str = REGISTRY_FORMS_UR
         return []
     soup = BeautifulSoup(raw_html, "html.parser")
     attachments: list[dict[str, str]] = []
-    seen: set[str] = set()
+    by_url: dict[str, dict[str, str]] = {}
+    explicit_title_urls: set[str] = set()
     for link in soup.find_all("a", href=True):
         href = str(link["href"]).strip()
         abs_url = urljoin(base_url, href)
@@ -55,12 +56,29 @@ def _extract_doc_attachments(raw_html: str, *, base_url: str = REGISTRY_FORMS_UR
         ext = Path(parsed.path).suffix.lower()
         if ext not in DOC_EXTENSIONS:
             continue
-        if abs_url in seen:
+        link_title = " ".join(link.get_text(" ", strip=True).split())
+        if abs_url in by_url:
+            if link_title and abs_url not in explicit_title_urls:
+                by_url[abs_url]["title"] = link_title
+                explicit_title_urls.add(abs_url)
             continue
-        seen.add(abs_url)
-        title = " ".join(link.get_text(" ", strip=True).split()) or Path(unquote(parsed.path)).name
-        attachments.append({"title": title, "file_type": ext.lstrip("."), "url": abs_url})
+        title = link_title or Path(unquote(parsed.path)).name
+        attachment = {"title": title, "file_type": ext.lstrip("."), "url": abs_url}
+        attachments.append(attachment)
+        by_url[abs_url] = attachment
+        if link_title:
+            explicit_title_urls.add(abs_url)
     return attachments
+
+
+def _wp_header_count(resp: httpx.Response, name: str) -> int | None:
+    raw = resp.headers.get(name)
+    if raw is None:
+        return None
+    raw = raw.strip()
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    return int(raw)
 
 
 def _rendered_field(post: dict[str, Any], key: str) -> str:
@@ -186,10 +204,11 @@ def list_registry_notices(
                 "language": lang_norm,
                 "page": safe_page,
                 "page_size": safe_size,
-                "total": 0,
-                "total_pages": 0,
+                "total": _wp_header_count(resp, "x-wp-total"),
+                "total_pages": _wp_header_count(resp, "x-wp-totalpages"),
                 "count": 0,
                 "notices": [],
+                "out_of_range": True,
             }
 
     if resp.status_code >= 400:
@@ -204,12 +223,12 @@ def list_registry_notices(
         raise AppError("unexpected_upstream_schema", "教務處公告回傳格式非陣列。")
 
     notices = [parse_registry_post(p, include_full_content=False) for p in posts if isinstance(p, dict)]
-    total = int(resp.headers.get("x-wp-total", len(notices))) if str(resp.headers.get("x-wp-total", "")).isdigit() else len(notices)
-    total_pages = (
-        int(resp.headers.get("x-wp-totalpages", 1))
-        if str(resp.headers.get("x-wp-totalpages", "")).isdigit()
-        else 1
-    )
+    total = _wp_header_count(resp, "x-wp-total")
+    if total is None:
+        total = len(notices)
+    total_pages = _wp_header_count(resp, "x-wp-totalpages")
+    if total_pages is None:
+        total_pages = 1
 
     return {
         "ok": True,
@@ -222,6 +241,7 @@ def list_registry_notices(
         "total_pages": total_pages,
         "count": len(notices),
         "notices": notices,
+        "out_of_range": False,
     }
 
 

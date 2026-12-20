@@ -81,6 +81,11 @@ class CsrfTokenStore:
                     return True
         return False
 
+    def clear(self) -> None:
+        """Revoke every issued CSRF token (used on logout)."""
+        with self._lock:
+            self._tokens.clear()
+
 
 def _validate_local_headers(
     host_header: str,
@@ -254,10 +259,21 @@ def _render_page(
     const CSRF = {json.dumps(csrf_token)};
     let CSRF_TOKEN = CSRF;
     let SETUP_TOKEN = "";
+    let SETUP_LOCKED = false;
+    const REOPEN_SETUP_HINT = "請重新開啟終端機列印的 #token=... 設定連結。";
     function showMsg(id, ok, text) {{
       const el = document.getElementById(id);
       el.className = "msg " + (ok ? "ok" : "err");
       el.textContent = text;
+    }}
+    function lockSetupActions(message, ok = false) {{
+      SETUP_LOCKED = true;
+      SETUP_TOKEN = "";
+      CSRF_TOKEN = "";
+      document.querySelectorAll("button, input, textarea").forEach((el) => {{
+        el.disabled = true;
+      }});
+      showMsg("global-msg", ok, message);
     }}
     function refreshMeta(st) {{
       const badge = document.getElementById("status-badge");
@@ -268,6 +284,9 @@ def _render_page(
       document.getElementById("saved_at").textContent = st.saved_at || "-";
     }}
     async function postForm(url, data) {{
+      if (SETUP_LOCKED) {{
+        return {{ ok: false, error: {{ message: REOPEN_SETUP_HINT }} }};
+      }}
       const payload = Object.assign({{}}, data);
       if (CSRF_TOKEN && !payload.csrf_token) payload.csrf_token = CSRF_TOKEN;
       const headers = {{ "Content-Type": "application/x-www-form-urlencoded" }};
@@ -279,29 +298,58 @@ def _render_page(
         headers,
         body
       }});
-      return await res.json();
+      let result;
+      try {{
+        result = await res.json();
+      }} catch (_err) {{
+        result = {{ ok: false, error: {{ message: "本地伺服器回應無效，" + REOPEN_SETUP_HINT }} }};
+      }}
+      if (
+        res.status === 403 &&
+        (result?.error?.code === "csrf_invalid" ||
+          result?.error?.message === "Invalid setup token")
+      ) {{
+        lockSetupActions(
+          result?.error?.code === "csrf_invalid"
+            ? (result.error.message || ("CSRF token 無效或已過期，" + REOPEN_SETUP_HINT))
+            : ("本地設定授權已失效，" + REOPEN_SETUP_HINT)
+        );
+      }}
+      return result;
     }}
     (async function bootstrapFragmentToken() {{
       const hash = window.location.hash || "";
-      if (!hash.startsWith("#token=")) return;
-      const rawToken = decodeURIComponent(hash.slice(7));
+      if (!hash.startsWith("#token=")) {{
+        if (!CSRF_TOKEN) {{
+          lockSetupActions("此頁面尚未完成授權或授權已失效，" + REOPEN_SETUP_HINT);
+        }}
+        return;
+      }}
+      let rawToken = "";
+      try {{
+        rawToken = decodeURIComponent(hash.slice(7));
+      }} catch (_err) {{
+        rawToken = "";
+      }}
       history.replaceState(null, "", window.location.pathname);
-      if (!rawToken) return;
+      if (!rawToken) {{
+        lockSetupActions("授權連結無效，" + REOPEN_SETUP_HINT);
+        return;
+      }}
       SETUP_TOKEN = rawToken;
       try {{
         const res = await postForm("/api/session-auth", {{}});
         if (res.ok) {{
           if (res.csrf_token) CSRF_TOKEN = res.csrf_token;
           if (res.status) refreshMeta(res.status);
+          if (!CSRF_TOKEN) {{
+            lockSetupActions("本地設定授權握手未取得有效權杖，" + REOPEN_SETUP_HINT);
+          }}
         }} else {{
-          SETUP_TOKEN = "";
-          CSRF_TOKEN = "";
-          showMsg("global-msg", false, res.error?.message || "本地設定授權無效，請從終端重新開啟連結。");
+          lockSetupActions("本地設定授權無效或已過期，" + REOPEN_SETUP_HINT);
         }}
       }} catch (_err) {{
-        SETUP_TOKEN = "";
-        CSRF_TOKEN = "";
-        showMsg("global-msg", false, "無法完成本地授權握手，請重新整理頁面。");
+        lockSetupActions("無法完成本地授權握手，" + REOPEN_SETUP_HINT);
       }}
     }})();
     async function startBrowserLogin() {{
@@ -315,7 +363,7 @@ def _render_page(
       }} catch (err) {{
         showMsg("browser-msg", false, "請求失敗：" + err);
       }} finally {{
-        btn.disabled = false;
+        if (!SETUP_LOCKED) btn.disabled = false;
       }}
     }}
     async function submitPassword(e) {{
@@ -338,7 +386,7 @@ def _render_page(
       }} catch (err) {{
         showMsg("library-msg", false, "請求失敗：" + err);
       }} finally {{
-        btn.disabled = false;
+        if (!SETUP_LOCKED) btn.disabled = false;
       }}
     }}
     async function submitCookie(e) {{
@@ -358,13 +406,22 @@ def _render_page(
       const res = await postForm("/api/logout", {{}});
       const loggedOut = res.ok || (res.status && !res.status.logged_in);
       if (loggedOut) {{
-        SETUP_TOKEN = "";
-        CSRF_TOKEN = "";
         document.getElementById("password").value = "";
         document.getElementById("cookie_header").value = "";
       }}
-      showMsg("global-msg", res.ok, res.ok ? "已清除本地加密會話與金鑰。" : (res.error?.message || "清除失敗"));
       if (res.status) refreshMeta(res.status);
+      if (res.ok) {{
+        lockSetupActions(
+          "已清除本地加密會話與金鑰。請重新開啟終端機列印的 #token=... 設定連結以繼續使用設定頁。",
+          true
+        );
+      }} else if (loggedOut && res.status) {{
+        lockSetupActions(
+          (res.error?.message || "清除本地會話時發生錯誤。") + " " + REOPEN_SETUP_HINT
+        );
+      }} else if (!SETUP_LOCKED) {{
+        showMsg("global-msg", false, res.error?.message || "清除失敗");
+      }}
     }}
     document.getElementById("verify-btn").addEventListener("click", verifySession);
     document.getElementById("logout-btn").addEventListener("click", logoutSession);
@@ -612,7 +669,16 @@ def _make_setup_server(
                 )
                 return
             if not csrf_tokens.validate(form.get("csrf_token", "")):
-                self._send_json({"ok": False, "error": {"message": "CSRF token 無效，請重新整理頁面。"}}, code=403)
+                self._send_json(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "csrf_invalid",
+                            "message": "CSRF token 無效或已過期，請重新開啟終端機列印的 #token=... 設定連結。",
+                        },
+                    },
+                    code=403,
+                )
                 return
             if not _setup_token_ok(provided_setup_token):
                 self._send_json({"ok": False, "error": {"message": "Invalid setup token"}}, code=403)
@@ -688,6 +754,7 @@ def _make_setup_server(
                 if self.path == "/api/logout":
                     with state_lock:
                         logout_state["epoch"] = int(logout_state["epoch"]) + 1
+                        csrf_tokens.clear()
                         session_vault.clear()
                     self._send_json({"ok": True, "status": _safe_status()})
                     return

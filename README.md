@@ -377,7 +377,7 @@ cityu-tronclass-mcp serve \
 
 ### 討論區與課件下載
 
-- 討論區：先呼叫 `list_course_discussions` 取得版塊，再用 `list_discussion_topics` 分頁或關鍵字篩選帖子，最後以 `get_discussion_topic` 讀取回覆與留言。
+- 討論區：先呼叫 `list_course_discussions` 取得版塊，再用 `list_discussion_topics` 分頁或關鍵字篩選帖子，最後以 `get_discussion_topic` 讀取回覆與留言；回覆較多時可用 `offset` 搭配回傳的 `has_more` 繼續翻頁。
 - 課件下載採兩階段，不向 Agent 暴露學校 Cookie：
   1. `list_courses` 找 `course_id`。
   2. `list_course_files(course_id)` 取得附件所在的章節／活動位置、`upload_id` 與 `allow_download`。
@@ -397,7 +397,7 @@ cityu-tronclass-mcp serve \
 ### 圖書館個人帳戶與續借
 
 1. 先在本機執行 `cityu-tronclass-mcp login-library` 完成 Primo VE 登入。
-2. `get_library_account(section="summary"|"loans"|"requests"|"fines"|"blocks"|"all", loan_type="active"|"history")` 查詢借閱、預約、罰款與限制訊息。
+2. `get_library_account(section="summary"|"loans"|"requests"|"fines"|"blocks"|"all", loan_type="active"|"history", offset=1, bulk=50)` 查詢借閱、預約、罰款與限制訊息；資料較多時可用 `offset` 與 `bulk` 翻頁。
 3. `preview_library_renewal(loan_id="...")` 或 `preview_library_renewal(renew_all=True)` 檢查可續借項目並取得 `confirmation_token`，**不會提交**。
 4. 使用者確認後，以相同參數加上令牌呼叫 `renew_library_loans(...)`。`renewed_count` 只計算圖書館實際回傳 `renewed="Y"` 的項目；部分失敗會反映在 `not_renewed_count`。
 

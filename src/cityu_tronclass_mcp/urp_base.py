@@ -33,6 +33,7 @@ from .http_client import (
     get_shared_circuit_breaker,
     get_shared_rate_limiter,
     is_login_redirect_url,
+    is_logout_redirect_url,
     persist_cookie_jar_updates,
     request_get_with_retry,
     request_post_with_retry,
@@ -42,6 +43,7 @@ from .tronclass import TronClassClient
 from .vault import SessionRecord, SessionVault
 
 JS_REDIRECT_RE = re.compile(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]")
+JS_REDIRECT_STUB_MAX_CHARS = 2000
 LOGIN_PASSWORD_RE = re.compile(r"""<input[^>]+type\s*=\s*["']password["']""", re.IGNORECASE)
 
 
@@ -68,6 +70,8 @@ def extract_js_json_value(text: str, lhs_pattern: str, default: Any = None) -> A
 
 
 def _is_login_target_url(url: str) -> bool:
+    if is_logout_redirect_url(url):
+        return False
     if is_login_redirect_url(url):
         return True
     parsed = urlparse(url)
@@ -88,14 +92,16 @@ def looks_like_login_html(html: str, base_url: str = "") -> bool:
         return False
     sample = html[:50000]
     # JS redirects often live inside `<script>`, which strip_hidden_html removes.
-    # Check them first so expired URP POST responses are not mistaken for empty data.
-    for match in JS_REDIRECT_RE.finditer(sample):
-        target = match.group(1).strip()
-        if not target:
-            continue
-        resolved = urljoin(base_url, target) if base_url else target
-        if _is_login_target_url(resolved):
-            return True
+    # Only treat them as evidence on short redirect stubs; normal pages may contain
+    # AJAX 401 handlers or logout links that refer to login routes without redirecting.
+    if len(html) < JS_REDIRECT_STUB_MAX_CHARS:
+        for match in JS_REDIRECT_RE.finditer(sample):
+            target = match.group(1).strip()
+            if not target:
+                continue
+            resolved = urljoin(base_url, target) if base_url else target
+            if _is_login_target_url(resolved):
+                return True
     visible = strip_hidden_html(sample)
     return bool(LOGIN_PASSWORD_RE.search(visible) and "<form" in visible.lower())
 
@@ -182,7 +188,7 @@ class UrpBaseClient:
     @staticmethod
     def _looks_like_login_response(resp: httpx.Response) -> bool:
         host = (resp.url.host or "").lower()
-        if host == IDENTITY_HOST:
+        if host == IDENTITY_HOST and not is_logout_redirect_url(str(resp.url)):
             return True
         sample = resp.text[:50000] if resp.text else ""
         content_type = resp.headers.get("content-type", "").lower()
@@ -237,9 +243,22 @@ class UrpBaseClient:
             if 300 <= resp.status_code < 400:
                 loc = resp.headers.get("location", "")
                 if not loc:
-                    break
+                    raise AppError(
+                        "urp_fetch_failed",
+                        f"讀取 URP 頁面失敗（HTTP {resp.status_code}，缺少 Location）。",
+                    )
                 current = urljoin(current, loc)
                 continue
+
+            if resp.status_code in (401, 403):
+                raise AppError(
+                    "needs_browser_sso",
+                    f"URP 會話已過期或無權限（HTTP {resp.status_code}），需要重新透過瀏覽器登入。",
+                    hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
+                )
+
+            if resp.status_code >= 400:
+                raise AppError("urp_fetch_failed", f"讀取 URP 頁面失敗（HTTP {resp.status_code}）。")
 
             if (resp.url.host or "").lower() == URP_HOST and len(resp.text) < 2000:
                 js_redir = JS_REDIRECT_RE.search(resp.text)
@@ -253,8 +272,6 @@ class UrpBaseClient:
                     "CityU CAS 會話需重新透過瀏覽器登入，才能讀取 URP 教務資料。",
                     hint="請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 登入一次。",
                 )
-            if resp.status_code >= 400:
-                raise AppError("urp_fetch_failed", f"讀取 URP 頁面失敗（HTTP {resp.status_code}）。")
             if self._looks_like_login_response(resp):
                 raise AppError(
                     "needs_browser_sso",

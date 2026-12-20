@@ -494,28 +494,43 @@ class SessionVault:
         payload = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
         self._atomic_write_bytes(self._meta_file, payload)
 
-    def _key_cache_stamp(self, backend: str) -> tuple[Any, ...]:
+    def _keyring_cache_state(self) -> tuple[str, tuple[str, ...]]:
+        """Return a live fingerprint of keyring availability and stored key material."""
+        if self._keyring_disabled():
+            return ("disabled", ())
+        try:
+            keys = self._iter_safe_keyring_keys()
+        except Exception:
+            return ("unavailable", ())
+        return ("keys", tuple(hashlib.sha256(key).hexdigest() for key in keys))
+
+    def _key_cache_stamp(
+        self,
+        backend: str,
+        *,
+        keyring_state: tuple[str, tuple[str, ...]] | None = None,
+    ) -> tuple[Any, ...]:
         parts: list[Any] = [backend, _file_stamp(self._meta_file)]
         if backend in {"fallback_file", ""}:
             parts.append(_file_stamp(self.paths.fallback_key_file))
         elif backend == "env_key":
             parts.append(hashlib.sha256(os.environ.get(VAULT_KEY_ENV, "").encode("utf-8")).hexdigest())
+        elif backend == "keyring":
+            # Keyring keys can be rotated or disabled outside this process, so
+            # never reuse an in-memory key based on metadata file stamps alone.
+            state = keyring_state if keyring_state is not None else self._keyring_cache_state()
+            parts.append(self._keyring_disabled())
+            parts.append(state)
         return tuple(parts)
 
     def _record_cache_stamp(self) -> tuple[Any, ...]:
         backend = self._read_key_backend()
-        base = self._key_cache_stamp(backend)
+        keyring_state = self._keyring_cache_state() if backend in {"keyring", ""} else None
+        base = self._key_cache_stamp(backend, keyring_state=keyring_state)
         keyring_fp: Any = None
         fallback_fp: Any = None
         if backend == "keyring":
-            if self._keyring_disabled():
-                keyring_fp = "disabled"
-            else:
-                try:
-                    keys = self._iter_safe_keyring_keys()
-                except Exception:
-                    keys = []
-                keyring_fp = tuple(hashlib.sha256(key).hexdigest() for key in keys)
+            keyring_fp = keyring_state
         elif backend in {"fallback_file", ""}:
             key_file = self.paths.fallback_key_file
             try:
@@ -524,12 +539,8 @@ class SessionVault:
                     fallback_fp = hashlib.sha256(key_file.read_bytes()).hexdigest()
             except Exception:
                 fallback_fp = "invalid"
-        if backend == "" and not self._keyring_disabled():
-            try:
-                keys = self._iter_safe_keyring_keys()
-            except Exception:
-                keys = []
-            keyring_fp = tuple(hashlib.sha256(key).hexdigest() for key in keys)
+        if backend == "":
+            keyring_fp = keyring_state
         return (backend, base, keyring_fp, fallback_fp)
 
     def _allow_legacy_keyring_account(self) -> bool:

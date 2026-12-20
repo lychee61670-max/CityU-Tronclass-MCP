@@ -20,13 +20,15 @@ from .privacy import scrub_sensitive_fields as _scrub_sensitive_fields
 
 LOAD_APPS_UID_RE = re.compile(r"loadApps\([^,]+,\s*[^,]+,\s*['\"]([^'\"]+)['\"]")
 INTERNAL_USER_ID_RE = re.compile(
-    r"<script\b[^>]*>(?:(?!</script\s*>).)*?\bglobalData\s*=\s*\{"
+    r"<script\b[^>]*>(?:(?!</script\s*>).)*?\bglobalData\b\s*=\s*\{"
     r"(?:(?!</script\s*>).)*?(?:\"user\"|'user'|\buser\b)\s*:\s*\{"
     r"(?:(?!</script\s*>).)*?(?:\"id\"|'id'|\bid\b)\s*:\s*['\"]?(\d+)",
     re.DOTALL | re.IGNORECASE,
 )
 SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>(.*?)</script\s*>", re.DOTALL | re.IGNORECASE)
-GLOBAL_DATA_ASSIGN_RE = re.compile(r"(?:window\s*\.\s*)?globalData\s*=\s*\{")
+GLOBAL_DATA_ASSIGN_RE = re.compile(
+    r"(?<![\w$.])(?:window\s*\.\s*)?\bglobalData\b(?![\w$])\s*=(?![=>])"
+)
 ROLLCALL_SAFE_FIELDS = (
     "rollcall_id",
     "id",
@@ -75,6 +77,9 @@ USER_PROFILE_SAFE_FIELDS = frozenset(
 )
 ROLLCALL_SAFE_COURSE_FIELDS = ("id", "course_id", "name", "course_name", "code", "course_code")
 DEFAULT_APP_CACHE_TTL_SECONDS = 1800
+ATTENDANCE_PAGE_SIZE = 100
+MAX_ATTENDANCE_PAGE_SIZE = 100
+MAX_ATTENDANCE_PAGES = 1000
 DISCUSSION_CATEGORY_FIELDS = (
     "id,title,activity(id,sort,module_id,syllabus_id,start_time,end_time,is_started,is_closed,"
     "data,can_show_score,score_percentage,title,prerequisites,submit_by_group,group_set_id,"
@@ -154,6 +159,71 @@ def _ensure_dict(data: Any, context: str) -> dict[str, Any]:
             f"TronClass {context} 回傳非預期的資料結構（{type(data).__name__}）。",
         )
     return data
+
+
+def _declared_page_count(payload: dict[str, Any]) -> int:
+    raw_pages = payload.get("pages")
+    if raw_pages is None:
+        raw_pages = payload.get("total_pages")
+    if raw_pages is None or isinstance(raw_pages, bool):
+        return 1
+    if isinstance(raw_pages, int):
+        parsed = raw_pages
+    elif isinstance(raw_pages, float):
+        if not raw_pages.is_integer():
+            return 1
+        parsed = int(raw_pages)
+    elif isinstance(raw_pages, str):
+        text = raw_pages.strip()
+        if not text.isdigit():
+            return 1
+        parsed = int(text)
+    else:
+        return 1
+    return max(1, parsed)
+
+
+def _optional_nonnegative_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, float):
+        if not value.is_integer():
+            return None
+        parsed = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text.isdigit():
+            return None
+        parsed = int(text)
+    else:
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _dedupe_rollcall_records(records: list[Any]) -> list[Any]:
+    seen: set[str] = set()
+    deduped: list[Any] = []
+    for item in records:
+        identity: str | None = None
+        if isinstance(item, dict):
+            for key in ("rollcall_id", "student_rollcall_id", "id"):
+                if key not in item:
+                    continue
+                value = item.get(key)
+                if value is None or isinstance(value, bool):
+                    continue
+                text = str(value).strip()
+                if text:
+                    identity = text
+                    break
+        if identity is not None:
+            if identity in seen:
+                continue
+            seen.add(identity)
+        deduped.append(item)
+    return deduped
 
 
 def _sanitize_rollcall(item: Any) -> dict[str, Any]:
@@ -280,44 +350,112 @@ def _skip_js_string(source: str, start: int) -> int:
     return length
 
 
+def _skip_js_comment(source: str, start: int) -> int | None:
+    if source.startswith("//", start):
+        newline = source.find("\n", start + 2)
+        return len(source) if newline < 0 else newline + 1
+    if source.startswith("/*", start):
+        closing = source.find("*/", start + 2)
+        return len(source) if closing < 0 else closing + 2
+    return None
+
+
+def _skip_js_whitespace_and_comments(source: str, start: int) -> int:
+    length = len(source)
+    index = start
+    while index < length:
+        if source[index].isspace():
+            index += 1
+            continue
+        comment_end = _skip_js_comment(source, index)
+        if comment_end is not None:
+            index = comment_end
+            continue
+        break
+    return index
+
+
+def _mask_js_comments_and_strings(source: str) -> str:
+    """Replace JS comments/strings with spaces while preserving source offsets."""
+    chars = list(source)
+    index = 0
+    length = len(source)
+    while index < length:
+        comment_end = _skip_js_comment(source, index)
+        if comment_end is not None:
+            for pos in range(index, comment_end):
+                if chars[pos] not in "\r\n":
+                    chars[pos] = " "
+            index = comment_end
+            continue
+        if source[index] in "\"'`":
+            end = max(_skip_js_string(source, index), index + 1)
+            for pos in range(index, min(end, length)):
+                if chars[pos] not in "\r\n":
+                    chars[pos] = " "
+            index = end
+            continue
+        index += 1
+    return "".join(chars)
+
+
+def _strip_js_comments(source: str) -> str:
+    parts: list[str] = []
+    index = 0
+    length = len(source)
+    while index < length:
+        comment_end = _skip_js_comment(source, index)
+        if comment_end is not None:
+            parts.append(" ")
+            index = comment_end
+            continue
+        if source[index] in "\"'`":
+            end = max(_skip_js_string(source, index), index + 1)
+            parts.append(source[index:end])
+            index = end
+            continue
+        parts.append(source[index])
+        index += 1
+    return "".join(parts).strip()
+
+
 def _skip_js_value(source: str, start: int) -> int:
     length = len(source)
-    if start >= length:
-        return start
-    opening = source[start]
-    if opening in "\"'`":
-        return _skip_js_string(source, start)
-    pairs = {"{": "}", "[": "]", "(": ")"}
-    if opening in pairs:
-        stack = [pairs[opening]]
-        index = start + 1
-        while index < length and stack:
-            char = source[index]
-            if char in "\"'`":
-                index = _skip_js_string(source, index)
-                continue
-            if char in pairs:
-                stack.append(pairs[char])
-            elif char == stack[-1]:
-                stack.pop()
-            index += 1
-        return index
     index = start
-    while index < length and source[index] not in ",}":
-        if source[index] in "\"'`":
+    pairs = {"{": "}", "[": "]", "(": ")"}
+    stack: list[str] = []
+    while index < length:
+        comment_end = _skip_js_comment(source, index)
+        if comment_end is not None:
+            index = comment_end
+            continue
+        char = source[index]
+        if char in "\"'`":
             index = _skip_js_string(source, index)
             continue
+        if not stack and char in ",}":
+            return index
+        if char in pairs:
+            stack.append(pairs[char])
+            index += 1
+            continue
+        if stack and char == stack[-1]:
+            stack.pop()
         index += 1
     return index
 
 
-def _extract_balanced_js_object(source: str, open_index: int) -> str | None:
+def _js_object_bounds(source: str, open_index: int) -> tuple[int, int] | None:
     if open_index >= len(source) or source[open_index] != "{":
         return None
     depth = 0
     index = open_index
     length = len(source)
     while index < length:
+        comment_end = _skip_js_comment(source, index)
+        if comment_end is not None:
+            index = comment_end
+            continue
         char = source[index]
         if char in "\"'`":
             index = _skip_js_string(source, index)
@@ -327,9 +465,76 @@ def _extract_balanced_js_object(source: str, open_index: int) -> str | None:
         elif char == "}":
             depth -= 1
             if depth == 0:
-                return source[open_index + 1 : index]
+                return open_index + 1, index
         index += 1
     return None
+
+
+def _extract_balanced_js_object(source: str, open_index: int) -> str | None:
+    bounds = _js_object_bounds(source, open_index)
+    if bounds is None:
+        return None
+    return source[bounds[0] : bounds[1]]
+
+
+def _iter_js_object_bodies(source: str) -> list[str]:
+    """Return top-level object literal bodies in an expression, skipping nested literals."""
+    bodies: list[str] = []
+    index = 0
+    length = len(source)
+    while index < length:
+        comment_end = _skip_js_comment(source, index)
+        if comment_end is not None:
+            index = comment_end
+            continue
+        char = source[index]
+        if char in "\"'`":
+            index = max(_skip_js_string(source, index), index + 1)
+            continue
+        if char == "{":
+            bounds = _js_object_bounds(source, index)
+            if bounds is None:
+                break
+            bodies.append(source[bounds[0] : bounds[1]])
+            index = bounds[1] + 1
+            continue
+        index += 1
+    return bodies
+
+
+def _extract_js_assignment_rhs(source: str, start: int) -> str:
+    index = _skip_js_whitespace_and_comments(source, start)
+    if index >= len(source):
+        return ""
+    if source[index] == "{":
+        bounds = _js_object_bounds(source, index)
+        if bounds is None:
+            return source[index:]
+        return source[index : bounds[1] + 1]
+
+    pairs = {"{": "}", "[": "]", "(": ")"}
+    stack: list[str] = []
+    begin = index
+    length = len(source)
+    while index < length:
+        comment_end = _skip_js_comment(source, index)
+        if comment_end is not None:
+            index = comment_end
+            continue
+        char = source[index]
+        if char in "\"'`":
+            index = _skip_js_string(source, index)
+            continue
+        if not stack and char in ";}":
+            break
+        if char in pairs:
+            stack.append(pairs[char])
+            index += 1
+            continue
+        if stack and char == stack[-1]:
+            stack.pop()
+        index += 1
+    return source[begin:index].strip()
 
 
 def _iter_js_object_members(body: str) -> list[tuple[str, str]]:
@@ -337,60 +542,89 @@ def _iter_js_object_members(body: str) -> list[tuple[str, str]]:
     index = 0
     length = len(body)
     while index < length:
-        while index < length and body[index] in " \t\r\n,":
+        index = _skip_js_whitespace_and_comments(body, index)
+        if index < length and body[index] == ",":
             index += 1
+            continue
         if index >= length:
             break
         key: str | None = None
         if body[index] in "\"'`":
+            quote = body[index]
             end = _skip_js_string(body, index)
-            key = body[index + 1 : end - 1]
+            if end > index + 1 and end <= length and body[end - 1] == quote:
+                key = body[index + 1 : end - 1]
+            else:
+                key = body[index + 1 : end]
             index = end
         else:
             match = re.match(r"[A-Za-z_$][\w$]*", body[index:])
             if not match:
-                index = _skip_js_value(body, index) + 1
+                next_index = _skip_js_value(body, index)
+                index = max(next_index, index + 1)
                 continue
             key = match.group(0)
             index += len(key)
-        while index < length and body[index].isspace():
-            index += 1
+        index = _skip_js_whitespace_and_comments(body, index)
         if index >= length or body[index] != ":":
-            index = _skip_js_value(body, index)
+            next_index = _skip_js_value(body, index)
+            index = max(next_index, index + 1)
             continue
         index += 1
-        while index < length and body[index].isspace():
-            index += 1
+        index = _skip_js_whitespace_and_comments(body, index)
+        value_start = index
         value_end = _skip_js_value(body, index)
-        members.append((key, body[index:value_end].strip()))
-        index = max(value_end, index + 1)
+        members.append((key, body[value_start:value_end].strip()))
+        index = max(value_end, value_start + 1)
     return members
+
+
+def _parse_user_id_value(raw_value: str) -> str | None:
+    cleaned = _strip_js_comments(raw_value).strip()
+    raw_id = cleaned.strip("\"'`").strip()
+    if raw_id.isdigit() and int(raw_id) > 0:
+        return raw_id
+    return None
+
+
+def _extract_user_id_from_value(raw_value: str) -> tuple[bool, str | None]:
+    cleaned = _strip_js_comments(raw_value).strip()
+    if not cleaned:
+        return True, None
+    if cleaned.startswith("{"):
+        bounds = _js_object_bounds(cleaned, 0)
+        if bounds is None:
+            return True, None
+        body = cleaned[bounds[0] : bounds[1]]
+        for user_key, user_value in _iter_js_object_members(body):
+            if user_key == "id":
+                return True, _parse_user_id_value(user_value)
+        return True, None
+
+    for body in _iter_js_object_bodies(cleaned):
+        for user_key, user_value in _iter_js_object_members(body):
+            if user_key != "id":
+                continue
+            parsed = _parse_user_id_value(user_value)
+            if parsed is not None:
+                return True, parsed
+    return True, None
 
 
 def _extract_global_user_id(html_text: str) -> tuple[bool, str | None]:
     """Return ``(globalData.user present, numeric id)`` from a single script block."""
     for block_match in SCRIPT_BLOCK_RE.finditer(html_text or ""):
         script = block_match.group(1)
-        for assignment in GLOBAL_DATA_ASSIGN_RE.finditer(script):
-            global_body = _extract_balanced_js_object(script, assignment.end() - 1)
-            if global_body is None:
+        masked = _mask_js_comments_and_strings(script)
+        for assignment in GLOBAL_DATA_ASSIGN_RE.finditer(masked):
+            rhs = _extract_js_assignment_rhs(script, assignment.end())
+            if not rhs:
                 continue
-            for key, value in _iter_js_object_members(global_body):
-                if key != "user":
-                    continue
-                if not value.startswith("{"):
-                    return True, None
-                user_body = _extract_balanced_js_object(value, 0)
-                if user_body is None:
-                    return True, None
-                for user_key, user_value in _iter_js_object_members(user_body):
-                    if user_key != "id":
+            for global_body in _iter_js_object_bodies(rhs):
+                for key, value in _iter_js_object_members(global_body):
+                    if key != "user":
                         continue
-                    raw_id = user_value.strip().strip("\"'`")
-                    if raw_id.isdigit() and int(raw_id) > 0:
-                        return True, raw_id
-                    return True, None
-                return True, None
+                    return _extract_user_id_from_value(value)
     return False, None
 
 
@@ -983,16 +1217,23 @@ class TronClassClient:
             "topics": topics,
         }
 
-    def get_discussion_topic(self, topic_id: int, *, limit: int = 100) -> dict[str, Any]:
+    def get_discussion_topic(
+        self,
+        topic_id: int,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
         """Fetch a TronClass forum topic with sanitized replies and nested comments."""
         if topic_id <= 0:
             raise AppError("invalid_id", "討論主題 ID 必須為正整數。")
         safe_limit = max(1, min(limit, 200))
+        safe_offset = max(0, offset)
         data, source_url = self.http.get_json(
             f"/api/topics/{topic_id}",
             params={
                 "fields": DISCUSSION_TOPIC_DETAIL_FIELDS,
-                "offset": 0,
+                "offset": safe_offset,
                 "limit": safe_limit,
             },
         )
@@ -1000,20 +1241,44 @@ class TronClassClient:
         topic = _sanitize_discussion_topic(payload)
         replies_out: list[dict[str, Any]] = []
         raw_replies = payload.get("replies")
+        page_replies: list[Any] = []
         if isinstance(raw_replies, list):
+            page_replies = raw_replies[:safe_limit]
             replies_out = [
                 entry
                 for entry in (
                     _sanitize_discussion_reply(reply)
-                    for reply in raw_replies[:safe_limit]
+                    for reply in page_replies
                 )
                 if entry
             ]
+        explicit_has_more = payload.get("has_more")
+        if isinstance(explicit_has_more, bool):
+            has_more = explicit_has_more
+        else:
+            total_replies: int | None = None
+            for key in (
+                "reply_count",
+                "total_replies",
+                "total_reply_count",
+                "total",
+                "total_count",
+            ):
+                total_replies = _optional_nonnegative_int(payload.get(key))
+                if total_replies is not None:
+                    break
+            if total_replies is not None:
+                has_more = safe_offset + len(page_replies) < total_replies
+            else:
+                has_more = len(page_replies) >= safe_limit
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "topic": topic,
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "has_more": has_more,
             "reply_count": len(replies_out),
             "replies": replies_out,
         }
@@ -1098,10 +1363,12 @@ class TronClassClient:
         course_id: int,
         *,
         include_records: bool = True,
+        page_size: int = ATTENDANCE_PAGE_SIZE,
     ) -> dict[str, Any]:
         """Return native TronClass attendance rate, scored counts, and session records."""
         if course_id <= 0:
             raise AppError("invalid_course_id", "課程 ID 必須為正整數。")
+        safe_page_size = max(1, min(page_size, MAX_ATTENDANCE_PAGE_SIZE))
 
         score_data, _ = self.http.get_json(f"/api/course/{course_id}/rollcall-score")
         try:
@@ -1112,20 +1379,40 @@ class TronClassClient:
             setting_data = {}
 
         internal_uid = self._get_internal_user_id()
-        try:
-            records_data, _ = self.http.get_json(
-                f"/api/course/{course_id}/student/{internal_uid}/rollcalls",
-                params={"page": 1, "page_size": 1000},
-            )
-        except AppError as exc:
-            if exc.code == "not_authenticated":
-                self.invalidate_cache()
-            raise
+        all_raw_records: list[Any] = []
+        declared_pages = 1
+        page = 1
+        while True:
+            try:
+                records_data, _ = self.http.get_json(
+                    f"/api/course/{course_id}/student/{internal_uid}/rollcalls",
+                    params={"page": page, "page_size": safe_page_size},
+                )
+            except AppError as exc:
+                if exc.code == "not_authenticated":
+                    self.invalidate_cache()
+                raise
 
-        records_payload = _ensure_dict(records_data, "課程出席紀錄")
-        raw_records = records_payload.get("rollcalls")
-        if not isinstance(raw_records, list):
-            raise AppError("unexpected_upstream_schema", "TronClass 出席紀錄缺少 rollcalls 陣列。")
+            records_payload = _ensure_dict(records_data, "課程出席紀錄")
+            page_records = records_payload.get("rollcalls")
+            if not isinstance(page_records, list):
+                raise AppError(
+                    "unexpected_upstream_schema",
+                    "TronClass 出席紀錄缺少 rollcalls 陣列。",
+                )
+            if page == 1:
+                declared_pages = _declared_page_count(records_payload)
+                if declared_pages > MAX_ATTENDANCE_PAGES:
+                    raise AppError(
+                        "unexpected_upstream_schema",
+                        f"TronClass 出席紀錄宣稱共 {declared_pages} 頁，超出安全上限。",
+                    )
+            all_raw_records.extend(page_records)
+            if page >= declared_pages:
+                break
+            page += 1
+
+        raw_records = _dedupe_rollcall_records(all_raw_records)
 
         attendance = build_course_attendance(
             _ensure_dict(score_data, "出席分數"),

@@ -40,22 +40,65 @@ PRIMO_SCOPE_MAP: dict[str, tuple[str, str]] = {
 
 DATE_SLASH_RE = re.compile(r"(?<!\d)(20\d{2}/\d{1,2}/\d{1,2})(?!\d)")
 ANN_ID_RE = re.compile(r"/announcement/(\d+)\.html(?:\?|$|#)", re.IGNORECASE)
+BRANCH_KEYWORDS = ("圖書館", "校區", "服務中心", "共享空間")
+BRANCH_SCHEDULE_START_RE = re.compile(
+    r"(?:\s+|(?<=[）\)]))(?=(?:星期|週|周|每日|平日|週末|周末|公眾假期|公众假期|假期|上午|下午|早上|晚上|"
+    r"Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|\d{1,2}\s*[:：]\s*\d{2}))"
+)
+SCHEDULE_PREFIX_RE = re.compile(
+    r"^(?:星期|週|周|每日|平日|週末|周末|公眾假期|公众假期|假期|上午|下午|早上|晚上|"
+    r"Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|\d{1,2}\s*[:：]\s*\d{2})"
+)
+HOURS_FOOTNOTE_RE = re.compile(
+    r"^(?:[*＊※]|(?:註|注|備註|备注|以上|如有|說明|说明|所有)|(?i:note|footnote|remarks?)\b)"
+)
+HOURS_HEADER_LABELS = frozenset(
+    {
+        "館別",
+        "館区",
+        "館區",
+        "場地",
+        "地點",
+        "位置",
+        "服務點",
+        "服務地點",
+        "項目",
+        "圖書館",
+        "開放時間",
+        "开放时间",
+        "時間",
+        "日期",
+        "星期",
+    }
+)
+
+
+def _clean_str(value: Any) -> str:
+    if value is None or isinstance(value, (dict, list, tuple, set, bool)):
+        return ""
+    return str(value).strip()
 
 
 def _first_str(value: Any) -> str:
-    if isinstance(value, list) and value:
-        return str(value[0]).strip()
-    if isinstance(value, str):
-        return value.strip()
-    return ""
+    if isinstance(value, list):
+        for item in value:
+            text = _clean_str(item)
+            if text:
+                return text
+        return ""
+    return _clean_str(value)
 
 
 def _str_list(value: Any) -> list[str]:
     if isinstance(value, list):
-        return [str(v).strip() for v in value if str(v).strip()]
-    if isinstance(value, str) and value.strip():
-        return [value.strip()]
-    return []
+        values: list[str] = []
+        for item in value:
+            text = _clean_str(item)
+            if text:
+                values.append(text)
+        return values
+    text = _clean_str(value)
+    return [text] if text else []
 
 
 def _get_verified_library_response(
@@ -236,6 +279,7 @@ def search_library_catalog(
         "scope": normalized_scope,
         "total_results": total,
         "offset": safe_offset,
+        "limit": safe_limit,
         "count": len(items),
         "items": items,
     }
@@ -249,14 +293,44 @@ def parse_library_hours_html(html: str) -> dict[str, Any]:
         raise AppError("library_parse_error", "未能解析圖書館開放時間頁面結構。")
 
     lines: list[str] = []
-    for node in container.find_all(["p", "li", "h3", "h4"]):
-        txt = " ".join(node.get_text(" ", strip=True).split())
+    line_sources: list[str] = []
+
+    def _append_line(txt: str, source: str) -> None:
         if txt and (not lines or lines[-1] != txt):
             lines.append(txt)
+            line_sources.append(source)
+
+    for node in container.find_all(["p", "li", "h3", "h4", "tr"]):
+        if node.name != "tr" and node.find_parent("table") is not None:
+            continue
+        if node.name == "tr":
+            cells = node.find_all(["th", "td"], recursive=False)
+            cell_texts = [" ".join(cell.get_text(" ", strip=True).split()) for cell in cells]
+            cell_texts = [text for text in cell_texts if text]
+            if not cell_texts or all(text in HOURS_HEADER_LABELS for text in cell_texts):
+                continue
+            if len(cell_texts) == 1:
+                line = cell_texts[0]
+                if any(marker in line for marker in BRANCH_KEYWORDS):
+                    _append_line(f"{line.rstrip(':： ')}：", "table")
+                else:
+                    _append_line(line, "table")
+                continue
+            first, rest = cell_texts[0], " ".join(cell_texts[1:])
+            if rest in {"開放時間", "开放时间"}:
+                continue
+            if any(marker in first for marker in BRANCH_KEYWORDS):
+                _append_line(f"{first.rstrip(':： ')}：{rest}", "table")
+            else:
+                _append_line(f"{first} {rest}", "table")
+            continue
+        txt = " ".join(node.get_text(" ", strip=True).split())
+        _append_line(txt, "text")
     if not lines:
         raw_text = " ".join(container.get_text(" ", strip=True).split())
         if raw_text:
             lines = [raw_text]
+            line_sources = ["text"]
 
     if not lines:
         raise AppError("library_parse_error", "圖書館開放時間頁面內容為空。")
@@ -264,34 +338,56 @@ def parse_library_hours_html(html: str) -> dict[str, Any]:
     branches: list[dict[str, str]] = []
     current_branch: str | None = None
     current_parts: list[str] = []
+    current_from_table = False
 
     def _flush_branch() -> None:
-        nonlocal current_branch, current_parts
+        nonlocal current_branch, current_parts, current_from_table
         if current_branch and current_parts:
             branches.append({"location": current_branch, "schedule": " ".join(current_parts)})
         current_branch = None
         current_parts = []
+        current_from_table = False
 
-    branch_keywords = ("圖書館", "校區", "服務中心", "共享空間")
-    for line in lines:
-        if line.startswith("*"):
+    for line, source in zip(lines, line_sources, strict=True):
+        if source == "text" and current_branch is not None and current_from_table:
+            _flush_branch()
+
+        if HOURS_FOOTNOTE_RE.match(line):
             _flush_branch()
             continue
 
-        is_time_prefixed = bool(re.match(r"^\d{1,2}:\d{2}", line))
-        has_kw = any(marker in line for marker in branch_keywords)
+        is_schedule_prefixed = bool(SCHEDULE_PREFIX_RE.match(line))
+        matched_branch = False
 
-        if line.endswith((":", "：")) and has_kw:
-            _flush_branch()
-            current_branch = line.rstrip(":： ").strip()
-            continue
+        if not is_schedule_prefixed and any(marker in line for marker in BRANCH_KEYWORDS):
+            colon_index = -1
+            for match in re.finditer(r"[:：]", line):
+                idx = match.start()
+                if 0 < idx < len(line) - 1 and line[idx - 1].isdigit() and line[idx + 1].isdigit():
+                    continue
+                colon_index = idx
+                break
 
-        if not is_time_prefixed and has_kw and ("：" in line or re.search(r"[^\d]:", line)):
-            _flush_branch()
-            sep = "：" if "：" in line else ":"
-            name, hours = line.split(sep, 1)
-            if name.strip() and hours.strip():
-                branches.append({"location": name.strip(), "schedule": hours.strip()})
+            name = ""
+            hours = ""
+            if colon_index >= 0:
+                name = line[:colon_index].strip()
+                hours = line[colon_index + 1 :].strip()
+            else:
+                start_match = BRANCH_SCHEDULE_START_RE.search(line)
+                if start_match:
+                    name = line[: start_match.start()].strip()
+                    hours = line[start_match.end() :].strip()
+
+            if name and any(marker in name for marker in BRANCH_KEYWORDS):
+                _flush_branch()
+                current_branch = name
+                current_from_table = source == "table"
+                if hours:
+                    current_parts.append(hours)
+                matched_branch = True
+
+        if matched_branch:
             continue
 
         if current_branch is not None and line != "開放時間":
@@ -326,7 +422,7 @@ def parse_library_announcements_html(
     """Parse announcement entries from `lib.cityu.edu.mo/announcement.html`."""
     soup = BeautifulSoup(html, "html.parser")
     items: list[dict[str, Any]] = []
-    seen_ids: set[int] = set()
+    by_id: dict[int, dict[str, Any]] = {}
     safe_limit = max(1, min(limit, 50))
 
     for link in soup.find_all("a", href=True):
@@ -339,25 +435,30 @@ def parse_library_announcements_html(
         if not m:
             continue
         ann_id = int(m.group(1))
-        if ann_id in seen_ids:
-            continue
-        seen_ids.add(ann_id)
 
         title = " ".join(link.get_text(" ", strip=True).split())
         ctx_text = " ".join(link.parent.get_text(" ", strip=True).split()) if link.parent else ""
         date_match = DATE_SLASH_RE.search(ctx_text)
-        items.append(
-            {
-                "announcement_id": ann_id,
-                "date": date_match.group(1) if date_match else "",
-                "title": title,
-                "url": abs_url,
-            }
-        )
-        if len(items) >= safe_limit:
-            break
+        date_value = date_match.group(1) if date_match else ""
 
-    return items
+        existing = by_id.get(ann_id)
+        if existing is not None:
+            if title and not existing["title"]:
+                existing["title"] = title
+            if not existing["date"] and date_value:
+                existing["date"] = date_value
+            continue
+
+        item = {
+            "announcement_id": ann_id,
+            "date": date_value,
+            "title": title,
+            "url": abs_url,
+        }
+        by_id[ann_id] = item
+        items.append(item)
+
+    return items[:safe_limit]
 
 
 def list_library_announcements(

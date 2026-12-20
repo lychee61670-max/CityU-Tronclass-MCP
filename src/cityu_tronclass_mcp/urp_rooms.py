@@ -671,13 +671,15 @@ def _field_code(field: dict[str, Any]) -> str:
 
 
 def _field_category_link(field: dict[str, Any]) -> str | None:
-    link = str(field.get("link") or "")
-    if "customizedroomrental" not in link:
+    link = str(field.get("link") or "").strip()
+    if not link or "customizedroomrental" not in link.lower():
         return None
     parsed = urlparse(link)
-    query = parsed.query
-    match = re.search(r"(?:^|&)category=([^&]+)", query)
-    return match.group(1) if match else None
+    match = re.search(r"(?:^|&)category=([^&]*)", parsed.query, re.IGNORECASE)
+    if not match:
+        return None
+    category = match.group(1).strip()
+    return category or None
 
 
 def build_room_booking_payload(
@@ -803,6 +805,139 @@ def _redact_known_values(text: str, values: Any) -> str:
     return cleaned
 
 
+def _slice_centered(text: str, index: int, max_chars: int) -> str:
+    """Return at most max_chars around index after the text has been redacted."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    start = max(0, index - max_chars // 2)
+    end = start + max_chars
+    if end > len(text):
+        end = len(text)
+        start = max(0, end - max_chars)
+    return text[start:end]
+
+
+def _redacted_text(
+    text: str,
+    *,
+    redact_values: Any = (),
+    max_chars: int = 400,
+    focus: int | None = None,
+) -> str:
+    """Redact before truncating so a token crossing the boundary cannot leak."""
+    cleaned = _redact_known_values(scrub_sensitive_fields(text), redact_values)
+    if focus is None:
+        return cleaned if max_chars <= 0 else cleaned[:max_chars]
+    return _slice_centered(cleaned, focus, max_chars)
+
+
+def _redacted_marker_snippet(
+    text: str,
+    markers: tuple[str, ...],
+    *,
+    redact_values: Any = (),
+    max_chars: int = 400,
+    search_limit: int | None = None,
+) -> str:
+    """Find a rejection marker after redaction and return a redacted window around it."""
+    redacted = _redact_known_values(scrub_sensitive_fields(text), redact_values)
+    haystack = redacted if search_limit is None else redacted[:search_limit]
+    for marker in markers:
+        index = haystack.find(marker)
+        if index != -1:
+            return _slice_centered(redacted, index, max_chars)
+    return ""
+
+
+def _booking_error_value_text(value: Any) -> str:
+    """Flatten a JSON error value into readable text without truncating it."""
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, str):
+        return " ".join(html_to_plain_text(value, max_chars=0).split())
+    if isinstance(value, (int, float)):
+        return "" if value == 0 else str(value)
+    if isinstance(value, (list, tuple, set)):
+        parts = [
+            text
+            for item in value
+            for text in (_booking_error_value_text(item),)
+            if text
+        ]
+        return "；".join(parts)
+    if isinstance(value, dict):
+        for key in (
+            "message",
+            "Message",
+            "errorMessage",
+            "ErrorMessage",
+            "error",
+            "Error",
+            "title",
+            "Title",
+            "msg",
+            "Msg",
+        ):
+            if key in value:
+                text = _booking_error_value_text(value.get(key))
+                if text:
+                    return text
+        parts = []
+        for key, item in value.items():
+            text = _booking_error_value_text(item)
+            if text:
+                parts.append(f"{key}：{text}")
+        return "；".join(parts)
+    return ""
+
+
+def _booking_field_errors_text(
+    errors: Any,
+    names_by_id: dict[str, str],
+) -> str:
+    """Format URP field errors from either a mapping or a list payload."""
+    if isinstance(errors, dict):
+        parts: list[str] = []
+        for key, value in errors.items():
+            text = _booking_error_value_text(value)
+            if not text:
+                continue
+            field_name = names_by_id.get(str(key)) or str(key)
+            parts.append(f"{field_name}：{text}")
+        return "；".join(parts)
+    if isinstance(errors, (list, tuple, set)):
+        parts = []
+        for item in errors:
+            text = _booking_error_value_text(item)
+            if not text:
+                continue
+            field_key = ""
+            if isinstance(item, dict):
+                for key in (
+                    "field",
+                    "Field",
+                    "fieldId",
+                    "FieldId",
+                    "property",
+                    "PropertyName",
+                    "key",
+                    "Key",
+                    "name",
+                    "Name",
+                ):
+                    raw_key = item.get(key)
+                    if raw_key not in (None, ""):
+                        field_key = str(raw_key)
+                        break
+            if field_key:
+                field_name = names_by_id.get(field_key) or field_key
+                if not text.startswith(field_name):
+                    text = f"{field_name}：{text}"
+            parts.append(text)
+        return "；".join(parts)
+    return _booking_error_value_text(errors)
+
+
 def extract_booking_error_message(
     response_text: str,
     fields: list[dict[str, Any]] | None = None,
@@ -821,22 +956,52 @@ def extract_booking_error_message(
         return ""
 
     if isinstance(payload, str):
-        cleaned = html_to_plain_text(scrub_sensitive_fields(payload), max_chars=400)
-        return _redact_known_values(cleaned, redact_values)
+        cleaned = html_to_plain_text(scrub_sensitive_fields(payload), max_chars=0)
+        return _redacted_text(cleaned, redact_values=redact_values, max_chars=400)
     if isinstance(payload, dict):
-        errors = payload.get("errors")
-        if isinstance(errors, dict) and errors:
-            parts: list[str] = []
-            for key, value in errors.items():
-                field_name = names_by_id.get(str(key)) or str(key)
-                message = html_to_plain_text(str(value), max_chars=300)
-                parts.append(f"{field_name}：{message}")
-            return _redact_known_values("；".join(parts)[:600], redact_values)
-        for key in ("message", "Message", "error", "Error", "errorMessage", "ErrorMessage", "title"):
+        error_parts: list[str] = []
+        for error_key in ("errors", "Errors"):
+            if error_key not in payload:
+                continue
+            formatted = _booking_field_errors_text(
+                payload.get(error_key),
+                names_by_id,
+            )
+            if formatted:
+                error_parts.append(formatted)
+        if error_parts:
+            return _redacted_text(
+                "；".join(error_parts),
+                redact_values=redact_values,
+                max_chars=600,
+            )
+        for key in (
+            "message",
+            "Message",
+            "error",
+            "Error",
+            "errorMessage",
+            "ErrorMessage",
+            "title",
+            "Title",
+            "msg",
+            "Msg",
+        ):
             value = payload.get(key)
             if isinstance(value, str) and value.strip():
-                cleaned = html_to_plain_text(scrub_sensitive_fields(value), max_chars=400)
-                return _redact_known_values(cleaned, redact_values)
+                cleaned = html_to_plain_text(scrub_sensitive_fields(value), max_chars=0)
+                return _redacted_text(cleaned, redact_values=redact_values, max_chars=400)
+            text = _booking_error_value_text(value)
+            if text:
+                cleaned = html_to_plain_text(
+                    scrub_sensitive_fields(text),
+                    max_chars=0,
+                )
+                return _redacted_text(
+                    cleaned,
+                    redact_values=redact_values,
+                    max_chars=400,
+                )
     return ""
 
 
@@ -844,8 +1009,14 @@ def extract_booking_html_error_message(
     html: str,
     *,
     redact_values: Any = (),
+    include_plain: bool = True,
 ) -> str:
-    """Extract visible validation/rejection messages from an HTML error response."""
+    """Extract visible validation/rejection messages from an HTML error response.
+
+    ``include_plain=False`` limits extraction to explicit error nodes and
+    alert() calls so callers can verify whether an application was actually
+    created before falling back to broad page-text markers.
+    """
     if not html or "<" not in html:
         return ""
     rejection_markers = (
@@ -877,7 +1048,7 @@ def extract_booking_html_error_message(
         script_text = script.string if script.string is not None else script.get_text()
         for match in alert_re.finditer(script_text or ""):
             message = re.sub(r"\\(['\"`\\])", r"\1", match.group(2))
-            message = " ".join(html_to_plain_text(message, max_chars=400).split())
+            message = " ".join(html_to_plain_text(message, max_chars=0).split())
             if message:
                 alert_messages.append(message)
     soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
@@ -893,13 +1064,27 @@ def extract_booking_html_error_message(
         if el is not None:
             text = " ".join(el.get_text(" ", strip=True).split())
             if text:
-                return _redact_known_values(scrub_sensitive_fields(text[:400]), redact_values)
+                return _redacted_text(
+                    text,
+                    redact_values=redact_values,
+                    max_chars=400,
+                )
     for message in alert_messages:
-        if any(marker in message for marker in rejection_markers):
-            return _redact_known_values(
-                scrub_sensitive_fields(message[:400]), redact_values
-            )
-    plain = " ".join(soup.get_text(" ", strip=True).split())[:600]
-    if any(marker in plain for marker in rejection_markers):
-        return _redact_known_values(scrub_sensitive_fields(plain[:400]), redact_values)
-    return ""
+        snippet = _redacted_marker_snippet(
+            message,
+            rejection_markers,
+            redact_values=redact_values,
+            max_chars=400,
+        )
+        if snippet:
+            return snippet
+    if not include_plain:
+        return ""
+    plain = " ".join(soup.get_text(" ", strip=True).split())
+    return _redacted_marker_snippet(
+        plain,
+        rejection_markers,
+        redact_values=redact_values,
+        max_chars=400,
+        search_limit=600,
+    )

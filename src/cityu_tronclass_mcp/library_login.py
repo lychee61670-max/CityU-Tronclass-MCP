@@ -44,6 +44,7 @@ from .http_client import (
     get_shared_rate_limiter,
     request_get_with_retry,
 )
+from .library_account import _primo_errors_present
 from .vault import (
     SessionRecord,
     SessionVault,
@@ -98,6 +99,36 @@ _PRIMO_IDENTITY_KEYS = (
     "id",
     "sub",
 )
+_PRIMO_GENERIC_IDENTITY_KEYS = frozenset({"code", "id"})
+_PRIMO_GENERIC_IDENTITY_CONTAINERS = frozenset(
+    {
+        "user",
+        "users",
+        "profile",
+        "profiles",
+        "patron",
+        "patrons",
+        "patroninfo",
+        "student",
+        "students",
+        "studentinfo",
+        "reader",
+        "readers",
+        "borrower",
+        "borrowers",
+        "account",
+        "accounts",
+        "personalsettings",
+        "personalinfo",
+        "userinfo",
+        "identity",
+        "member",
+        "members",
+        "customer",
+        "customers",
+    }
+)
+_PLACEHOLDER_IDENTIFIERS = frozenset({"none", "null"})
 _PRIMO_IDENTITY_CACHE: dict[tuple[tuple[str, str, str, str], ...], str] = {}
 _PRIMO_IDENTITY_LOCK = threading.Lock()
 
@@ -106,42 +137,62 @@ def _normalized_identity_key(key: str) -> str:
     return "".join(ch for ch in str(key).strip().lower() if ch.isalnum())
 
 
+def _clean_primitive_identity(value: object) -> str:
+    if value is None or isinstance(value, (bool, dict, list, tuple, set)):
+        return ""
+    text = str(value).strip()
+    if not text or text.lower() in _PLACEHOLDER_IDENTIFIERS:
+        return ""
+    return text
+
+
+def _looks_like_student_identifier(value: str) -> bool:
+    return any(ch.isalpha() for ch in value) and any(ch.isdigit() for ch in value)
+
+
 def _extract_primo_reader_id(payload: object) -> str:
     """Extract a Primo VE reader/patron identifier from nested API payloads conservatively."""
     found: dict[str, list[str]] = {}
 
-    def _collect(node: object, depth: int) -> None:
+    def _collect(node: object, depth: int, generic_allowed: bool) -> None:
         if depth > 5:
             return
         if isinstance(node, dict):
             for key, value in node.items():
                 normalized = _normalized_identity_key(str(key))
                 if normalized in _PRIMO_IDENTITY_KEYS and not isinstance(
-                    value, (bool, dict, list, tuple, set)
+                    value, (dict, list, tuple, set)
                 ):
-                    text = str(value).strip()
+                    generic_allowed_value = (
+                        normalized not in _PRIMO_GENERIC_IDENTITY_KEYS or generic_allowed
+                    )
+                    text = _clean_primitive_identity(value) if generic_allowed_value else ""
                     if text:
                         found.setdefault(normalized, []).append(text)
+                child_generic_allowed = normalized in _PRIMO_GENERIC_IDENTITY_CONTAINERS
                 if isinstance(value, (dict, list)):
-                    _collect(value, depth + 1)
+                    _collect(value, depth + 1, child_generic_allowed)
         elif isinstance(node, list):
             for item in node[:100]:
                 if isinstance(item, (dict, list)):
-                    _collect(item, depth + 1)
+                    _collect(item, depth + 1, generic_allowed)
 
-    _collect(payload, 0)
-    ordered_values: list[str] = []
+    _collect(payload, 0, False)
+    ordered_values: list[list[str]] = []
     for candidate in _PRIMO_IDENTITY_KEYS:
-        for value in found.get(candidate, []):
-            if len(value) <= 128 and not any(ch.isspace() for ch in value):
-                ordered_values.append(value)
-    # Prefer student-like identifiers (mixing letters and digits, e.g. B22xxxxxx)
-    # over internal numeric patron/user ids when both are present.
-    for value in ordered_values:
-        if any(ch.isalpha() for ch in value):
-            return value
+        valid_values = [
+            value
+            for value in found.get(candidate, [])
+            if len(value) <= 128 and not any(ch.isspace() for ch in value)
+        ]
+        if valid_values:
+            ordered_values.append(valid_values)
+    for values in ordered_values:
+        for value in values:
+            if _looks_like_student_identifier(value):
+                return value
     if ordered_values:
-        return ordered_values[0]
+        return ordered_values[0][0]
     return ""
 
 
@@ -337,8 +388,6 @@ def _merge_preserving_existing_library(
         )
     if not incoming.login_lineage_id.strip():
         incoming = incoming.model_copy(update={"login_lineage_id": new_login_lineage_id()})
-    if existing is None:
-        return incoming
     now = time.time()
     incoming_has_primo = any(
         (cookie.domain or "").lstrip(".").lower() == PRIMO_HOST
@@ -347,7 +396,9 @@ def _merge_preserving_existing_library(
         if cookie.name and cookie.value
     )
     if incoming_has_primo:
-        # A new import/login already carries newer Primo cookies; old local ones must not win.
+        # Validate the incoming Primo identity before the empty-vault shortcut so a
+        # first import into an empty vault enforces the same conflict rules as an
+        # existing one, while a proven same-account bundle is kept intact.
         incoming_account = (incoming.account_key or "").strip()
         incoming_library_key = (incoming.library_account_key or "").strip()
         if incoming_account and incoming_library_key != incoming_account:
@@ -367,8 +418,12 @@ def _merge_preserving_existing_library(
                 update={
                     "cookies": safe_cookies,
                     "library_account_key": "",
+                    "library_lineage_id": "",
                 }
             )
+        # A new import/login already carries newer Primo cookies; old local ones must not win.
+        return incoming
+    if existing is None:
         return incoming
     library_cookies = [
         cookie
@@ -416,8 +471,12 @@ def attach_existing_library_cookies(
     try:
         existing = vault.load()
     except Exception:
-        # A damaged/old vault must not abort an otherwise successful fresh browser login.
-        return record
+        # A damaged/old vault must not abort an otherwise successful fresh browser login,
+        # but the incoming record still needs the same sanitize/conflict checks as an
+        # empty vault instead of being returned raw.
+        if not isinstance(record, SessionRecord):
+            return record
+        existing = None
     return _merge_preserving_existing_library(existing, record)
 
 
@@ -492,7 +551,7 @@ def _verify_primo_cookies(cookies: list[StoredCookie]) -> bool:
             ):
                 return False
             errors_value = normalized_payload.get("errors")
-            if errors_value not in (None, "", [], {}):
+            if _primo_errors_present(errors_value):
                 return False
             data_value = normalized_payload.get("data")
             if not isinstance(data_value, dict) and not _primo_like_truthy(ok_value):

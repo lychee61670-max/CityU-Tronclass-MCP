@@ -1,7 +1,7 @@
 services:
   cityu-tronclass-mcp:
     build: .
-    image: cityu-tronclass-mcp:0.9.2
+    image: cityu-tronclass-mcp:0.9.3
     container_name: cityu-tronclass-mcp
     restart: unless-stopped
     # Loopback-only binding; do not change to 0.0.0.0 without TLS/HTTPS reverse proxy and a strong token.

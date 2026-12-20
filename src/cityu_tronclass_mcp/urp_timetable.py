@@ -19,6 +19,7 @@ from .urp_base import UrpBaseClient
 from .vault import SessionVault
 
 WEEK_POSTBACK_RE = re.compile(r"__doPostBack\(\s*'([^']+)'\s*,\s*'([^']*)'\s*\)")
+WEEK_NUMBER_RE = re.compile(r"(?:第\s*(\d+)\s*[周週]|Week\s*(\d+))", re.IGNORECASE)
 DDMMYYYY_RE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})")
 TIME_SLOT_RE = re.compile(r"(\d{1,2}:\d{2})\s*[-–~]\s*(\d{1,2}:\d{2})")
 YEAR_4_RE = re.compile(r"(20\d{2})")
@@ -51,7 +52,7 @@ class UrpWeekInfo(BaseModel):
 
 
 def normalize_semester_code(value: str) -> str:
-    """Normalize human semester labels to URP dropdown values (`10:10` / `10:20`)."""
+    """Normalize human semester labels to URP dropdown values (`10:10` / `10:20` / `10:30`)."""
     cleaned = value.strip()
     if not cleaned:
         return ""
@@ -60,10 +61,29 @@ def normalize_semester_code(value: str) -> str:
         return "10:10"
     if lowered in {"2", "20", "10:20", "second", "sem2", "term2", "第二學期", "第二学期"}:
         return "10:20"
+    if lowered in {
+        "3",
+        "30",
+        "10:30",
+        "third",
+        "sem3",
+        "term3",
+        "summer",
+        "summer term",
+        "summer semester",
+        "第三學期",
+        "第三学期",
+        "暑期",
+        "暑期學期",
+        "暑期学期",
+        "夏季學期",
+        "夏季学期",
+    }:
+        return "10:30"
     raise AppError(
         "invalid_semester",
         f"無法識別的學期代碼：{value}",
-        hint="請使用 `1` / `10:10`（第一學期）或 `2` / `10:20`（第二學期）。",
+        hint="請使用 `1` / `10:10`（第一學期）、`2` / `10:20`（第二學期）或 `3` / `10:30`（第三學期／暑期）。",
     )
 
 
@@ -145,7 +165,7 @@ def parse_week_list(soup: BeautifulSoup) -> list[UrpWeekInfo]:
     if gv is None:
         return []
     weeks: list[UrpWeekInfo] = []
-    for idx, row in enumerate(gv.find_all("tr"), start=1):
+    for row in gv.find_all("tr"):
         link = row.find("a", href=True)
         if link is None:
             continue
@@ -154,8 +174,10 @@ def parse_week_list(soup: BeautifulSoup) -> list[UrpWeekInfo]:
         if not pm:
             continue
         row_text = " ".join(row.get_text(" ", strip=True).split())
-        week_match = re.search(r"第\s*(\d+)\s*[周週]", row_text)
-        week_num = int(week_match.group(1)) if week_match else idx
+        week_match = WEEK_NUMBER_RE.search(row_text)
+        week_num = (
+            int(week_match.group(1) or week_match.group(2)) if week_match else len(weeks) + 1
+        )
         week_label = f"第{week_num}周"
         start_date = _parse_ddmmyyyy(row_text)
         weeks.append(
@@ -476,6 +498,15 @@ def _find_schedule_select(soup: BeautifulSoup, element_id: str, token: str) -> T
     return None
 
 
+def _schedule_field_name(select: Tag | None, fallback: str) -> str:
+    """Use the current ASP.NET control name (also used as `__EVENTTARGET`) when available."""
+    if select is not None:
+        name = str(select.get("name") or "").strip()
+        if name:
+            return name
+    return fallback
+
+
 def _selected_option_of(select: Tag | None) -> Tag | None:
     if select is None:
         return None
@@ -647,15 +678,11 @@ class UrpTimetableClient(UrpBaseClient):
             cur_year_key = _safe_year_key(cur_year_raw)
             cur_sem_raw = option_value(_selected_option_of(sem_select))
             cur_sem_key = _safe_semester_key(cur_sem_raw)
-            year_field_name = (
-                str(year_select.get("name") or "ctl00$ContentPlaceHolder1$ddlOpenSemeYear")
-                if year_select is not None
-                else "ctl00$ContentPlaceHolder1$ddlOpenSemeYear"
+            year_field_name = _schedule_field_name(
+                year_select, "ctl00$ContentPlaceHolder1$ddlOpenSemeYear"
             )
-            sem_field_name = (
-                str(sem_select.get("name") or "ctl00$ContentPlaceHolder1$ddlOpenSemeSter")
-                if sem_select is not None
-                else "ctl00$ContentPlaceHolder1$ddlOpenSemeSter"
+            sem_field_name = _schedule_field_name(
+                sem_select, "ctl00$ContentPlaceHolder1$ddlOpenSemeSter"
             )
 
             if target_year and target_year != cur_year_key:
@@ -676,7 +703,7 @@ class UrpTimetableClient(UrpBaseClient):
                     client,
                     page_url,
                     soup,
-                    event_target="ctl00$ContentPlaceHolder1$ddlOpenSemeYear",
+                    event_target=year_field_name,
                     overrides={year_field_name: matched_year},
                 )
                 year_select = _find_schedule_select(
@@ -685,6 +712,8 @@ class UrpTimetableClient(UrpBaseClient):
                 sem_select = _find_schedule_select(
                     soup, "ContentPlaceHolder1_ddlOpenSemeSter", "ddlopensemester"
                 )
+                year_field_name = _schedule_field_name(year_select, year_field_name)
+                sem_field_name = _schedule_field_name(sem_select, sem_field_name)
                 cur_year_raw = option_value(_selected_option_of(year_select))
                 cur_year_key = _safe_year_key(cur_year_raw)
                 if cur_year_key != target_year:
@@ -714,12 +743,13 @@ class UrpTimetableClient(UrpBaseClient):
                     client,
                     page_url,
                     soup,
-                    event_target="ctl00$ContentPlaceHolder1$ddlOpenSemeSter",
+                    event_target=sem_field_name,
                     overrides={sem_field_name: matched_sem},
                 )
                 sem_select = _find_schedule_select(
                     soup, "ContentPlaceHolder1_ddlOpenSemeSter", "ddlopensemester"
                 )
+                sem_field_name = _schedule_field_name(sem_select, sem_field_name)
                 cur_sem_raw = option_value(_selected_option_of(sem_select))
                 cur_sem_key = _safe_semester_key(cur_sem_raw)
                 if cur_sem_key != target_sem:
@@ -770,9 +800,21 @@ class UrpTimetableClient(UrpBaseClient):
             all_sessions: list[TimetableSession] = []
             holidays_map: dict[str, str] = {}
             for wk in selected_weeks:
+                if not wk.start_date:
+                    raise AppError(
+                        "urp_parse_error",
+                        f"URP 週次清單第 {wk.week_number} 週缺少開始日期，無法確認課表對應週次。",
+                        hint="頁面格式可能已變更或登入已過期，請執行 `cityu-tronclass-mcp login-browser` 後重試。",
+                    )
                 if _rendered_schedule_first_date(soup) != wk.start_date:
                     soup = self._postback(client, page_url, soup, event_target=wk.event_target)
                     rendered_date = _rendered_schedule_first_date(soup)
+                    if not rendered_date:
+                        raise AppError(
+                            "urp_postback_failed",
+                            "URP 週次切換後回傳頁面缺少課表或可辨識的課表日期，可能登入已過期或頁面格式變更。",
+                            hint="請執行 `cityu-tronclass-mcp login-browser` 後重試。",
+                        )
                     if rendered_date != wk.start_date:
                         raise AppError(
                             "urp_postback_failed",
@@ -816,6 +858,8 @@ class UrpTimetableClient(UrpBaseClient):
                 sem_label = "第一學期"
             elif cur_sem == "10:20":
                 sem_label = "第二學期"
+            elif cur_sem == "10:30":
+                sem_label = "第三學期"
             else:
                 sem_label = (
                     " ".join(final_sem_opt.get_text(" ", strip=True).split())

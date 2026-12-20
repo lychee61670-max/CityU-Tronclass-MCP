@@ -435,7 +435,7 @@ def main(argv: list[str] | None = None) -> int:
                     ],
                 )
                 uvicorn_kwargs: dict[str, Any] = {
-                    "host": args.host,
+                    "host": args.host.strip().strip("[]").strip(),
                     "port": args.port,
                     "log_level": "warning",
                     "access_log": False,
@@ -558,8 +558,26 @@ def main(argv: list[str] | None = None) -> int:
 
         if command == "probe":
             report = run_probe(TronClassHttpClient(vault))
-            out_path = Path(args.out).expanduser().resolve()
-            out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            try:
+                out_path = Path(args.out).expanduser().resolve()
+                out_path.write_text(
+                    json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+            except UnicodeError as exc:
+                raise AppError(
+                    "probe_output_io_failed",
+                    f"探針報告含有無法以 UTF-8 寫入的內容：{args.out}",
+                    hint="請確認輸出路徑與報告內容均為有效的 UTF-8 文字。",
+                    details={"path": str(args.out)},
+                ) from exc
+            except OSError as exc:
+                raise AppError(
+                    "probe_output_io_failed",
+                    f"無法寫入探針報告：{args.out}",
+                    hint="請確認輸出路徑不是目錄，且目標目錄存在並可寫入。",
+                    details={"path": str(args.out)},
+                ) from exc
             print(f"已輸出脫敏探針報告：{out_path}")
             return 0
 
@@ -816,14 +834,42 @@ def main(argv: list[str] | None = None) -> int:
             if args.out == "-":
                 print(bundle)
             else:
-                out_file = Path(args.out).expanduser().resolve()
-                _write_private_text_atomic(out_file, bundle + "\n")
+                try:
+                    out_file = Path(args.out).expanduser().resolve()
+                    _write_private_text_atomic(out_file, bundle + "\n")
+                except UnicodeError as exc:
+                    raise AppError(
+                        "session_export_io_failed",
+                        f"會話套件含有無法以 UTF-8 寫入的內容：{args.out}",
+                        hint="請確認匯出路徑與會話資料均為有效的 UTF-8 文字。",
+                        details={"path": str(args.out)},
+                    ) from exc
+                except OSError as exc:
+                    raise AppError(
+                        "session_export_io_failed",
+                        f"無法寫入會話套件：{args.out}",
+                        hint="請確認匯出路徑不是目錄，且目標目錄存在並可寫入。",
+                        details={"path": str(args.out)},
+                    ) from exc
                 _print_json({"ok": True, "output_path": str(out_file)})
             return 0
 
         if command == "import-session":
             if args.in_path == "-":
-                bundle_text = sys.stdin.read()
+                try:
+                    bundle_text = sys.stdin.read()
+                except UnicodeError as exc:
+                    raise AppError(
+                        "session_import_io_failed",
+                        "標準輸入的會話套件不是有效的 UTF-8 文字。",
+                        hint="請確認輸入資料為 UTF-8 編碼的會話套件。",
+                    ) from exc
+                except OSError as exc:
+                    raise AppError(
+                        "session_import_io_failed",
+                        "無法從標準輸入讀取會話套件。",
+                        hint="請確認標準輸入可用後重試。",
+                    ) from exc
                 passphrase = os.environ.get("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "").strip()
                 if not passphrase:
                     raise AppError(
@@ -831,7 +877,27 @@ def main(argv: list[str] | None = None) -> int:
                         "從標準輸入匯入會話時，請透過環境變數 CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE 提供口令。",
                     )
             else:
-                bundle_text = Path(args.in_path).expanduser().resolve().read_text(encoding="utf-8")
+                try:
+                    bundle_text = (
+                        Path(args.in_path)
+                        .expanduser()
+                        .resolve()
+                        .read_text(encoding="utf-8")
+                    )
+                except UnicodeError as exc:
+                    raise AppError(
+                        "session_import_io_failed",
+                        f"會話套件檔案不是有效的 UTF-8 文字：{args.in_path}",
+                        hint="請確認檔案存在、可讀取，且為 UTF-8 文字檔。",
+                        details={"path": str(args.in_path)},
+                    ) from exc
+                except OSError as exc:
+                    raise AppError(
+                        "session_import_io_failed",
+                        f"無法讀取會話套件檔案：{args.in_path}",
+                        hint="請確認檔案存在、不是目錄，且目前使用者有讀取權限。",
+                        details={"path": str(args.in_path)},
+                    ) from exc
                 passphrase = os.environ.get("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "").strip()
                 if not passphrase:
                     passphrase = getpass.getpass("請輸入會話匯入口令：")
@@ -841,15 +907,45 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "skill" and args.skill_cmd == "export":
-            skill_text = read_bundled_skill_markdown()
+            try:
+                skill_text = read_bundled_skill_markdown()
+            except AppError:
+                raise
+            except UnicodeError as exc:
+                raise AppError(
+                    "skill_export_io_failed",
+                    "內建的 SKILL.md 不是有效的 UTF-8 文字。",
+                    hint="請重新安裝 CityU-Tronclass-MCP 套件。",
+                ) from exc
+            except OSError as exc:
+                raise AppError(
+                    "skill_export_io_failed",
+                    "無法讀取內建的 SKILL.md 資源檔案。",
+                    hint="請確認套件檔案完整且可讀取，或重新安裝 CityU-Tronclass-MCP。",
+                ) from exc
             if args.out == "-":
                 sys.stdout.write(skill_text)
                 if not skill_text.endswith("\n"):
                     sys.stdout.write("\n")
             else:
-                out_file = Path(args.out).expanduser().resolve()
-                out_file.parent.mkdir(parents=True, exist_ok=True)
-                out_file.write_text(skill_text, encoding="utf-8")
+                try:
+                    out_file = Path(args.out).expanduser().resolve()
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    out_file.write_text(skill_text, encoding="utf-8")
+                except UnicodeError as exc:
+                    raise AppError(
+                        "skill_export_io_failed",
+                        f"SKILL.md 含有無法以 UTF-8 寫入的內容：{args.out}",
+                        hint="請確認輸出路徑與 SKILL.md 內容均為有效的 UTF-8 文字。",
+                        details={"path": str(args.out)},
+                    ) from exc
+                except OSError as exc:
+                    raise AppError(
+                        "skill_export_io_failed",
+                        f"無法寫入 SKILL.md：{args.out}",
+                        hint="請確認輸出路徑不是目錄，且目標目錄可建立並可寫入。",
+                        details={"path": str(args.out)},
+                    ) from exc
                 _print_json({"ok": True, "output_path": str(out_file)})
             return 0
 

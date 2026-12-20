@@ -34,16 +34,16 @@ SEMVER_RE = re.compile(
     r"(?:\+[0-9A-Za-z.-]+)?\Z",
     re.IGNORECASE,
 )
-_PEP_PRERELEASE_RANK = {
-    "dev": "0dev",
-    "a": "1a",
-    "alpha": "1a",
-    "b": "2b",
-    "beta": "2b",
-    "c": "3c",
-    "rc": "3c",
-    "pre": "3c",
-    "preview": "3c",
+_PRERELEASE_LABEL_RANK = {
+    "dev": 0,
+    "a": 1,
+    "alpha": 1,
+    "b": 2,
+    "beta": 2,
+    "c": 3,
+    "rc": 3,
+    "pre": 3,
+    "preview": 3,
 }
 
 
@@ -53,6 +53,16 @@ def parse_semver(version: str) -> tuple[int, int, int]:
     if not match:
         return (0, 0, 0)
     return (int(match.group("major")), int(match.group("minor")), int(match.group("patch")))
+
+
+def _prerelease_identifier_key(token: str) -> tuple[int, int | str]:
+    """Normalize numeric, recognized, and arbitrary SemVer prerelease identifiers."""
+    if token.isdigit():
+        return (0, int(token))
+    rank = _PRERELEASE_LABEL_RANK.get(token.lower())
+    if rank is not None:
+        return (1, rank)
+    return (2, token)
 
 
 def _semver_sort_key(version: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
@@ -65,20 +75,20 @@ def _semver_sort_key(version: str) -> tuple[int, int, int, int, tuple[tuple[int,
     patch = int(match.group("patch"))
     pep_label = (match.group("pep_label") or "").lower()
     if pep_label:
-        number = int(match.group("pep_n") or 0)
+        pep_number = match.group("pep_n") or ""
         if pep_label == "post":
-            return (major, minor, patch, 1, ((1, "post"), (0, number)))
-        rank = _PEP_PRERELEASE_RANK.get(pep_label, pep_label)
-        return (major, minor, patch, 0, ((1, rank), (0, number)))
+            parts: list[tuple[int, int | str]] = [(2, "post")]
+            if pep_number:
+                parts.append((0, int(pep_number)))
+            return (major, minor, patch, 1, tuple(parts))
+        parts = [_prerelease_identifier_key(pep_label)]
+        if pep_number:
+            parts.append((0, int(pep_number)))
+        return (major, minor, patch, 0, tuple(parts))
     prerelease = match.group("pre_text")
     if not prerelease:
         return (major, minor, patch, 1, ())
-    parts: list[tuple[int, int | str]] = []
-    for token in prerelease.split("."):
-        if token.isdigit():
-            parts.append((0, int(token)))
-        else:
-            parts.append((1, token))
+    parts = [_prerelease_identifier_key(token) for token in prerelease.split(".")]
     return (major, minor, patch, 0, tuple(parts))
 
 

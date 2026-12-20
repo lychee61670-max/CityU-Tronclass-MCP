@@ -23,7 +23,7 @@ from .config import (
     build_ssl_context,
 )
 from .errors import AppError
-from .http_client import ensure_allowed_url
+from .http_client import build_cookie_jar, ensure_allowed_url, install_scoped_cookie_jar
 from .vault import (
     SessionRecord,
     StoredCookie,
@@ -67,37 +67,279 @@ _PROFILE_CONTAINER_KEYS = frozenset(
         "claims",
     }
 )
+_ACCOUNT_GENERIC_ID_KEYS = frozenset({"code"})
+_ACCOUNT_GENERIC_ID_CONTAINERS = frozenset(
+    {
+        "user",
+        "users",
+        "profile",
+        "profiles",
+        "patron",
+        "patrons",
+        "student",
+        "students",
+        "account",
+        "accounts",
+        "me",
+        "identity",
+        "member",
+        "members",
+        "customer",
+        "customers",
+    }
+)
+_PLACEHOLDER_IDENTIFIERS = frozenset({"none", "null"})
+_USER_PROFILE_EVIDENCE_KEYS = frozenset(
+    {
+        "id",
+        "userid",
+        "userno",
+        "username",
+        "loginname",
+        "loginid",
+        "studentid",
+        "studentno",
+        "studentnumber",
+        "staffno",
+        "identifier",
+        "preferredusername",
+        "upn",
+        "sub",
+        "name",
+        "nickname",
+        "displayname",
+        "email",
+        "avatar",
+        "avatarurl",
+        "avatarurlbig",
+        "roles",
+        "role",
+        "permissions",
+        "department",
+        "departments",
+        "school",
+        "college",
+        "faculty",
+        "isstudent",
+        "isteacher",
+        "givenname",
+        "familyname",
+        "groups",
+    }
+)
+_USER_PROFILE_WRAPPER_KEYS = frozenset(
+    {
+        "user",
+        "users",
+        "data",
+        "profile",
+        "account",
+        "result",
+        "me",
+        "student",
+        "patron",
+        "identity",
+        "info",
+        "attributes",
+        "claims",
+        "member",
+        "customer",
+    }
+)
+_ERROR_FLAG_KEYS = frozenset(
+    {
+        "error",
+        "errors",
+        "errorcode",
+        "errcode",
+        "errormessage",
+        "errormsg",
+    }
+)
+_STATUS_CODE_KEYS = frozenset({"statuscode", "httpstatus", "httpcode"})
+_ERROR_STATUS_VALUES = frozenset(
+    {
+        "error",
+        "fail",
+        "failed",
+        "unauthorized",
+        "forbidden",
+        "not_authenticated",
+        "notauthenticated",
+        "unauthenticated",
+        "invalid",
+        "denied",
+        "expired",
+        "session_expired",
+        "token_expired",
+    }
+)
 
 
 def _explicit_normalize_key(key: str) -> str:
     return "".join(ch for ch in str(key).strip().lower() if ch.isalnum())
 
 
+def _clean_account_identifier(value: object) -> str:
+    if value is None or isinstance(value, (bool, dict, list, tuple, set)):
+        return ""
+    text = str(value).strip()
+    if not text or text.lower() in _PLACEHOLDER_IDENTIFIERS:
+        return ""
+    return text
+
+
 def _extract_account_identifier(payload: object) -> str:
     """Extract a stable student/account identifier from TronClass profile payloads."""
     found: dict[str, list[str]] = {}
 
-    def _collect(node: object, depth: int) -> None:
+    def _collect(node: object, depth: int, generic_allowed: bool) -> None:
         if depth > 5:
             return
         if isinstance(node, dict):
             for key, value in node.items():
                 normalized = _explicit_normalize_key(str(key))
                 if normalized in _ACCOUNT_ID_KEYS and not isinstance(
-                    value, (bool, dict, list, tuple, set)
+                    value, (dict, list, tuple, set)
                 ):
-                    text = str(value).strip()
+                    generic_allowed_value = (
+                        normalized not in _ACCOUNT_GENERIC_ID_KEYS or generic_allowed
+                    )
+                    text = _clean_account_identifier(value) if generic_allowed_value else ""
                     if text:
                         found.setdefault(normalized, []).append(text)
                 if isinstance(value, dict) and normalized in _PROFILE_CONTAINER_KEYS:
-                    _collect(value, depth + 1)
+                    _collect(
+                        value,
+                        depth + 1,
+                        normalized in _ACCOUNT_GENERIC_ID_CONTAINERS,
+                    )
 
-    _collect(payload, 0)
+    _collect(payload, 0, False)
     for candidate in _ACCOUNT_ID_KEYS:
         for value in found.get(candidate, []):
             if len(value) <= 128 and not any(ch.isspace() for ch in value):
                 return value
     return ""
+
+
+def _error_field_is_populated(value: Any) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() not in {"", "0", "false", "no", "none", "null"}
+    if isinstance(value, (list, tuple, set, dict)):
+        return len(value) > 0
+    return bool(value)
+
+
+def _status_code_indicates_error(value: Any) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return False
+        if text.isdigit():
+            return not (200 <= int(text) <= 299)
+        return True
+    if isinstance(value, (int, float)):
+        return not (200 <= value <= 299)
+    return True
+
+
+def _payload_indicates_error(payload: dict[str, Any]) -> bool:
+    normalized = {
+        _explicit_normalize_key(str(key)): value for key, value in payload.items()
+    }
+    for key in _ERROR_FLAG_KEYS:
+        if key in normalized and _error_field_is_populated(normalized[key]):
+            return True
+    for key in _STATUS_CODE_KEYS:
+        if key in normalized and _status_code_indicates_error(normalized[key]):
+            return True
+    for key in ("success", "ok", "authenticated", "isauthenticated"):
+        if key not in normalized:
+            continue
+        value = normalized[key]
+        if value is False:
+            return True
+        if isinstance(value, str) and value.strip().lower() in {"false", "0", "no"}:
+            return True
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
+            return True
+    if "status" in normalized:
+        value = normalized["status"]
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 400:
+            return True
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in _ERROR_STATUS_VALUES:
+                return True
+            if text.isdigit() and int(text) >= 400:
+                return True
+    if "code" in normalized:
+        value = normalized["code"]
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 400:
+            return True
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in _ERROR_STATUS_VALUES:
+                return True
+            if text.isdigit() and int(text) >= 400:
+                return True
+    return False
+
+
+def _has_meaningful_profile_value(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float)):
+        return True
+    if isinstance(value, str):
+        text = value.strip()
+        return bool(text) and text.lower() not in {"none", "null", "undefined"}
+    if isinstance(value, (list, tuple, set, dict)):
+        return len(value) > 0
+    return True
+
+
+def _looks_like_user_profile(payload: dict[str, Any], depth: int = 0) -> bool:
+    if depth > 4 or not payload or _payload_indicates_error(payload):
+        return False
+    if _extract_account_identifier(payload):
+        return True
+    normalized = {
+        _explicit_normalize_key(str(key)): value for key, value in payload.items()
+    }
+    for key in _USER_PROFILE_EVIDENCE_KEYS:
+        if key in normalized and _has_meaningful_profile_value(normalized[key]):
+            return True
+    for key in _USER_PROFILE_WRAPPER_KEYS:
+        if key not in normalized:
+            continue
+        value = normalized[key]
+        if isinstance(value, dict) and _looks_like_user_profile(value, depth + 1):
+            return True
+        if isinstance(value, list) and any(
+            isinstance(item, dict) and _looks_like_user_profile(item, depth + 1)
+            for item in value[:20]
+        ):
+            return True
+    return False
+
+
+def _looks_like_semester_payload(payload: dict[str, Any]) -> bool:
+    normalized = {
+        _explicit_normalize_key(str(key)): value for key, value in payload.items()
+    }
+    return isinstance(normalized.get("semesters"), list)
 
 
 class LoginAttemptLimiter:
@@ -157,29 +399,32 @@ class LoginAttemptLimiter:
 
 
 def _extract_cookies_from_client(client: httpx.Client) -> list[StoredCookie]:
-    stored: list[StoredCookie] = []
-    seen: set[tuple[str, str, str]] = set()
+    stored: dict[tuple[str, str, str], StoredCookie] = {}
+    now = time.time()
     cookie: Cookie
     for cookie in client.cookies.jar:
-        domain = (cookie.domain or "").lstrip(".").lower()
-        if domain not in ALLOWED_AUTH_HOSTS:
+        raw_domain = str(cookie.domain or "").strip()
+        host = raw_domain.lstrip(".").lower()
+        if host not in ALLOWED_AUTH_HOSTS:
             continue
         if not cookie.name or not cookie.value:
             continue
-        key = (cookie.name, domain, cookie.path or "/")
-        if key in seen:
+        expires = int(cookie.expires) if cookie.expires is not None else None
+        if expires is not None and expires <= now:
             continue
-        seen.add(key)
-        stored.append(
-            StoredCookie(
-                name=cookie.name,
-                value=cookie.value,
-                domain=domain or TRONCLASS_HOST,
-                path=cookie.path or "/",
-                expires=int(cookie.expires) if cookie.expires is not None else None,
-            )
+        path = cookie.path or "/"
+        domain = f".{host}" if raw_domain.startswith(".") and host else (host or TRONCLASS_HOST)
+        key = (cookie.name, host or TRONCLASS_HOST, path)
+        # Defensive last-write-wins for duplicate host/domain buckets in a raw jar;
+        # KeycloakCasAuth installs a scope-reconciling jar before any request.
+        stored[key] = StoredCookie(
+            name=cookie.name,
+            value=cookie.value,
+            domain=domain,
+            path=path,
+            expires=expires,
         )
-    return stored
+    return list(stored.values())
 
 
 def _extract_keycloak_error(html: str) -> str:
@@ -198,7 +443,7 @@ def parse_cookie_header(raw_header: str) -> list[StoredCookie]:
     text = raw_header.strip()
     if not text:
         raise AppError("invalid_cookie", "未提供任何 Cookie 內容。")
-    if _CONTROL_CHAR_RE.search(raw_header):
+    if _CONTROL_CHAR_RE.search(raw_header.strip(" \r\n")):
         raise AppError(
             "invalid_cookie",
             "Cookie 內容包含非法的控制字元（如 CR/LF 或 Tab）。",
@@ -264,7 +509,9 @@ class KeycloakCasAuth:
             kwargs["cookies"] = cookies
         if self._transport is not None:
             kwargs["transport"] = self._transport
-        return httpx.Client(**kwargs)
+        client = httpx.Client(**kwargs)
+        install_scoped_cookie_jar(client)
+        return client
 
     def _follow_redirects(
         self,
@@ -318,6 +565,13 @@ class KeycloakCasAuth:
                 except ValueError:
                     continue
                 if isinstance(payload, dict):
+                    if _payload_indicates_error(payload):
+                        continue
+                    if path == "/api/my-semesters":
+                        if not _looks_like_semester_payload(payload):
+                            continue
+                    elif not _looks_like_user_profile(payload):
+                        continue
                     if _extract_account_identifier(payload):
                         return payload
                     if fallback_payload is None:
@@ -420,9 +674,7 @@ class KeycloakCasAuth:
 
     def import_cookie_header(self, cookie_header: str, *, verify: bool = True) -> SessionRecord:
         cookies = parse_cookie_header(cookie_header)
-        jar = httpx.Cookies()
-        for c in cookies:
-            jar.set(c.name, c.value, domain=c.domain, path=c.path)
+        jar = build_cookie_jar(cookies, allowed_hosts=ALLOWED_AUTH_HOSTS)
 
         account_hint = ""
         raw_account = ""

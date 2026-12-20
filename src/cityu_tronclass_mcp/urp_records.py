@@ -13,12 +13,13 @@ from bs4 import BeautifulSoup
 from .config import URP_HOST
 from .errors import AppError
 from .http_client import is_login_redirect_url
-from .privacy import scrub_sensitive_fields
+from .privacy import sanitize_path_identifiers, scrub_sensitive_fields, strip_hidden_html
 from .urp_academic import (
     CLASS_SELECT_STEP_URL,
+    ensure_json_not_error_envelope,
     parse_course_selection_step,
     sanitize_student_text,
-    sanitize_table_rows,
+    sanitize_table_cell_rows,
 )
 from .urp_base import UrpBaseClient, extract_js_json_value
 from .urp_timetable import (
@@ -50,6 +51,25 @@ def _table_direct_rows(table: Any) -> list[Any]:
         elif name in {"thead", "tbody", "tfoot"}:
             rows.extend(child.find_all("tr", recursive=False))
     return rows
+
+
+def _cell_text_without_nested_tables(cell: Any) -> str:
+    """Return a cell's own visible text without double-counting nested tables."""
+    if cell.find("table") is None:
+        return " ".join(cell.get_text(" ", strip=True).split())
+    fragment = BeautifulSoup(str(cell), "html.parser")
+    for nested in fragment.find_all("table"):
+        nested.decompose()
+    return " ".join(fragment.get_text(" ", strip=True).split())
+
+
+def _scalar_text(value: Any) -> str:
+    if value is None or isinstance(value, (bool, dict, list, tuple, set)):
+        return ""
+    text = str(value).strip()
+    if not text or text.casefold() in {"none", "null", "undefined", "nan"}:
+        return ""
+    return text
 
 
 def _normalize_year_key(value: str) -> str:
@@ -248,7 +268,7 @@ def parse_course_selection_html(html: str) -> dict[str, Any]:
 
 def parse_study_map_html(html: str) -> dict[str, Any]:
     """Parse URP `/CollegeIntroduce/StudyMap` without exposing student name in `<title>`."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
     content = soup.select_one("#content") or soup.body
     text = " ".join(content.get_text(" ", strip=True).split()) if content else ""
     label_el = content.find("label") if content else None
@@ -262,36 +282,92 @@ def parse_study_map_html(html: str) -> dict[str, Any]:
     tables_data: list[list[list[str]]] = []
     if not unpublished and content is not None:
         for tbl in content.find_all("table")[:10]:
-            raw_rows: list[list[str]] = []
-            for tr in tbl.find_all("tr"):
+            raw_rows: list[list[tuple[str, bool]]] = []
+            for tr in _table_direct_rows(tbl):
                 cells = [
-                    " ".join(c.get_text(" ", strip=True).split())
-                    for c in tr.find_all(["th", "td"])
+                    (_cell_text_without_nested_tables(c), c.name == "th")
+                    for c in tr.find_all(["th", "td"], recursive=False)
                 ]
-                if any(cells):
+                if any(text for text, _ in cells):
                     raw_rows.append(cells)
             if not raw_rows:
                 continue
-            rows_out = sanitize_table_rows(raw_rows)
+            rows_out = sanitize_table_cell_rows(raw_rows)
             if rows_out:
                 tables_data.append(rows_out)
 
+    published = not unpublished and bool(tables_data)
+    if unpublished:
+        message = "培養方案尚未發佈"
+    elif published:
+        message = "已取得培養方案內容"
+    else:
+        message = "未能取得培養方案內容（頁面可能為空白或載入失敗）"
     return {
         "program_name": program_name,
-        "published": not unpublished,
-        "message": "培養方案尚未發佈" if unpublished else "已取得培養方案內容",
+        "published": published,
+        "message": message,
         "tables": tables_data,
     }
 
 
-def parse_tuition_bills_html(html: str) -> dict[str, Any]:
-    """Parse URP `PaymentUpload.aspx` bill items and uploaded receipt records."""
-    soup = BeautifulSoup(html, "html.parser")
-    year_opt = soup.select_one("#ContentPlaceHolder1_ddlYear_ddlYears option[selected]")
-    sem_opt = soup.select_one("#ContentPlaceHolder1_ddlSeme option[selected]")
+def _find_tuition_select(soup: BeautifulSoup, token: str) -> Any:
+    token_lower = token.lower()
+    for select in soup.find_all("select"):
+        hay = f"{select.get('id') or ''} {select.get('name') or ''}".lower()
+        if token_lower in hay:
+            return select
+    return None
+
+
+def _find_tuition_table(soup: BeautifulSoup, token: str) -> Any:
+    token_lower = token.lower()
+    for table in soup.find_all("table"):
+        hay = f"{table.get('id') or ''} {table.get('name') or ''}".lower()
+        if token_lower in hay:
+            return table
+    return None
+
+
+def _selected_tuition_option(select: Any) -> Any:
+    if select is None:
+        return None
+    options = select.find_all("option")
+    for option in options:
+        if option.has_attr("selected") and not option.has_attr("disabled"):
+            return option
+    for option in options:
+        if not option.has_attr("disabled"):
+            return option
+    return None
+
+
+def _ensure_tuition_page_structure(soup: BeautifulSoup) -> None:
+    has_select = (
+        _find_tuition_select(soup, "ddlyear") is not None or _find_tuition_select(soup, "ddlseme") is not None
+    )
+    has_table = (
+        _find_tuition_table(soup, "gvwbillitemlist") is not None
+        or _find_tuition_table(soup, "gvwfilelist") is not None
+    )
+    if has_select or has_table:
+        return
+    raise AppError(
+        "urp_parse_error",
+        "URP 繳費專區頁面結構異常（可能為 ViewState 驗證失敗、系統維護或錯誤頁），無法確認帳單與繳費狀態。",
+        hint=(
+            "請稍後重試，或執行 `cityu-tronclass-mcp login-browser` 更新 URP 會話後再查詢；"
+            "請勿將此結果視為無欠費。"
+        ),
+    )
+
+
+def _parse_tuition_bills_soup(soup: BeautifulSoup) -> dict[str, Any]:
+    year_opt = _selected_tuition_option(_find_tuition_select(soup, "ddlyear"))
+    sem_opt = _selected_tuition_option(_find_tuition_select(soup, "ddlseme"))
 
     bills: list[dict[str, str]] = []
-    bill_tbl = soup.select_one("#ContentPlaceHolder1_gvwBillItemList")
+    bill_tbl = _find_tuition_table(soup, "gvwbillitemlist")
     if bill_tbl is not None:
         for tr in bill_tbl.find_all("tr")[1:]:
             cells = [" ".join(c.get_text(" ", strip=True).split()) for c in tr.find_all(["th", "td"])]
@@ -308,12 +384,17 @@ def parse_tuition_bills_html(html: str) -> dict[str, Any]:
                 )
 
     uploads: list[dict[str, str]] = []
-    file_tbl = soup.select_one("#ContentPlaceHolder1_gvwFileList")
+    file_tbl = _find_tuition_table(soup, "gvwfilelist")
     if file_tbl is not None:
         for tr in file_tbl.find_all("tr")[1:]:
             cells = [" ".join(c.get_text(" ", strip=True).split()) for c in tr.find_all(["th", "td"])]
             if len(cells) >= 2 and any(cells[:2]):
-                uploads.append({"uploaded_date": cells[0], "filename": cells[1]})
+                uploads.append(
+                    {
+                        "uploaded_date": cells[0],
+                        "filename": sanitize_student_text(cells[1]),
+                    }
+                )
 
     return {
         "academic_year": option_value(year_opt),
@@ -324,6 +405,12 @@ def parse_tuition_bills_html(html: str) -> dict[str, Any]:
         "uploaded_receipt_count": len(uploads),
         "uploaded_receipts": uploads,
     }
+
+
+def parse_tuition_bills_html(html: str) -> dict[str, Any]:
+    """Parse URP `PaymentUpload.aspx` bill items and uploaded receipt records."""
+    soup = BeautifulSoup(html, "html.parser")
+    return _parse_tuition_bills_soup(soup)
 
 
 def _extract_scope_json(html: str, var_name: str, default: Any) -> Any:
@@ -337,9 +424,13 @@ def extract_sir_schedule_bootstrap(html: str) -> dict[str, Any]:
     week_days = _extract_scope_json(html, "WeekDays", [])
     all_depts = _extract_scope_json(html, "AllDepts", [])
     return {
-        "seme_year": str(seme_year_raw) if seme_year_raw != "" else "",
+        "seme_year": _scalar_text(seme_year_raw),
         "semester": semester_info if isinstance(semester_info, dict) else {},
-        "week_days": week_days if isinstance(week_days, list) else [],
+        "week_days": (
+            [item for item in week_days if isinstance(item, dict)]
+            if isinstance(week_days, list)
+            else []
+        ),
         "departments": all_depts if isinstance(all_depts, list) else [],
     }
 
@@ -353,7 +444,7 @@ class UrpRecordsMixin(UrpBaseClient):
         parsed = parse_academic_records_html(resp.text)
         return {
             "ok": True,
-            "source_url": f"https://{URP_HOST}{resp.url.path}",
+            "source_url": f"https://{URP_HOST}{sanitize_path_identifiers(resp.url.path)}",
             "fetched_at": datetime.now(UTC).isoformat(),
             **parsed,
         }
@@ -375,7 +466,7 @@ class UrpRecordsMixin(UrpBaseClient):
         parsed = parse_study_map_html(resp.text)
         return {
             "ok": True,
-            "source_url": f"https://{URP_HOST}{resp.url.path}",
+            "source_url": f"https://{URP_HOST}{sanitize_path_identifiers(resp.url.path)}",
             "fetched_at": datetime.now(UTC).isoformat(),
             **parsed,
         }
@@ -383,21 +474,16 @@ class UrpRecordsMixin(UrpBaseClient):
     def get_tuition_bills(self, *, academic_year: str = "", semester: str = "") -> dict[str, Any]:
         target_year = normalize_academic_year(academic_year)
         sem_norm = normalize_semester_code(semester)
-        target_sem = "10" if sem_norm == "10:10" else ("20" if sem_norm == "10:20" else "")
+        target_sem = {"10:10": "10", "10:20": "20", "10:30": "30"}.get(sem_norm, "")
         target_sem_key = sem_norm
 
         with self._session_client() as client:
             resp = self._open_campus_app(client, ("繳費專區", "tuition"))
             soup = BeautifulSoup(resp.text, "html.parser")
+            _ensure_tuition_page_structure(soup)
             form_data = extract_aspnet_form_state(soup)
-            year_select = None
-            sem_select = None
-            for select in soup.find_all("select"):
-                hay = f"{select.get('id') or ''} {select.get('name') or ''}".lower()
-                if year_select is None and "ddlyear" in hay:
-                    year_select = select
-                if sem_select is None and "ddlseme" in hay:
-                    sem_select = select
+            year_select = _find_tuition_select(soup, "ddlyear")
+            sem_select = _find_tuition_select(soup, "ddlseme")
             year_field_name = (
                 str(year_select.get("name") or "ctl00$ContentPlaceHolder1$ddlYear$ddlYears")
                 if year_select is not None
@@ -492,7 +578,9 @@ class UrpRecordsMixin(UrpBaseClient):
                     hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
                 )
 
-        parsed = parse_tuition_bills_html(post_resp.text)
+        post_soup = BeautifulSoup(post_resp.text, "html.parser")
+        _ensure_tuition_page_structure(post_soup)
+        parsed = _parse_tuition_bills_soup(post_soup)
         if target_year and _normalize_year_key(parsed.get("academic_year", "")) != target_year:
             raise AppError(
                 "semester_not_available",
@@ -507,7 +595,7 @@ class UrpRecordsMixin(UrpBaseClient):
             )
         return {
             "ok": True,
-            "source_url": f"https://{URP_HOST}{post_resp.url.path}",
+            "source_url": f"https://{URP_HOST}{sanitize_path_identifiers(post_resp.url.path)}",
             "fetched_at": datetime.now(UTC).isoformat(),
             **parsed,
         }
@@ -552,11 +640,38 @@ class UrpRecordsMixin(UrpBaseClient):
         with self._session_client() as client:
             page_resp = self._open_campus_app(client, ("教師輔導時間查詢", "tutoring"))
             boot = extract_sir_schedule_bootstrap(page_resp.text)
-            week_days = boot["week_days"]
-            default_mon = week_days[0].get("Date", "") if week_days else ""
-            default_fri = week_days[-1].get("Date", "") if week_days else ""
-            seme_code = str(boot["semester"].get("Semester") or "10")
-            seme_year = boot["seme_year"] or "2026"
+            raw_week_days = boot.get("week_days", [])
+            week_days = (
+                [item for item in raw_week_days if isinstance(item, dict)]
+                if isinstance(raw_week_days, list)
+                else []
+            )
+            semester_info = boot.get("semester")
+            if not isinstance(semester_info, dict):
+                semester_info = {}
+            default_mon = next(
+                (
+                    date_text
+                    for item in week_days
+                    if (date_text := _scalar_text(item.get("Date")))
+                ),
+                "",
+            )
+            default_fri = next(
+                (
+                    date_text
+                    for item in reversed(week_days)
+                    if (date_text := _scalar_text(item.get("Date")))
+                ),
+                "",
+            )
+            seme_code = _scalar_text(semester_info.get("Semester")) or "10"
+            seme_year = (
+                _scalar_text(boot.get("seme_year"))
+                or _scalar_text(semester_info.get("SemeYear"))
+                or _scalar_text(semester_info.get("semeYear"))
+                or str(datetime.now(UTC).year)
+            )
 
             endpoint = (
                 "/SirSchedule/Student/SearchByStudent"
@@ -591,19 +706,39 @@ class UrpRecordsMixin(UrpBaseClient):
             except ValueError as exc:
                 raise AppError("invalid_json", "教師輔導時間端點回傳非 JSON 資料。") from exc
 
-        raw_sirs = payload.get("Sirs", []) if isinstance(payload, dict) else []
-        raw_periods = payload.get("TimePeriods", []) if isinstance(payload, dict) else []
-        sirs = scrub_sensitive_fields(raw_sirs) if isinstance(raw_sirs, list) else []
-        periods = scrub_sensitive_fields(raw_periods) if isinstance(raw_periods, list) else []
+        if not isinstance(payload, dict):
+            raise AppError(
+                "urp_parse_error",
+                "URP 教師輔導時間端點回傳格式異常，無法確認查詢結果。",
+            )
+        ensure_json_not_error_envelope(payload, context="URP 教師輔導時間端點")
+        if "Sirs" not in payload and "TimePeriods" not in payload:
+            raise AppError(
+                "urp_parse_error",
+                "URP 教師輔導時間端點缺少 Sirs/TimePeriods 陣列，無法確認查詢結果。",
+            )
+        raw_sirs = payload.get("Sirs", [])
+        raw_periods = payload.get("TimePeriods", [])
+        if raw_sirs is None:
+            raw_sirs = []
+        if raw_periods is None:
+            raw_periods = []
+        if not isinstance(raw_sirs, list) or not isinstance(raw_periods, list):
+            raise AppError(
+                "urp_parse_error",
+                "URP 教師輔導時間端點回傳格式異常，無法確認查詢結果。",
+            )
+        sirs = scrub_sensitive_fields(raw_sirs)
+        periods = scrub_sensitive_fields(raw_periods)
         return {
             "ok": True,
             "source_url": api_url,
             "fetched_at": datetime.now(UTC).isoformat(),
             "academic_year": seme_year,
-            "semester": scrub_sensitive_fields(boot["semester"]),
+            "semester": scrub_sensitive_fields(semester_info),
             "scope": scope,
             "week_days": scrub_sensitive_fields(week_days),
-            "departments": scrub_sensitive_fields(boot["departments"]),
+            "departments": scrub_sensitive_fields(boot.get("departments", [])),
             "teacher_count": len(sirs),
             "teachers": sirs,
             "time_periods": periods,

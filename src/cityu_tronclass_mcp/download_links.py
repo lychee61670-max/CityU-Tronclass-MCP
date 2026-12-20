@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from .config import ALLOWED_LIBRARY_HOSTS, PRIMO_HOST
 from .errors import AppError
@@ -30,10 +30,15 @@ from .http_client import (
     build_valid_cookies,
     stream_download_verified,
 )
+from .http_server import is_loopback_host, parse_public_url
 from .materials import (
-    CD_FILENAME_RE,
     MAX_MATERIAL_BYTES,
+    _complete_filename_extension,
+    _expect_pdf_for_filename,
+    _filename_extension,
+    _filename_from_content_disposition,
     _safe_filename,
+    _validate_pdf_payload,
     download_upload_to_temp,
     require_downloadable_upload,
     upload_lock,
@@ -73,55 +78,24 @@ class PreparedDownload:
     size_bytes: int
 
 
-def _is_loopback_hostname(host: str) -> bool:
-    if host == "localhost":
-        return True
-    with contextlib.suppress(ValueError):
-        return ipaddress.ip_address(host).is_loopback
-    return False
-
-
 def _validate_public_base_url(value: str, *, allow_insecure_http: bool = False) -> str:
-    cleaned = value.strip().rstrip("/")
-    if not cleaned:
-        return ""
     try:
-        parsed = urlparse(cleaned)
-        host = (parsed.hostname or "").lower()
-        port = parsed.port
-    except ValueError as exc:
-        raise AppError(
-            "invalid_download_public_url",
-            "下載入口的 public URL 格式或埠號無效。",
-            hint="請設定例如 https://mcp.example.com 或 http://127.0.0.1:8765。",
-        ) from exc
-    if (
-        parsed.scheme.lower() not in {"http", "https"}
-        or not host
-        or "@" in parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
-        or (port is not None and not 1 <= port <= 65535)
-        or parsed.netloc.endswith(":")
-    ):
+        parsed = parse_public_url(value, allow_insecure_http=allow_insecure_http)
+    except AppError as exc:
+        if exc.code == "insecure_public_url":
+            raise AppError(
+                "insecure_download_public_url",
+                "非本機下載入口必須使用 HTTPS。",
+                hint="請把公開 URL 改成 https://...，避免課件下載連結以明文傳輸。",
+            ) from exc
         raise AppError(
             "invalid_download_public_url",
             "下載入口的 public URL 格式無效。",
             hint="請設定例如 https://mcp.example.com 或 http://127.0.0.1:8765。",
-        )
-    if parsed.query or parsed.fragment or parsed.path not in {"", "/"}:
-        raise AppError(
-            "invalid_download_public_url",
-            "下載入口的 public URL 只能是 scheme + host + port，不可包含路徑、query 或 fragment。",
-        )
-    loopback_download = _is_loopback_hostname(host)
-    if parsed.scheme == "http" and not loopback_download and not allow_insecure_http:
-        raise AppError(
-            "insecure_download_public_url",
-            "非本機下載入口必須使用 HTTPS。",
-            hint="請把公開 URL 改成 https://...，避免課件下載連結以明文傳輸。",
-        )
-    return cleaned
+        ) from exc
+    if parsed is None:
+        return ""
+    return parsed.base_url
 
 
 def validate_public_base_url(value: str, *, allow_insecure_http: bool = False) -> str:
@@ -285,7 +259,7 @@ class DownloadLinkBroker:
             parsed_public = urlparse(self.public_base_url)
             if (
                 parsed_public.scheme == "http"
-                and not _is_loopback_hostname((parsed_public.hostname or "").lower())
+                and not is_loopback_host(parsed_public.hostname or "")
             ):
                 print(
                     "[cityu-tronclass-mcp] WARNING: --insecure-http 已允許非本機明文 HTTP 下載入口；"
@@ -404,8 +378,14 @@ class DownloadLinkBroker:
             if item is not None and self._ticket_resource_key(item) == resource_key
         ]
         if duplicate_indices:
-            # Refresh the oldest matching slot; other resources remain unaffected.
-            self._tickets[duplicate_indices[0]] = ticket
+            # Replace the earliest-expiring duplicate so the newest tickets survive.
+            oldest_index = min(
+                duplicate_indices,
+                key=lambda index: (
+                    self._tickets[index].expires_at if self._tickets[index] is not None else float("inf")
+                ),
+            )
+            self._tickets[oldest_index] = ticket
             return
         # A full pool containing duplicate resources is compacted before giving up,
         # so repeated requests for one upload cannot lock out a different upload.
@@ -646,9 +626,9 @@ class DownloadLinkBroker:
                         "下載會話缺少目標網域的有效 Cookie，已拒絕無 Cookie 下載。",
                         hint="請重新登入後再申請新的下載連結。",
                     )
-            expect_pdf = ticket.filename.strip().lower().endswith(".pdf")
+            expect_pdf = _expect_pdf_for_filename(ticket.filename)
             try:
-                saved_path, headers_lower, _final_url = stream_download_verified(
+                saved_path, headers_lower, final_url = stream_download_verified(
                     ticket.external_url,
                     dest_path,
                     allowed_hosts=ticket.allowed_hosts,
@@ -656,17 +636,33 @@ class DownloadLinkBroker:
                     cookies=cookies,
                     transport=self.media_transport,
                     expect_pdf=expect_pdf,
+                    filename_hint=ticket.filename,
                 )
             except Exception:
                 _unlink_quiet(dest_path)
                 raise
-            resolved_name = _safe_filename(ticket.filename, "document.pdf")
-            cd_header = headers_lower.get("content-disposition", "")
-            cd_match = CD_FILENAME_RE.search(cd_header)
-            if cd_match:
-                from urllib.parse import unquote
-
-                resolved_name = _safe_filename(unquote(cd_match.group(1)), resolved_name)
+            resolved_name = _safe_filename(ticket.filename, "")
+            cd_name = _filename_from_content_disposition(headers_lower.get("content-disposition", ""))
+            if cd_name:
+                resolved_name = _safe_filename(cd_name, resolved_name or "document")
+            if not resolved_name:
+                url_name = Path(urlparse(final_url).path).name
+                resolved_name = _safe_filename(unquote(url_name), "document")
+            head_bytes = b""
+            with contextlib.suppress(OSError), saved_path.open("rb") as fh:
+                head_bytes = fh.read(8192)
+            resolved_name = _complete_filename_extension(
+                resolved_name,
+                headers_lower,
+                final_url,
+                head_bytes=head_bytes,
+            )
+            if _filename_extension(resolved_name) == ".pdf":
+                try:
+                    _validate_pdf_payload(head_bytes)
+                except Exception:
+                    _unlink_quiet(saved_path)
+                    raise
             return PreparedDownload(
                 path=saved_path,
                 filename=resolved_name,

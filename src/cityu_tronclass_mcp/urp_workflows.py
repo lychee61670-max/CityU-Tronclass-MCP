@@ -24,6 +24,29 @@ WORKFLOW_LIST_URL = f"https://{URP_HOST}/urp/ican/workflow"
 WORKFLOW_NEW_URL = f"https://{URP_HOST}/urp/ican/workflow/new"
 WORKFLOW_MY_URL = f"https://{URP_HOST}/urp/ican/workflow/my"
 
+_HISTORY_TASK_HREF_RE = re.compile(r"/urp/ican/workflow/[^/]+/history-task")
+_TEMPLATE_ID_HREF_RE = re.compile(r"templateId=\d+")
+_EN_TEMPLATE_HEADER_RE = re.compile(
+    r"(?<![a-z])(?:workflows?|forms?|templates?)(?![a-z])"
+)
+_TEMPLATE_STRONG_HEADERS = (
+    "表單",
+    "表单",
+    "範本",
+    "范本",
+    "模板",
+    "服務申請",
+    "服务申请",
+)
+_TEMPLATE_HEADERS = (
+    "名稱",
+    "名称",
+    "描述",
+    "操作",
+    "申請",
+    "申请",
+)
+
 
 def looks_like_workflow_list_page(html: str) -> bool:
     """Return True when HTML structurally looks like the user's workflow list page."""
@@ -57,6 +80,50 @@ def looks_like_workflow_list_page(html: str) -> bool:
             continue
         if link.find_parent("table") is not None:
             return True
+    return False
+
+
+def looks_like_workflow_template_list_page(html: str) -> bool:
+    """Return True when HTML structurally looks like the workflow template list page."""
+    if not html or "<" not in html:
+        return False
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
+    for link in soup.find_all("a", href=True):
+        if _TEMPLATE_ID_HREF_RE.search(str(link.get("href") or "")):
+            return True
+    for table in soup.find_all("table"):
+        header_cells = table.find_all("th")
+        if not header_cells:
+            first_row = table.find("tr")
+            if first_row is None:
+                continue
+            header_cells = first_row.find_all("td", recursive=False)
+            if len(header_cells) < 2:
+                continue
+        headers = " ".join(
+            " ".join(cell.get_text(" ", strip=True).split())
+            for cell in header_cells
+        ).lower()
+        if not headers:
+            continue
+        if any(marker in headers for marker in _TEMPLATE_STRONG_HEADERS):
+            return True
+        if _EN_TEMPLATE_HEADER_RE.search(headers):
+            return True
+        if sum(1 for marker in _TEMPLATE_HEADERS if marker in headers) >= 2:
+            return True
+    return False
+
+
+def _has_visible_workflow_history_link(html: str) -> bool:
+    if not html or "<" not in html:
+        return False
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
+    for table in soup.find_all("table"):
+        for link in table.find_all("a", href=True):
+            href = str(link.get("href") or "")
+            if _HISTORY_TASK_HREF_RE.search(href):
+                return True
     return False
 
 
@@ -120,6 +187,9 @@ def parse_my_workflow_applications(html: str) -> list[dict[str, Any]]:
     applications: list[dict[str, Any]] = []
     for table in soup.find_all("table"):
         for row in table.find_all("tr"):
+            # Rows from nested layout tables belong to (and are parsed with) their own table.
+            if row.find_parent("table") is not table:
+                continue
             cells = row.find_all("td", recursive=False)
             if len(cells) < 5:
                 continue
@@ -217,6 +287,12 @@ class UrpWorkflowsMixin(UrpBaseClient):
         with self._session_client() as client:
             resp = self._follow_urp_url(client, WORKFLOW_LIST_URL)
         templates = parse_workflow_templates(resp.text)
+        if not templates and not looks_like_workflow_template_list_page(resp.text):
+            raise AppError(
+                "urp_parse_error",
+                "URP 服務申請表單列表頁面結構異常（可能為維護或錯誤頁），無法確認可用表單。",
+                hint="請稍後重試，或由使用者本人登入 URP 服務申請頁面查看。",
+            )
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
@@ -260,7 +336,25 @@ class UrpWorkflowsMixin(UrpBaseClient):
         """List the user's URP service applications without applicant name/student number."""
         with self._session_client() as client:
             resp = self._follow_urp_url(client, WORKFLOW_MY_URL)
+        if not looks_like_workflow_list_page(resp.text):
+            raise AppError(
+                "urp_parse_error",
+                "URP「我發起的申請」頁面結構異常（可能為維護或錯誤頁），無法確認申請紀錄。",
+                hint=(
+                    "請勿在未確認前重複提交申請；請稍後重試，"
+                    "或由使用者本人登入 URP「我發起的申請」核查。"
+                ),
+            )
         applications = parse_my_workflow_applications(resp.text)
+        if not applications and _has_visible_workflow_history_link(resp.text):
+            raise AppError(
+                "urp_parse_error",
+                "URP「我發起的申請」頁面含有申請連結，但未能解析申請紀錄結構。",
+                hint=(
+                    "請勿在未確認前重複提交申請；請稍後重試，"
+                    "或由使用者本人登入 URP「我發起的申請」核查。"
+                ),
+            )
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),

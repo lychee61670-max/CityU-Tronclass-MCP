@@ -169,7 +169,11 @@ def _canonical_validated_host(
         ipv4 = ipaddress.IPv4Address(cleaned)
     except ValueError:
         labels = cleaned.split(".")
-        if not labels or any(not _DOMAIN_LABEL_RE.fullmatch(label) for label in labels):
+        if (
+            not labels
+            or len(cleaned) > 253
+            or any(not _DOMAIN_LABEL_RE.fullmatch(label) for label in labels)
+        ):
             raise AppError(error_code, f"Host 格式無效：{original}") from None
         return cleaned
     return str(ipv4)
@@ -220,7 +224,9 @@ def _parse_host_authority(raw_value: str) -> tuple[str, int | None] | None:
         ipv4 = ipaddress.IPv4Address(host_lower)
     except ValueError:
         labels = host_lower.split(".")
-        if any(not _DOMAIN_LABEL_RE.fullmatch(label) for label in labels):
+        if len(host_lower) > 253 or any(
+            not _DOMAIN_LABEL_RE.fullmatch(label) for label in labels
+        ):
             return None
         host = host_lower
     else:
@@ -252,6 +258,20 @@ class _AuthorityPattern:
     host: str
     port: int | None = None
     wildcard_port: bool = True
+
+
+@dataclass(frozen=True)
+class ParsedPublicUrl:
+    """Canonical public URL components shared by the HTTP server and download links."""
+
+    scheme: str
+    host: str
+    port: int | None = None
+
+    @property
+    def base_url(self) -> str:
+        authority = self.host if self.port is None else f"{self.host}:{self.port}"
+        return f"{self.scheme}://{authority}"
 
 
 def _expand_host_patterns(raw_entry: str) -> list[_AuthorityPattern]:
@@ -356,32 +376,23 @@ def _parse_public_url(
     *,
     allow_insecure_http: bool,
 ) -> tuple[str, str, int | None] | None:
+    parsed = parse_public_url(public_url, allow_insecure_http=allow_insecure_http)
+    if parsed is None:
+        return None
+    return parsed.scheme, parsed.host, parsed.port
+
+
+def parse_public_url(
+    public_url: str,
+    *,
+    allow_insecure_http: bool = False,
+) -> ParsedPublicUrl | None:
+    """Parse a scheme + strict host/authority + optional port public URL."""
     cleaned = public_url.strip()
     if not cleaned:
         return None
-    try:
-        parsed = urlparse(cleaned)
-        hostname = parsed.hostname
-        port = parsed.port
-    except ValueError as exc:
-        raise AppError(
-            "invalid_public_url",
-            "public URL 格式或埠號無效。",
-            hint="請使用例如 https://mcp.example.com 或 https://mcp.example.com:8443。",
-        ) from exc
-    scheme = parsed.scheme.lower()
-    if (
-        scheme not in {"http", "https"}
-        or not parsed.netloc
-        or not hostname
-        or "@" in parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-        or parsed.path not in {"", "/"}
-        or (port is not None and not 1 <= port <= 65535)
-        or parsed.netloc.endswith(":")
+    if any(ord(ch) <= 0x20 or ord(ch) > 0x7E for ch in cleaned) or any(
+        marker in cleaned for marker in "?#"
     ):
         raise AppError(
             "invalid_public_url",
@@ -389,26 +400,42 @@ def _parse_public_url(
             hint="請使用例如 https://mcp.example.com 或 https://mcp.example.com:8443。",
         )
     try:
-        parsed_ip = ipaddress.ip_address(hostname)
-    except ValueError:
-        host = _canonical_validated_host(
-            hostname,
-            error_code="invalid_public_url",
-            original=public_url,
+        parsed = urlparse(cleaned)
+    except ValueError as exc:
+        raise AppError(
+            "invalid_public_url",
+            "public URL 格式無效（只允許 scheme、host 與埠號）。",
+            hint="請使用例如 https://mcp.example.com 或 https://mcp.example.com:8443。",
+        ) from exc
+    scheme = parsed.scheme.lower()
+    if (
+        scheme not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.path not in {"", "/"}
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise AppError(
+            "invalid_public_url",
+            "public URL 格式無效（只允許 scheme、host 與埠號）。",
+            hint="請使用例如 https://mcp.example.com 或 https://mcp.example.com:8443。",
         )
-    else:
-        host = (
-            f"[{parsed_ip.compressed}]"
-            if isinstance(parsed_ip, ipaddress.IPv6Address)
-            else str(parsed_ip)
+    authority = _parse_host_authority(parsed.netloc)
+    if authority is None:
+        raise AppError(
+            "invalid_public_url",
+            "public URL 的主機或埠號格式無效。",
+            hint="請使用例如 https://mcp.example.com 或 https://mcp.example.com:8443。",
         )
-    if scheme == "http" and not is_loopback_host(hostname) and not allow_insecure_http:
+    host, port = authority
+    if scheme == "http" and not is_loopback_host(host) and not allow_insecure_http:
         raise AppError(
             "insecure_public_url",
             "非環回 public URL 必須使用 HTTPS；已拒絕明文 HTTP 設定。",
             hint="請改用 https://...，或明確傳入 --insecure-http 承擔明文風險。",
         )
-    return scheme, host, port
+    return ParsedPublicUrl(scheme=scheme, host=host, port=port)
 
 
 def _dedup_patterns(patterns: Iterable[_AuthorityPattern]) -> list[_AuthorityPattern]:
@@ -630,6 +657,9 @@ def build_authenticated_http_app(
                 _AuthorityPattern("[::1]", None, True),
             ]
         )
+        bind_lit = _canonical_host_literal(host)
+        if bind_lit:
+            patterns.append(_AuthorityPattern(bind_lit, None, True))
         for item in explicit_hosts:
             patterns.extend(_expand_host_patterns(item))
         if public_origin is not None:

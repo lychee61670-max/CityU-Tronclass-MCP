@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import os
 import re
+import shutil
 import sys
 import tempfile
 from datetime import UTC, date, datetime, time, timedelta
@@ -24,6 +26,11 @@ from .urp_timetable import TimetableSession
 MAX_COURSE_WEEKS = 30
 MAX_MEETINGS_INPUT = 100
 PURE_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_HARDLINK_FALLBACK_ERRNOS = frozenset(
+    value
+    for name in ("EOPNOTSUPP", "ENOTSUP", "EXDEV", "EPERM", "EACCES", "ENOSYS")
+    if (value := getattr(errno, name, None)) is not None
+)
 
 
 def _parse_hhmm(value: str) -> time:
@@ -128,13 +135,23 @@ def _new_calendar(calendar_name: str, timezone_name: str) -> Calendar:
     return cal
 
 
-def _add_valarm(event: Event, reminder_minutes: int, description: str) -> None:
+def _add_valarm(
+    event: Event,
+    reminder_minutes: int,
+    description: str,
+    *,
+    related_to_end: bool = False,
+) -> None:
     if reminder_minutes <= 0:
         return
     alarm = Alarm()
     alarm.add("action", "DISPLAY")
     alarm.add("description", description)
-    alarm.add("trigger", timedelta(minutes=-reminder_minutes))
+    trigger = timedelta(minutes=-reminder_minutes)
+    if related_to_end:
+        alarm.add("trigger", trigger, parameters={"RELATED": "END"})
+    else:
+        alarm.add("trigger", trigger)
     event.add_component(alarm)
 
 
@@ -317,7 +334,12 @@ def build_todos_ics(
             desc_lines.append(f"課程頁面：{BASE_URL}/course/{course_id}/content#/")
         event.add("description", _description_text(desc_lines))
 
-        _add_valarm(event, reminder_minutes, f"作業即將截止：{summary}")
+        _add_valarm(
+            event,
+            reminder_minutes,
+            f"作業即將截止：{summary}",
+            related_to_end=True,
+        )
         cal.add_component(event)
         created_events += 1
 
@@ -428,38 +450,149 @@ def _is_fs_root(path: Path) -> bool:
     return bool(resolved.anchor) and resolved == Path(resolved.anchor)
 
 
-def _reject_symlink_components(path: Path) -> None:
-    """Reject a symlink at the target or any of its parent components (lexically, before resolve)."""
-    absolute = path if path.is_absolute() else Path.cwd() / path
-    parts = absolute.parts
-    if not parts:
+def _lexical_absolute(path: Path) -> Path:
+    """Return an absolute path without resolving symlinks or collapsing ``..``."""
+    expanded = Path(path).expanduser()
+    if expanded.is_absolute():
+        return expanded
+    return Path.cwd() / expanded
+
+
+def _is_symlink_checked(path: Path) -> bool:
+    try:
+        return path.is_symlink()
+    except OSError as exc:
+        raise AppError(
+            "invalid_output_path",
+            f"無法安全檢查匯出路徑：{path}",
+        ) from exc
+
+
+def _resolve_checked(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise AppError(
+            "invalid_output_path",
+            f"無法解析匯出路徑：{path}",
+        ) from exc
+
+
+def _raise_symlink_rejected(path: Path) -> None:
+    raise AppError(
+        "invalid_output_path",
+        f"拒絕透過符號連結匯出：{path}",
+    )
+
+
+def _reject_symlink_components(
+    path: Path,
+    *,
+    root_pairs: list[tuple[Path, Path]] | None = None,
+) -> None:
+    """Reject target/parent symlinks below trusted roots, allowing root/ancestor aliases.
+
+    ``root_pairs`` contains ``(lexical_root, resolved_root)`` entries. A target may be
+    written through a symlink at the trusted root itself or one of its system ancestors
+    (for example macOS ``/tmp -> private/tmp`` or a symlinked ``~/Downloads``), but any
+    symlink below the matched root is still rejected.
+    """
+    absolute = _lexical_absolute(path)
+    pairs = root_pairs or []
+
+    if not pairs:
+        parts = absolute.parts
+        if not parts:
+            return
+        current = Path(parts[0])
+        for part in parts[1:]:
+            current = current / part
+            if _is_symlink_checked(current):
+                _raise_symlink_rejected(current)
         return
-    current = Path(parts[0])
-    for part in parts[1:]:
+
+    boundary: Path | None = None
+    for lexical_root, resolved_root in pairs:
+        for root in (lexical_root, resolved_root):
+            matches = absolute == root or absolute.is_relative_to(root)
+            if matches and (boundary is None or len(root.parts) > len(boundary.parts)):
+                boundary = root
+    if boundary is not None:
+        current = boundary
+        for part in absolute.relative_to(boundary).parts:
+            current = current / part
+            if _is_symlink_checked(current):
+                _raise_symlink_rejected(current)
+        return
+
+    # The caller supplied a path through an alias of a trusted root (for example a
+    # resolved ~/Downloads root while the user passed the symlinked home path, or
+    # /var vs /private/var). Allow symlinks only while they are ancestors of, or the
+    # root itself, and reject every symlink encountered after entering the root.
+    resolved_roots: list[Path] = []
+    for _, resolved_root in pairs:
+        if resolved_root not in resolved_roots:
+            resolved_roots.append(resolved_root)
+
+    parts = absolute.parts[1:]
+    current = Path(absolute.anchor)
+    entered_root = False
+    for index, part in enumerate(parts):
         current = current / part
-        try:
-            if current.is_symlink():
-                raise AppError(
-                    "invalid_output_path",
-                    f"拒絕透過符號連結匯出：{current}",
-                )
-        except OSError as exc:
-            raise AppError(
-                "invalid_output_path",
-                f"無法安全檢查匯出路徑：{current}",
-            ) from exc
+        is_last = index == len(parts) - 1
+        if _is_symlink_checked(current):
+            if is_last or entered_root:
+                _raise_symlink_rejected(current)
+            resolved_current = _resolve_checked(current)
+            if not any(
+                resolved_current == root or root.is_relative_to(resolved_current) for root in resolved_roots
+            ):
+                _raise_symlink_rejected(current)
+            if any(resolved_current == root for root in resolved_roots):
+                entered_root = True
+            continue
+        if not entered_root:
+            resolved_current = _resolve_checked(current)
+            if any(resolved_current == root for root in resolved_roots):
+                entered_root = True
 
 
-def _resolve_allowed_roots(raw_roots: list[Path]) -> list[Path]:
-    roots: list[Path] = []
+def _resolve_allowed_root_pairs(raw_roots: list[Path]) -> list[tuple[Path, Path]]:
+    pairs: list[tuple[Path, Path]] = []
     for root in raw_roots:
         expanded = Path(root).expanduser()
         if _is_fs_root(expanded):
             continue
-        resolved = expanded.resolve()
+        resolved = _resolve_checked(expanded)
+        if _is_fs_root(resolved):
+            continue
+        absolute = expanded if expanded.is_absolute() else Path.cwd() / expanded
+        lexical = Path(os.path.normpath(str(absolute)))
+        pairs.append((lexical, resolved))
+    return pairs
+
+
+def _resolve_allowed_roots(raw_roots: list[Path]) -> list[Path]:
+    roots: list[Path] = []
+    for _, resolved in _resolve_allowed_root_pairs(raw_roots):
         if resolved not in roots:
             roots.append(resolved)
     return roots
+
+
+def _default_write_boundary_pairs() -> list[tuple[Path, Path]]:
+    """Trusted boundaries used only for symlink checks when no allowed_roots are given."""
+    candidates: list[Path] = [Path.cwd()]
+    with contextlib.suppress(Exception):
+        candidates.extend(get_allowed_export_roots(include_cwd=False))
+    with contextlib.suppress(Exception):
+        candidates.append(Path(tempfile.gettempdir()))
+    if os.name == "posix":
+        for alias in ("/tmp", "/var", "/etc"):
+            alias_path = Path(alias)
+            if alias_path.exists():
+                candidates.append(alias_path)
+    return _resolve_allowed_root_pairs(candidates)
 
 
 def get_allowed_export_roots(*, include_cwd: bool = False) -> list[Path]:
@@ -512,15 +645,21 @@ def resolve_safe_ics_output_path(
             hint="請提供以 `.ics` 結尾的檔名或路徑。",
         )
 
-    raw_roots = allowed_roots if allowed_roots is not None else get_allowed_export_roots(include_cwd=include_cwd)
-    roots = _resolve_allowed_roots(raw_roots)
+    raw_roots = (
+        allowed_roots if allowed_roots is not None else get_allowed_export_roots(include_cwd=include_cwd)
+    )
+    root_pairs = _resolve_allowed_root_pairs(raw_roots)
+    roots: list[Path] = []
+    for _, resolved_root in root_pairs:
+        if resolved_root not in roots:
+            roots.append(resolved_root)
     if not roots:
         raise AppError("disallowed_output_path", "找不到安全的 .ics 匯出目錄（已拒絕檔案系統根目錄）。")
 
     base = roots[0] if not candidate.is_absolute() else None
     target_candidate = (base / candidate) if base is not None else candidate
-    _reject_symlink_components(target_candidate)
-    resolved = target_candidate.resolve()
+    _reject_symlink_components(target_candidate, root_pairs=root_pairs)
+    resolved = _resolve_checked(target_candidate)
     if resolved.suffix.lower() != ".ics":
         raise AppError(
             "invalid_output_path",
@@ -567,13 +706,18 @@ def _validate_ics_write_target(
         )
     roots: list[Path] = []
     if allowed_roots is not None:
-        roots = _resolve_allowed_roots(allowed_roots)
+        root_pairs = _resolve_allowed_root_pairs(allowed_roots)
+        for _, resolved_root in root_pairs:
+            if resolved_root not in roots:
+                roots.append(resolved_root)
         if not roots:
             raise AppError("disallowed_output_path", "找不到安全的 .ics 匯出目錄（已拒絕檔案系統根目錄）。")
         if not candidate.is_absolute():
             candidate = roots[0] / candidate
-    _reject_symlink_components(candidate)
-    resolved = candidate.resolve()
+    else:
+        root_pairs = _default_write_boundary_pairs()
+    _reject_symlink_components(candidate, root_pairs=root_pairs)
+    resolved = _resolve_checked(candidate)
     if resolved.suffix.lower() != ".ics":
         raise AppError(
             "invalid_output_path",
@@ -587,6 +731,44 @@ def _validate_ics_write_target(
             f"拒絕寫入允許目錄以外的路徑：{resolved}",
         )
     return resolved
+
+
+def _file_exists_app_error(path: Path) -> AppError:
+    return AppError(
+        "file_exists",
+        f"目標檔案已存在：{path}",
+        hint="若確認要覆蓋既有檔案，請顯式傳入 overwrite=true。",
+    )
+
+
+def _write_new_file_without_hardlink(src: Path, dst: Path) -> None:
+    """Exclusively create ``dst`` and copy ``src`` when hard links are unsupported."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(dst, flags, 0o600)
+    except FileExistsError as exc:
+        raise _file_exists_app_error(dst) from exc
+    except OSError as exc:
+        if exc.errno == getattr(errno, "ELOOP", None):
+            raise AppError("invalid_output_path", f"拒絕透過符號連結匯出：{dst}") from exc
+        raise
+    created = os.fstat(fd)
+    try:
+        with os.fdopen(fd, "wb") as dst_fh:
+            fd = -1
+            with src.open("rb") as src_fh:
+                shutil.copyfileobj(src_fh, dst_fh)
+    except BaseException:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            current = os.lstat(dst)
+            if (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+                os.unlink(dst)
+        raise
 
 
 def write_ics_file(
@@ -613,11 +795,14 @@ def write_ics_file(
             try:
                 os.link(tmp_path, resolved)
             except FileExistsError as exc:
-                raise AppError(
-                    "file_exists",
-                    f"目標檔案已存在：{resolved}",
-                    hint="若確認要覆蓋既有檔案，請顯式傳入 overwrite=true。",
-                ) from exc
+                raise _file_exists_app_error(resolved) from exc
+            except OSError as exc:
+                if exc.errno not in _HARDLINK_FALLBACK_ERRNOS:
+                    raise
+                # Re-check immediately before opening the destination exclusively
+                # so a symlink race during the failed link attempt is still rejected.
+                resolved = _validate_ics_write_target(resolved, allowed_roots=allowed_roots)
+                _write_new_file_without_hardlink(tmp_path, resolved)
             finally:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink(missing_ok=True)

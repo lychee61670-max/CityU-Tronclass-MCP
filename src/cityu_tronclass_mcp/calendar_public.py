@@ -8,7 +8,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -34,6 +34,19 @@ from .http_client import (
 YEAR_PATTERN = re.compile(r"(20\d{2})\s*[-–—－/／]\s*((?:20)?\d{2})(?!\d)")
 MAX_PDF_BYTES = 15 * 1024 * 1024
 DEFAULT_CALENDAR_CACHE_TTL_SECONDS = 7 * 86400
+_EVENING_TRACK_MARKERS = (
+    "夜間",
+    "夜间",
+    "4段",
+    "四段",
+    "evening",
+    "4-term",
+    "4 term",
+    "4term",
+    "four-term",
+    "four term",
+)
+_CALENDAR_MARKERS = ("校曆", "校历", "calendar")
 
 
 class AcademicCalendarEntry(BaseModel):
@@ -46,24 +59,28 @@ class AcademicCalendarEntry(BaseModel):
     source_page_url: str
 
 
+def _looks_like_calendar(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _CALENDAR_MARKERS)
+
+
 def _classify_track(title: str) -> str:
-    if "夜間" in title or "4段" in title or "四段" in title:
+    lowered = title.lower()
+    if any(marker in lowered for marker in _EVENING_TRACK_MARKERS):
         return "evening_4_term"
-    if "校曆" in title or "calendar" in title.lower():
+    if _looks_like_calendar(lowered):
         return "regular"
     return "other"
 
 
 def _extract_year(title: str) -> str:
-    match = YEAR_PATTERN.search(title)
-    if not match:
-        return ""
-    start_year = int(match.group(1))
-    end_raw = match.group(2)
-    end_year = int(end_raw) if len(end_raw) == 4 else 2000 + int(end_raw)
-    if end_year <= start_year:
-        return ""
-    return f"{start_year}-{end_year}"
+    for match in YEAR_PATTERN.finditer(title):
+        start_year = int(match.group(1))
+        end_raw = match.group(2)
+        end_year = int(end_raw) if len(end_raw) == 4 else 2000 + int(end_raw)
+        if end_year == start_year + 1:
+            return f"{start_year}-{end_year}"
+    return ""
 
 
 def parse_calendar_index_html(
@@ -86,17 +103,22 @@ def parse_calendar_index_html(
         if abs_url in seen_urls:
             continue
         title = " ".join(link.get_text(" ", strip=True).split())
+        filename = unquote(Path(parsed.path).name).strip()
         if not title:
-            title = Path(parsed.path).name
-        academic_year = _extract_year(title)
-        if not academic_year and "校曆" not in title and "calendar" not in title.lower():
+            title = filename
+        metadata_text = f"{title} {filename}".strip()
+        academic_year = _extract_year(title) or _extract_year(filename)
+        if not academic_year and not _looks_like_calendar(metadata_text):
             continue
+        track = _classify_track(metadata_text)
+        if track == "other" and academic_year:
+            track = "regular"
         seen_urls.add(abs_url)
         entries.append(
             AcademicCalendarEntry(
                 title=title,
                 academic_year=academic_year,
-                track=_classify_track(title),
+                track=track,
                 pdf_url=abs_url,
                 source_page_url=source_page_url,
             )

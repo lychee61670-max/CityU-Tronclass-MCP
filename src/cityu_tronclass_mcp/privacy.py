@@ -384,7 +384,7 @@ HTML_TAG_RE = re.compile(
     + r"))(?:\s(?:[^<>\"']|\"[^\"]*\"|'[^']*')*)?/?>",
     re.IGNORECASE,
 )
-STUDENT_UID_TOKEN_RE = re.compile(r"\b(?:[A-Za-z]{1,3}\d{5,}|\d{6,})\b")
+STUDENT_UID_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]{1,3}\d{5,}|\d{6,})(?![A-Za-z0-9])")
 FIVE_DIGIT_UID_SEGMENT_RE = re.compile(r"(?<=/)(\d{5})(?=/|;|$)")
 PROTECTED_ID_RESOURCE_SEGMENTS = frozenset(
     {
@@ -525,7 +525,10 @@ def sanitize_path_identifiers(path: str) -> str:
 
 
 def html_to_plain_text(value: str, *, max_chars: int = 8000) -> str:
-    """Convert rich HTML fragments into normalized plain text bounded by `max_chars`."""
+    """Convert rich HTML fragments into normalized plain text bounded by `max_chars`.
+
+    A non-positive ``max_chars`` disables truncation.
+    """
     if not value:
         return ""
     text = re.sub(r"<!--[\s\S]*?-->", "", value)
@@ -551,9 +554,11 @@ def html_to_plain_text(value: str, *, max_chars: int = 8000) -> str:
     else:
         unescaped = html.unescape(text)
         cleaned = "\n".join(" ".join(line.split()) for line in unescaped.splitlines()).strip()
-    if max_chars > 0 and len(cleaned) > max_chars:
-        return cleaned[: max_chars - 3].rstrip() + "..."
-    return cleaned
+    if max_chars <= 0 or len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[:max_chars]
+    return cleaned[: max_chars - 3].rstrip() + "..."
 
 
 def strip_hidden_html(html: str) -> str:
@@ -577,15 +582,34 @@ def strip_hidden_html(html: str) -> str:
     return str(soup)
 
 
+def _is_personal_scalar(value: Any) -> bool:
+    """Return True for non-blank string or non-bool numeric personal values."""
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    return isinstance(value, str) and bool(value.strip())
+
+
 def scrub_sensitive_fields(
     obj: Any,
     *,
     depth: int = 8,
     parent_key: str = "",
     strip_html_fields: bool = False,
+    exempt_keys: frozenset[str] = frozenset(),
     _personal_context: bool = False,
 ) -> Any:
-    """Redact credential/PII keys (including personal-container names), strip HTML, and bound depth."""
+    """Redact credential/PII keys (including personal-container names), strip HTML, and bound depth.
+
+    ``exempt_keys`` are normalized key names whose non-sensitive values are not redacted
+    merely because the key also appears in ``PERSONAL_OWNER_CONTAINERS`` (for example,
+    a library book's ``author`` string). Explicit sensitive-key rules and nested
+    personal-context scrubbing still apply.
+    """
+    normalized_exempt = (
+        frozenset(normalize_key_name(str(key)) for key in exempt_keys) if exempt_keys else frozenset()
+    )
     if depth <= 0:
         return (
             "<truncated>"
@@ -593,12 +617,21 @@ def scrub_sensitive_fields(
             else obj
         )
     if isinstance(obj, (list, tuple, set, frozenset)):
+        normalized_parent = normalize_key_name(parent_key) if parent_key else ""
+        redact_scalars = (
+            bool(normalized_parent)
+            and normalized_parent in PERSONAL_OWNER_CONTAINERS
+            and normalized_parent not in normalized_exempt
+        )
         return [
-            scrub_sensitive_fields(
+            "<redacted>"
+            if redact_scalars and _is_personal_scalar(item)
+            else scrub_sensitive_fields(
                 item,
                 depth=depth - 1,
                 parent_key=parent_key,
                 strip_html_fields=strip_html_fields,
+                exempt_keys=normalized_exempt,
                 _personal_context=_personal_context,
             )
             for item in obj
@@ -624,8 +657,8 @@ def scrub_sensitive_fields(
                 cleaned[key_str] = "<redacted>" if v not in (None, "") else v
             elif (
                 normalized in PERSONAL_OWNER_CONTAINERS
-                and isinstance(v, str)
-                and v.strip()
+                and normalized not in normalized_exempt
+                and _is_personal_scalar(v)
             ):
                 cleaned[key_str] = "<redacted>"
             elif strip_html_fields and normalized in RICH_TEXT_KEYS and isinstance(v, str):
@@ -636,6 +669,7 @@ def scrub_sensitive_fields(
                     depth=depth - 1,
                     parent_key=key_str,
                     strip_html_fields=strip_html_fields,
+                    exempt_keys=normalized_exempt,
                     _personal_context=personal_here,
                 )
         return cleaned

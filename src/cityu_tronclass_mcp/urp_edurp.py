@@ -97,10 +97,17 @@ class UrpEdurpMixin(UrpBaseClient):
         if isinstance(data, list):
             raw_groups = data
         elif isinstance(data, dict):
-            raw_groups = data.get(
-                "application_groups",
-                data.get("groups", next((v for v in data.values() if isinstance(v, list)), [])),
-            )
+            raw_groups = []
+            for key in ("application_groups", "groups"):
+                candidate = data.get(key)
+                if isinstance(candidate, list) and candidate:
+                    raw_groups = candidate
+                    break
+            if not raw_groups:
+                raw_groups = next(
+                    (v for v in data.values() if isinstance(v, list) and v),
+                    [],
+                )
         else:
             raw_groups = []
         priority_keywords = (
@@ -123,7 +130,13 @@ class UrpEdurpMixin(UrpBaseClient):
         for grp in raw_groups:
             if not isinstance(grp, dict):
                 continue
-            for item in grp.get("applications") or grp.get("apps") or []:
+            raw_apps = []
+            for key in ("applications", "apps"):
+                candidate = grp.get(key)
+                if isinstance(candidate, list) and candidate:
+                    raw_apps = candidate
+                    break
+            for item in raw_apps:
                 if not isinstance(item, dict):
                     continue
                 raw_url = str(item.get("url") or item.get("href") or "").strip()
@@ -151,14 +164,18 @@ class UrpEdurpMixin(UrpBaseClient):
         """Login to the Edurp.Web portal using a fresh token from any available Edurp Student Center tile."""
         resp: httpx.Response | None = None
         other = ""
+        tried_urls: set[str] = set()
         for app_url in self._iter_edurp_campus_app_urls():
+            if not app_url or app_url in tried_urls:
+                continue
+            tried_urls.add(app_url)
             try:
                 candidate_resp = self._open_edurp_candidate_url(client, app_url)
             except AppError as exc:
                 if exc.code in self._EDURP_CANDIDATE_ERROR_CODES:
                     continue
                 raise
-            for candidate_url in (app_url, str(candidate_resp.url)):
+            for candidate_url in (str(candidate_resp.url), app_url):
                 candidate_other = self._edurp_other_from_url(candidate_url)
                 if self._looks_like_edurp_other_url(
                     candidate_url, candidate_other
@@ -174,14 +191,15 @@ class UrpEdurpMixin(UrpBaseClient):
                 app_url = ""
                 try:
                     app_url = tc.find_campus_app_url(keywords) or ""
-                    if not app_url:
+                    if not app_url or app_url in tried_urls:
                         continue
+                    tried_urls.add(app_url)
                     candidate_resp = self._open_edurp_candidate_url(client, app_url)
                 except AppError as exc:
                     if exc.code in self._EDURP_CANDIDATE_ERROR_CODES:
                         continue
                     raise
-                for candidate_url in (app_url, str(candidate_resp.url)):
+                for candidate_url in (str(candidate_resp.url), app_url):
                     candidate_other = self._edurp_other_from_url(candidate_url)
                     if self._looks_like_edurp_other_url(
                         candidate_url, candidate_other
@@ -249,17 +267,23 @@ class UrpEdurpMixin(UrpBaseClient):
         if not isinstance(apps, list):
             raise AppError("unexpected_upstream_schema", "URP 應用中心清單格式異常。")
         target: dict[str, Any] | None = None
-        for item in apps:
-            if not isinstance(item, dict):
-                continue
-            path = str(item.get("path") or "").strip("/").lower()
-            name = str(item.get("name") or "")
-            if path_equals and path == path_equals.strip("/").lower():
-                target = item
-                break
-            if name_contains and name_contains in name:
-                target = item
-                break
+        if path_equals:
+            wanted_path = path_equals.strip("/").lower()
+            for item in apps:
+                if not isinstance(item, dict):
+                    continue
+                path = str(item.get("path") or "").strip("/").lower()
+                if path == wanted_path:
+                    target = item
+                    break
+        if target is None and name_contains:
+            for item in apps:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "")
+                if name_contains in name:
+                    target = item
+                    break
         if target is None or target.get("id") is None:
             raise AppError("urp_app_not_found", f"在 URP 應用中心找不到入口：{name_contains}")
         url = str(
@@ -302,16 +326,17 @@ class UrpEdurpMixin(UrpBaseClient):
 
     def close(self) -> None:
         """Release the lazily-created fallback broker and its local HTTP server."""
-        broker = self._default_download_broker
-        self._default_download_broker = None
-        finalizer = getattr(self, "_default_download_broker_finalizer", None)
-        if finalizer is not None:
-            finalizer.detach()
-            self._default_download_broker_finalizer = None
-        if broker is not None:
-            close_fn = getattr(broker, "close", None)
-            if callable(close_fn):
-                close_fn()
+        with self._default_download_broker_lock:
+            broker = self._default_download_broker
+            self._default_download_broker = None
+            finalizer = getattr(self, "_default_download_broker_finalizer", None)
+            if finalizer is not None:
+                finalizer.detach()
+                self._default_download_broker_finalizer = None
+            if broker is not None:
+                close_fn = getattr(broker, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
     def get_graduation_documents(self) -> dict[str, Any]:
         """Read graduation-file download eligibility and available document types."""
@@ -468,6 +493,38 @@ class UrpEdurpMixin(UrpBaseClient):
             **parsed,
         }
 
+    @staticmethod
+    def _match_thesis_category(
+        categories: list[dict[str, Any]],
+        wanted: str,
+        preferred_type: str,
+    ) -> dict[str, Any] | None:
+        normalized: list[tuple[dict[str, Any], str]] = []
+        for category in categories:
+            label = str(category.get("label") or "").strip()
+            search_id = str(category.get("search_id") or "").strip()
+            search_key = str(category.get("search_key") or "").strip()
+            if not label or not search_id or not search_key:
+                continue
+            normalized.append((category, label.casefold()))
+        if not normalized:
+            return None
+        wanted_fold = wanted.casefold()
+        preferred = [
+            item for item in normalized if str(item[0].get("search_type") or "").strip() == preferred_type
+        ]
+        for pool in (preferred, normalized):
+            if not pool:
+                continue
+            matches = [category for category, label in pool if label == wanted_fold]
+            if not matches:
+                matches = [category for category, label in pool if wanted_fold in label]
+            if not matches:
+                matches = [category for category, label in pool if label in wanted_fold]
+            if matches:
+                return matches[0]
+        return None
+
     def search_thesis_base(
         self,
         *,
@@ -481,8 +538,23 @@ class UrpEdurpMixin(UrpBaseClient):
         term = str(query or "").strip()
         faculty_value = str(faculty or "").strip()
         subject_value = str(subject or "").strip()
-        if not (term or faculty_value or subject_value):
+        provided_filters = [
+            name
+            for name, value in (
+                ("query", term),
+                ("faculty", faculty_value),
+                ("subject", subject_value),
+            )
+            if value
+        ]
+        if not provided_filters:
             raise AppError("invalid_query", "請提供 query、faculty 或 subject 其中一項。")
+        if len(provided_filters) > 1:
+            raise AppError(
+                "invalid_query",
+                "query、faculty、subject 一次只能提供一項，不可合併使用。",
+                hint="請分開查詢：關鍵字使用 query，學院使用 faculty，學科使用 subject。",
+            )
         safe_limit = max(1, min(limit, 50))
         safe_offset = max(0, offset)
 
@@ -521,36 +593,19 @@ class UrpEdurpMixin(UrpBaseClient):
                 wanted = subject_value or faculty_value
                 preferred_type = "AcademicSubjectGroup" if subject_value else "Sdept"
                 valid_categories = [
-                    cat for cat in categories if str(cat.get("label") or "").strip()
+                    cat for cat in categories if isinstance(cat, dict) and str(cat.get("label") or "").strip()
                 ]
-                wanted_fold = wanted.casefold()
-                candidates = [
-                    cat
-                    for cat in valid_categories
-                    if str(cat["label"]).strip().casefold() == wanted_fold
-                ]
-                if not candidates:
-                    candidates = [
-                        cat
-                        for cat in valid_categories
-                        if wanted_fold in str(cat["label"]).casefold()
-                    ]
-                if not candidates:
-                    candidates = [
-                        cat
-                        for cat in valid_categories
-                        if str(cat["label"]).strip().casefold() in wanted_fold
-                    ]
-                if not candidates:
+                target = self._match_thesis_category(
+                    valid_categories,
+                    wanted,
+                    preferred_type,
+                )
+                if target is None:
                     raise AppError(
                         "thesis_category_not_found",
                         f"找不到論文庫分類：{wanted}",
                         hint="請先呼叫 list_thesis_categories 查看可用學院與學科名稱。",
                     )
-                target = next(
-                    (cat for cat in candidates if cat["search_type"] == preferred_type),
-                    candidates[0],
-                )
                 resp = self._follow_urp_url(
                     client,
                     f"{THESIS_BASE_URL}/SearchResult?"
@@ -563,9 +618,18 @@ class UrpEdurpMixin(UrpBaseClient):
                         }
                     ),
                 )
-                filter_echo = (
-                    {"subject": target["label"]} if subject_value else {"faculty": target["label"]}
-                )
+                actual_type = str(target.get("search_type") or "").strip()
+                filter_echo: dict[str, Any] = {
+                    ("subject" if subject_value else "faculty"): target["label"],
+                    "search_type": actual_type,
+                    "matched_category": {
+                        "label": target["label"],
+                        "count": target.get("count"),
+                        "search_id": target["search_id"],
+                        "search_key": target["search_key"],
+                        "search_type": actual_type,
+                    },
+                }
 
         parsed = parse_thesis_search_result_html(resp.text)
         all_results = parsed["results"]
@@ -637,18 +701,22 @@ class UrpEdurpMixin(UrpBaseClient):
             user_id = me.get("id") if isinstance(me, dict) else None
             if not user_id:
                 raise AppError("unexpected_upstream_schema", "教學評價系統缺少使用者識別。")
+            semester_type_available = False
             seme_type_resp = self._request_get(
                 client,
                 f"{SURVEY_MANAGEMENT_API_URL}/seme/type/me",
                 headers=bearer,
+                record_403=False,
             )
-            self._ensure_urp_session_response(seme_type_resp, context="URP 教學評價學期")
             seme_type = ""
-            if seme_type_resp.status_code == 200:
-                try:
-                    seme_type = str(seme_type_resp.json() or "")
-                except ValueError:
-                    seme_type = ""
+            if seme_type_resp.status_code != 403:
+                self._ensure_urp_session_response(seme_type_resp, context="URP 教學評價學期")
+                if seme_type_resp.status_code == 200:
+                    try:
+                        seme_type = str(seme_type_resp.json() or "")
+                        semester_type_available = True
+                    except ValueError:
+                        seme_type = ""
             pending_resp = self._request_get(
                 client,
                 f"{SURVEY_SERVICE_API_URL}/plans/me/canWrite",
@@ -674,8 +742,10 @@ class UrpEdurpMixin(UrpBaseClient):
                 f"{SURVEY_SERVICE_API_URL}/plans/me",
                 params={"userId": user_id},
                 headers=bearer,
+                record_403=False,
             )
-            self._ensure_urp_session_response(history_resp, context="URP 教學評價歷史")
+            if history_resp.status_code != 403:
+                self._ensure_urp_session_response(history_resp, context="URP 教學評價歷史")
             if history_resp.status_code == 200:
                 try:
                     all_plans = parse_survey_plans(history_resp.json())
@@ -695,9 +765,11 @@ class UrpEdurpMixin(UrpBaseClient):
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
             "semester_type": seme_type,
+            "semester_type_available": semester_type_available,
             "pending_count": len(pending),
             "pending": pending,
             "history_available": history_available,
+            "available": semester_type_available and history_available,
             "completed_count": len(completed),
             "completed": completed,
             "message": (

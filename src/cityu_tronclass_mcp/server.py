@@ -83,16 +83,22 @@ MINIMAL_PROFILE_DISABLED_TOOLS = frozenset(
     }
 )
 _DEBUG_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+[^\s,;'\"}\]]+")
+_DEBUG_SENSITIVE_KEY_PATTERN = (
+    r"(?:[A-Za-z0-9_-]*(?:token|secret|password|signature|authorization|cookie|vault[_-]?key)[A-Za-z0-9_-]*"
+    r"|(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*sig(?:[_-][A-Za-z0-9]+)*(?![A-Za-z0-9]))"
+)
 _DEBUG_QUOTED_RE = re.compile(
-    r"""(?ix)
-    (['"])(cookie|set-cookie|authorization|token|signature|sig|secret|password)\1
+    rf"""(?ix)
+    (['"])({_DEBUG_SENSITIVE_KEY_PATTERN})\1
     (\s*:\s*)
     (['"])(.*?)\4
     """
 )
-_DEBUG_COOKIE_RE = re.compile(r"(?im)(\bcookie\s*[=:]\s*)(?:'[^']*'|\"[^\"]*\"|[^\r\n}]+)")
+_DEBUG_COOKIE_RE = re.compile(
+    r"(?im)((?:[A-Za-z0-9_-]*cookie[A-Za-z0-9_-]*)\s*[=:]\s*)(?:'[^']*'|\"[^\"]*\"|[^\r\n}]+)"
+)
 _DEBUG_KEY_VALUE_RE = re.compile(
-    r"(?i)(\b(?:set-cookie|authorization|token|signature|sig|secret|password)\b\s*[=:]\s*)"
+    rf"(?i)((?:{_DEBUG_SENSITIVE_KEY_PATTERN})\s*[=:]\s*)"
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;'\"}]+)"
 )
 _DEBUG_DOWNLOAD_PATH_RE = re.compile(r"(?i)(/downloads/)[^/\s?#'\"]+")
@@ -507,16 +513,19 @@ def build_server(
         """為指定課件建立短時一次性的 Agent 下載連結；MCP 先校驗課程歸屬與 allow_download。"""
         listing = fetch_course_files(tc, course_id)
         upload = require_downloadable_upload(tc, course_id, upload_id, listing=listing)
+        raw_name = upload.get("name")
+        filename = str(raw_name).strip() if raw_name else ""
+        filename = filename or f"upload_{upload_id}"
         link_info = download_broker.issue(
             upload_id=upload_id,
             course_id=course_id,
-            filename=str(upload.get("name") or f"upload_{upload_id}"),
+            filename=filename,
         )
         instruction = "Agent 請直接 GET 此 download_url；此連結本身是短時憑證，只可使用一次並會於短時間內過期。"
         return {
             "ok": True,
             "upload_id": upload_id,
-            "filename": upload.get("name") or f"upload_{upload_id}",
+            "filename": filename,
             "size": upload.get("size"),
             "type": upload.get("type") or "",
             "course_id": course_id,
@@ -565,7 +574,7 @@ def build_server(
             Field(ge=0, description="課程 ID；0 查詢全校機構公告，>0 查詢指定課程公告"),
         ] = 0,
         page: Annotated[int, Field(ge=1, description="頁碼（從 1 開始）")] = 1,
-        page_size: Annotated[int, Field(ge=1, le=100, description="每頁回傳筆數上限")] = 20,
+        page_size: Annotated[int, Field(ge=1, le=50, description="每頁回傳筆數上限")] = 20,
     ) -> dict[str, Any]:
         """列出公告：course_id=0 查詢全校機構公告，course_id>0 查詢指定課程公告（需先登入）。"""
         return tc.list_announcements(course_id=course_id, page=page, page_size=page_size)
@@ -615,7 +624,7 @@ def build_server(
         course_id: Annotated[int, Field(ge=1, description="TronClass 課程 ID")],
         category_id: Annotated[int, Field(ge=1, description="討論區版塊分類 category_id")],
         page: Annotated[int, Field(ge=1, description="頁碼（從 1 開始）")] = 1,
-        page_size: Annotated[int, Field(ge=1, le=100, description="每頁回傳帖子數上限")] = 20,
+        page_size: Annotated[int, Field(ge=1, le=50, description="每頁回傳帖子數上限")] = 20,
         keyword: Annotated[str, Field(description="討論主題標題搜尋關鍵字")] = "",
     ) -> dict[str, Any]:
         """列出指定 TronClass 討論區分類下的帖子摘要（需先登入，已脫敏）。"""
@@ -631,9 +640,10 @@ def build_server(
     def get_discussion_topic(
         topic_id: Annotated[int, Field(ge=1, description="討論帖子 topic_id")],
         limit: Annotated[int, Field(ge=1, le=200, description="最多回傳的回覆筆數")] = 100,
+        offset: Annotated[int, Field(ge=0, description="回覆分頁起始偏移量（從 0 開始）")] = 0,
     ) -> dict[str, Any]:
-        """讀取指定 TronClass 討論主題、回覆與留言（需先登入，外部內容僅供參考）。"""
-        return tc.get_discussion_topic(topic_id, limit=limit)
+        """讀取指定 TronClass 討論主題、回覆與留言（需先登入，外部內容僅供參考）；可用 offset 搭配 has_more 續查下一批回覆。"""
+        return tc.get_discussion_topic(topic_id, limit=limit, offset=offset)
 
     @tool(read=True, world=True)
     def list_course_classrooms(
@@ -669,7 +679,7 @@ def build_server(
             Literal["all", "books", "journals", "multimedia", "articles"],
             Field(description="檢索範圍：all、books、journals、multimedia 或 articles"),
         ] = "all",
-        limit: Annotated[int, Field(ge=1, le=50, description="回傳結果筆數上限")] = 10,
+        limit: Annotated[int, Field(ge=1, le=30, description="回傳結果筆數上限")] = 10,
         offset: Annotated[int, Field(ge=0, description="分頁起始偏移量")] = 0,
     ) -> dict[str, Any]:
         """免登入搜尋澳門城市大學圖書館（Primo VE）館藏、圖書索書號、期刊與電子資源。scope 可選 all / books / journals / multimedia / articles。"""
@@ -704,9 +714,22 @@ def build_server(
             Literal["active", "history"],
             Field(description="借閱類型：active（目前借閱）或 history（歷史借閱）"),
         ] = "active",
+        offset: Annotated[
+            int,
+            Field(ge=1, description="借閱清單分頁頁碼（從 1 開始，預設 1）"),
+        ] = 1,
+        bulk: Annotated[
+            int,
+            Field(ge=1, le=100, description="每頁回傳借閱筆數（1–100，預設 50）"),
+        ] = 50,
     ) -> dict[str, Any]:
-        """查詢 CityU 圖書館 Primo VE 個人帳戶（借閱、預約、罰款、帳戶計數與限制訊息）。section 可選 summary／loans／requests／fines／blocks／all；loan_type 可選 active／history；需先執行 login-library。"""
-        return lib_acct.get_account(section=section, loan_type=loan_type)
+        """查詢 CityU 圖書館 Primo VE 個人帳戶（借閱、預約、罰款、帳戶計數與限制訊息）。section 可選 summary／loans／requests／fines／blocks／all；loan_type 可選 active／history；offset／bulk 控制借閱清單分頁；需先執行 login-library。"""
+        return lib_acct.get_account(
+            section=section,
+            loan_type=loan_type,
+            bulk=bulk,
+            offset=offset,
+        )
 
     @tool(read=True, world=True, idempotent=False)
     def preview_library_renewal(
@@ -758,7 +781,7 @@ def build_server(
             Field(description="公告語言：zh（中文）、en（英文）或 all（全部）"),
         ] = "zh",
         page: Annotated[int, Field(ge=1, description="頁碼（從 1 開始）")] = 1,
-        page_size: Annotated[int, Field(ge=1, le=50, description="每頁回傳筆數上限")] = 10,
+        page_size: Annotated[int, Field(ge=1, le=30, description="每頁回傳筆數上限")] = 10,
     ) -> dict[str, Any]:
         """免登入查詢澳門城市大學教務處（Registry）最新公告，如選科指引、電子證書通知等。language 可選 zh / en / all。"""
         return _registry.list_registry_notices(keyword=keyword, language=language, page=page, page_size=page_size)
@@ -1032,9 +1055,18 @@ def build_server(
             purpose=purpose,
             submit=False,
         )
+        fingerprint = _booking_fingerprint(
+            campus,
+            date,
+            start_time,
+            end_time,
+            room_id,
+            purpose,
+        )
         token_info = confirmations.issue(
             "book_seminar_room",
-            _booking_fingerprint(campus, date, start_time, end_time, room_id, purpose),
+            fingerprint,
+            precheck_payload=fingerprint,
         )
         return {**preview, **token_info}
 
@@ -1067,7 +1099,11 @@ def build_server(
                 room_id,
                 purpose,
             )
-            confirmations.ensure_present(confirmation_token, "book_seminar_room")
+            confirmations.ensure_present(
+                confirmation_token,
+                "book_seminar_room",
+                precheck_payload=fingerprint,
+            )
             consumed = threading.Event()
 
             def _consume_before_submit() -> None:
@@ -1097,15 +1133,24 @@ def build_server(
             }
             if supports_hook:
                 call_kwargs["on_before_submit"] = _consume_before_submit
-            result = urp_svc.book_seminar_room(**call_kwargs)
-            if not consumed.is_set():
-                # Compatibility fallback for duck-typed services without the hook.
-                confirmations.consume(
-                    confirmation_token,
-                    "book_seminar_room",
-                    fingerprint,
-                )
-            return result
+                result = urp_svc.book_seminar_room(**call_kwargs)
+                if not consumed.is_set():
+                    # Compatibility fallback for duck-typed services that accept
+                    # the hook parameter but never invoke it.
+                    confirmations.consume(
+                        confirmation_token,
+                        "book_seminar_room",
+                        fingerprint,
+                    )
+                return result
+            # Compatibility fallback for services without the hook: consume the
+            # token before calling them so an invalid token can never submit.
+            confirmations.consume(
+                confirmation_token,
+                "book_seminar_room",
+                fingerprint,
+            )
+            return urp_svc.book_seminar_room(**call_kwargs)
 
     @tool(read=True, world=True)
     def list_service_application_templates() -> dict[str, Any]:
