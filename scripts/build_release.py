@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 import venv
 from pathlib import Path
@@ -84,12 +88,34 @@ def verify_checksums(dist_dir: Path) -> None:
     sums_path = dist_dir / "SHA256SUMS.txt"
     if not sums_path.exists():
         raise FileNotFoundError(f"Missing {sums_path}")
+    expected_hashes: dict[str, str] = {}
     for line in sums_path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
             continue
         expected_hash, filename = line.split(None, 1)
-        target = dist_dir / filename.strip()
+        filename = filename.strip()
+        if Path(filename).name != filename:
+            raise AssertionError(f"Invalid artifact filename in SHA256SUMS.txt: {filename!r}")
+        if filename in expected_hashes:
+            raise AssertionError(f"Duplicate entry in SHA256SUMS.txt: {filename}")
+        expected_hashes[filename] = expected_hash
+    if not expected_hashes:
+        raise AssertionError("SHA256SUMS.txt must contain at least one artifact checksum")
+    actual_files = {
+        item.name
+        for item in dist_dir.iterdir()
+        if item.is_file() and item.name != "SHA256SUMS.txt"
+    }
+    if set(expected_hashes) != actual_files:
+        missing = sorted(actual_files - set(expected_hashes))
+        extra = sorted(set(expected_hashes) - actual_files)
+        raise AssertionError(
+            "SHA256SUMS.txt does not exactly cover dist artifacts: "
+            f"unlisted={missing}, missing={extra}"
+        )
+    for filename, expected_hash in expected_hashes.items():
+        target = dist_dir / filename
         if not target.is_file():
             raise FileNotFoundError(f"Missing artifact referenced in SHA256SUMS.txt: {target}")
         actual_hash = _sha256(target)
@@ -100,12 +126,48 @@ def verify_checksums(dist_dir: Path) -> None:
     print(f"Verified SHA256SUMS.txt in {dist_dir}")
 
 
-def _read_jsonrpc_id(proc: subprocess.Popen[str], target_id: int) -> dict[str, object]:
-    assert proc.stdout is not None
+class _JsonRpcLineReader:
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stdout is not None
+        self._proc = proc
+        self._lines: queue.Queue[str | None] = queue.Queue()
+
+        def _pump() -> None:
+            try:
+                for line in proc.stdout:  # type: ignore[union-attr]
+                    self._lines.put(line)
+            finally:
+                self._lines.put(None)
+
+        threading.Thread(target=_pump, daemon=True).start()
+
+    def next_line(self, timeout: float) -> tuple[bool, str | None]:
+        try:
+            return True, self._lines.get(timeout=max(0.01, timeout))
+        except queue.Empty:
+            return False, None
+
+
+def _read_jsonrpc_id(
+    proc: subprocess.Popen[str],
+    target_id: int,
+    timeout: float = 15.0,
+    reader: _JsonRpcLineReader | None = None,
+) -> dict[str, object]:
+    line_reader = reader or _JsonRpcLineReader(proc)
+    deadline = time.monotonic() + max(0.01, float(timeout))
     while True:
-        line = proc.stdout.readline()
-        if not line:
-            stderr = proc.stderr.read() if proc.stderr is not None else ""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"Timed out after {timeout:.1f}s waiting for id={target_id}")
+        received, line = line_reader.next_line(remaining)
+        if not received:
+            raise AssertionError(f"Timed out after {timeout:.1f}s waiting for id={target_id}")
+        if line is None:
+            stderr = ""
+            if proc.stderr is not None and proc.poll() is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stderr = proc.stderr.read()
             raise AssertionError(f"Unexpected EOF waiting for id={target_id}; stderr={stderr!r}")
         line = line.strip()
         if not line:
@@ -127,6 +189,7 @@ def _verify_stdio_mcp_handshake(cli_exe: Path, env: dict[str, str]) -> None:
     )
     try:
         assert proc.stdin is not None
+        reader = _JsonRpcLineReader(proc)
         proc.stdin.write(
             json.dumps(
                 {
@@ -143,7 +206,7 @@ def _verify_stdio_mcp_handshake(cli_exe: Path, env: dict[str, str]) -> None:
             + "\n"
         )
         proc.stdin.flush()
-        init_resp = _read_jsonrpc_id(proc, 1)
+        init_resp = _read_jsonrpc_id(proc, 1, timeout=15.0, reader=reader)
         assert "result" in init_resp, f"Invalid initialize response: {init_resp!r}"
 
         proc.stdin.write(
@@ -153,7 +216,7 @@ def _verify_stdio_mcp_handshake(cli_exe: Path, env: dict[str, str]) -> None:
             + "\n"
         )
         proc.stdin.flush()
-        list_resp = _read_jsonrpc_id(proc, 2)
+        list_resp = _read_jsonrpc_id(proc, 2, timeout=15.0, reader=reader)
         result_obj = list_resp.get("result")
         assert isinstance(result_obj, dict), f"Missing tools/list result: {list_resp!r}"
         tools = result_obj.get("tools", [])
@@ -250,7 +313,7 @@ def verify_isolated_wheel_install(dist_dir: Path) -> None:
     if not sdists:
         raise FileNotFoundError(f"No .tar.gz sdist found in {dist_dir}")
     _verify_single_artifact_install(wheels[0], run_handshake=True)
-    _verify_single_artifact_install(sdists[0], run_handshake=False)
+    _verify_single_artifact_install(sdists[0], run_handshake=True)
 
 
 def main(argv: list[str] | None = None) -> int:

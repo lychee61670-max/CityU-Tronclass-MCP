@@ -7,10 +7,11 @@ import contextlib
 import getpass
 import ipaddress
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from . import __version__
 from .auth import KeycloakCasAuth
@@ -18,6 +19,7 @@ from .browser_login import is_ephemeral_env, login_via_browser, maybe_warn_profi
 from .calendar_public import fetch_calendar_index, read_calendar_pdf
 from .clients import SUPPORTED_CLIENTS, connect_client, read_bundled_skill_markdown
 from .diagnostics import check_latest_release, run_doctor
+from .download_links import validate_public_base_url
 from .errors import AppError
 from .http_client import TronClassHttpClient
 from .http_server import HTTP_TOKEN_ENV, build_authenticated_http_app, is_loopback_host
@@ -54,6 +56,35 @@ def _configure_utf8_stdio() -> None:
 
 def _print_json(data: Any, *, file: Any = None) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False), file=file or sys.stdout)
+
+
+def _prompt_stderr(prompt: str) -> str:
+    print(prompt, end="", file=sys.stderr, flush=True)
+    return input()
+
+
+def _write_private_text_atomic(path: Path, text: str) -> None:
+    """Write sensitive CLI output atomically with owner-only 0o600 permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".part", dir=str(path.parent))
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            with contextlib.suppress(OSError):
+                os.fchmod(fh.fileno(), 0o600)
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(fh.fileno())
+        with contextlib.suppress(OSError):
+            os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temp_path.unlink(missing_ok=True)
+        raise
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -242,18 +273,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--yes",
         "-y",
         action="store_true",
-        help="Confirm booking submission after preview (required in non-interactive shells)",
+        help="Confirm booking submission without interactive preview (required in non-interactive shells)",
     )
 
     conn_p = sub.add_parser(
         "connect",
-        help="Generate or apply MCP client configuration (`--apply` supports claude-desktop, cursor, codex)",
+        help=(
+            "Generate or apply MCP client configuration "
+            "(`--apply` supports claude-desktop, claude-code, cursor, codex)"
+        ),
     )
     conn_p.add_argument("client", choices=list(SUPPORTED_CLIENTS))
     conn_p.add_argument(
         "--apply",
         action="store_true",
-        help="Write config file (supported for claude-desktop, cursor, codex)",
+        help="Write config file (supported for claude-desktop, claude-code, cursor, codex)",
     )
 
     lib_p = sub.add_parser("library", help="Query public CityU Macau Library catalog, hours, and notices")
@@ -317,28 +351,38 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if command == "serve":
-            import os
-
             transport = getattr(args, "transport", "stdio")
             explicit_public_url = str(getattr(args, "public_url", "") or "").strip()
             if transport == "streamable-http" and not explicit_public_url:
                 explicit_public_url = os.environ.get("CITYU_TRONCLASS_MCP_PUBLIC_URL", "").strip()
+            validated_public_url = ""
             download_base_url = ""
             allow_local_download_server = True
             if transport == "streamable-http":
+                if not 1 <= int(args.port) <= 65535:
+                    raise AppError(
+                        "invalid_port",
+                        "Streamable HTTP --port 必須介於 1 到 65535。",
+                        hint="請傳入有效埠號，例如 `--port 8765`。",
+                    )
                 allow_local_download_server = False
                 ssl_configured = bool(args.ssl_certfile.strip() and args.ssl_keyfile.strip())
                 loopback_bind = is_loopback_host(args.host)
                 if explicit_public_url:
-                    parsed_pub = urlparse(explicit_public_url)
-                    if not loopback_bind and parsed_pub.scheme.lower() != "https" and not args.insecure_http:
+                    try:
+                        validated_public_url = validate_public_base_url(
+                            explicit_public_url,
+                            allow_insecure_http=args.insecure_http,
+                        )
+                    except AppError as exc:
                         print(
-                            "[cityu-tronclass-mcp] 提示：非本機位址設定了非 HTTPS --public-url，"
-                            "將停用 Agent 一次性下載連結；請改為 HTTPS URL。",
+                            f"[cityu-tronclass-mcp] 提示：已拒絕 --public-url（{exc.code}），"
+                            "不會將其加入 HTTP Host/Origin 白名單，且停用 Agent 一次性下載連結。",
                             file=sys.stderr,
                         )
+                        validated_public_url = ""
                     else:
-                        download_base_url = explicit_public_url.rstrip("/")
+                        download_base_url = validated_public_url
                 elif loopback_bind:
                     url_scheme = "https" if ssl_configured else "http"
                     raw_host = args.host.strip() or "127.0.0.1"
@@ -383,7 +427,7 @@ def main(argv: list[str] | None = None) -> int:
                     has_tls=bool(ssl_cert and ssl_key),
                     trust_proxy=args.trust_proxy,
                     allow_insecure_http=args.insecure_http,
-                    public_url=explicit_public_url,
+                    public_url=validated_public_url,
                     allowed_hosts=[
                         item.strip()
                         for item in args.allowed_hosts.split(",")
@@ -426,11 +470,25 @@ def main(argv: list[str] | None = None) -> int:
                         "建議改用 `cityu-tronclass-mcp login-browser`。",
                         file=sys.stderr,
                     )
-                    confirm = input("仍要嘗試舊版 Keycloak 帳號密碼登入嗎？[y/N]：").strip().lower()
-                    if confirm not in {"y", "yes"}:
-                        print("已取消；請改執行 `cityu-tronclass-mcp login-browser`。")
+                    try:
+                        confirm = _prompt_stderr("仍要嘗試舊版 Keycloak 帳號密碼登入嗎？[y/N]：").strip().lower()
+                    except (EOFError, KeyboardInterrupt):
+                        print("已取消。", file=sys.stderr)
                         return 1
-                username = args.username.strip() or input("學號 / 帳號：").strip()
+                    if confirm not in {"y", "yes"}:
+                        print(
+                            "已取消；請改執行 `cityu-tronclass-mcp login-browser`。",
+                            file=sys.stderr,
+                        )
+                        return 1
+                if args.username.strip():
+                    username = args.username.strip()
+                else:
+                    try:
+                        username = _prompt_stderr("學號 / 帳號：").strip()
+                    except (EOFError, KeyboardInterrupt):
+                        print("已取消。", file=sys.stderr)
+                        return 1
                 password = getpass.getpass("密碼（僅用於本次驗證，不會儲存）：")
                 record = auth.login_with_password(username, password)
             save_preserving_library(vault, record)
@@ -651,15 +709,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
             if args.rooms_cmd == "book":
-                preview = urp_svc.book_seminar_room(
-                    campus=args.campus,
-                    date=args.date,
-                    start_time=args.start,
-                    end_time=args.end,
-                    room_id=args.room,
-                    purpose=args.purpose,
-                    submit=False,
-                )
                 if not args.yes:
                     if not sys.stdin.isatty():
                         raise AppError(
@@ -667,11 +716,26 @@ def main(argv: list[str] | None = None) -> int:
                             "非互動式終端執行 `rooms book` 必須加上 `--yes` 以確認提交預約。",
                             hint="請先核對預約資訊，再附加 `--yes` 執行。",
                         )
+                    preview = urp_svc.book_seminar_room(
+                        campus=args.campus,
+                        date=args.date,
+                        start_time=args.start,
+                        end_time=args.end,
+                        room_id=args.room,
+                        purpose=args.purpose,
+                        submit=False,
+                    )
                     print(
                         json.dumps({"preview": preview}, indent=2, ensure_ascii=False),
                         file=sys.stderr,
                     )
-                    answer = input("確認向 URP 提交上述研討室借用申請嗎？[y/N]：").strip().lower()
+                    try:
+                        answer = _prompt_stderr(
+                            "確認向 URP 提交上述研討室借用申請嗎？[y/N]："
+                        ).strip().lower()
+                    except (EOFError, KeyboardInterrupt):
+                        print("已取消研討室預約提交。", file=sys.stderr)
+                        return 1
                     if answer not in {"y", "yes"}:
                         print("已取消研討室預約提交。", file=sys.stderr)
                         return 1
@@ -683,6 +747,7 @@ def main(argv: list[str] | None = None) -> int:
                         end_time=args.end,
                         room_id=args.room,
                         purpose=args.purpose,
+                        submit=True,
                     )
                 )
                 return 0
@@ -744,8 +809,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "export-session":
-            import os
-
             passphrase = os.environ.get("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "").strip()
             if not passphrase:
                 passphrase = getpass.getpass("設定匯出口令（至少 8 字元）：")
@@ -754,13 +817,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(bundle)
             else:
                 out_file = Path(args.out).expanduser().resolve()
-                out_file.write_text(bundle + "\n", encoding="utf-8")
+                _write_private_text_atomic(out_file, bundle + "\n")
                 _print_json({"ok": True, "output_path": str(out_file)})
             return 0
 
         if command == "import-session":
-            import os
-
             if args.in_path == "-":
                 bundle_text = sys.stdin.read()
                 passphrase = os.environ.get("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "").strip()
@@ -793,12 +854,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     except AppError as exc:
-        err_stream = (
-            sys.stderr
-            if command == "serve" and getattr(args, "transport", "stdio") == "stdio"
-            else sys.stdout
-        )
-        _print_json(exc.to_result(), file=err_stream)
+        _print_json(exc.to_result(), file=sys.stderr)
         return 1
 
     return 0

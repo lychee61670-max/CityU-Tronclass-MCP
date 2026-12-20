@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -58,16 +58,23 @@ def _extract_doc_attachments(raw_html: str, *, base_url: str = REGISTRY_FORMS_UR
         if abs_url in seen:
             continue
         seen.add(abs_url)
-        title = " ".join(link.get_text(" ", strip=True).split()) or Path(parsed.path).name
+        title = " ".join(link.get_text(" ", strip=True).split()) or Path(unquote(parsed.path)).name
         attachments.append({"title": title, "file_type": ext.lstrip("."), "url": abs_url})
     return attachments
 
 
+def _rendered_field(post: dict[str, Any], key: str) -> str:
+    field = post.get(key)
+    if not isinstance(field, dict):
+        return ""
+    return str(field.get("rendered") or "")
+
+
 def parse_registry_post(post: dict[str, Any], *, include_full_content: bool = False) -> dict[str, Any]:
     """Normalize a WordPress REST post from `registry.cityu.edu.mo`."""
-    title_raw = (post.get("title") or {}).get("rendered", "") if isinstance(post.get("title"), dict) else ""
-    excerpt_raw = (post.get("excerpt") or {}).get("rendered", "") if isinstance(post.get("excerpt"), dict) else ""
-    content_raw = (post.get("content") or {}).get("rendered", "") if isinstance(post.get("content"), dict) else ""
+    title_raw = _rendered_field(post, "title")
+    excerpt_raw = _rendered_field(post, "excerpt")
+    content_raw = _rendered_field(post, "content")
     link = str(post.get("link") or "").strip()
 
     item: dict[str, Any] = {
@@ -262,7 +269,8 @@ def parse_registry_forms_html(
         forms = [
             f
             for f in forms
-            if kw in f["title"].lower() or kw in Path(urlparse(f["url"]).path).name.lower()
+            if kw in f["title"].lower()
+            or kw in unquote(Path(urlparse(f["url"]).path).name).lower()
         ]
     return forms
 

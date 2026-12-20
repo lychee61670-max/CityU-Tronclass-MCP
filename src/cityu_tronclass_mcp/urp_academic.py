@@ -11,7 +11,12 @@ from bs4 import BeautifulSoup
 
 from .config import URP_HOST
 from .errors import AppError
-from .privacy import html_to_plain_text, scrub_sensitive_fields
+from .privacy import (
+    STUDENT_UID_TOKEN_RE,
+    html_to_plain_text,
+    sanitize_path_identifiers,
+    scrub_sensitive_fields,
+)
 
 EDURP_BASE_URL = f"https://{URP_HOST}/Edurp.Web"
 EDURP_LOGIN_URL = f"{EDURP_BASE_URL}/api/acade/login/Student"
@@ -60,6 +65,123 @@ def _clean_text(value: Any, *, max_chars: int = 8000) -> str:
     if value is None:
         return ""
     return html_to_plain_text(str(value), max_chars=max_chars)
+
+
+SENSITIVE_TABLE_HEADER_RE = re.compile(
+    r"(?:學號|学号|學生姓名|学生姓名|姓名|學生編號|学生编号|申請人|申请人|"
+    r"student\s*(?:no\.?|id|number|name)|student_id|student_no|"
+    r"e-?mail|email|電郵|电邮|郵箱|邮箱|電話|电话|phone|mobile|"
+    r"身份證|身份证|id\s*card|passport|護照|护照)",
+    re.IGNORECASE,
+)
+LABELED_PII_RE = re.compile(
+    r"(?P<label>學號|学号|學生姓名|学生姓名|姓名|Student\s*(?:No\.?|ID|Number|Name)|Name)"
+    r"\s*[:：]\s*(?P<value>[^\n]+)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_student_text(value: Any) -> str:
+    """Redact inline labeled PII and standalone student-number tokens in table text."""
+    text = "" if value is None else str(value)
+    if not text:
+        return text
+    text = LABELED_PII_RE.sub(lambda m: f"{m.group('label')}：<redacted>", text)
+    return STUDENT_UID_TOKEN_RE.sub("<redacted>", text)
+
+
+def _is_sensitive_table_header(value: Any) -> bool:
+    return bool(SENSITIVE_TABLE_HEADER_RE.search(str(value or "")))
+
+
+def _redact_vertical_pairs(cells: list[str]) -> list[str]:
+    """Redact the value cell that follows a sensitive label in a row."""
+    cleaned = list(cells)
+    for index in range(len(cleaned) - 1):
+        if (
+            _is_sensitive_table_header(cleaned[index])
+            and str(cleaned[index + 1]).strip()
+            and not _is_sensitive_table_header(cleaned[index + 1])
+        ):
+            cleaned[index + 1] = "<redacted>"
+    return cleaned
+
+
+def _looks_like_vertical_pair_row(row: list[str]) -> bool:
+    return (
+        len(row) >= 2
+        and _is_sensitive_table_header(row[0])
+        and str(row[1]).strip() != ""
+        and not _is_sensitive_table_header(row[1])
+    )
+
+
+def sanitize_table_with_headers(
+    headers: list[str],
+    rows: list[list[str]],
+) -> tuple[list[str], list[list[str]]]:
+    """Mask sensitive columns (student ID/name) and student identifiers in table output."""
+    vertical_table = any(_looks_like_vertical_pair_row(row) for row in rows) or (
+        not rows and _looks_like_vertical_pair_row(headers)
+    )
+    clean_headers = [sanitize_student_text(header) for header in headers]
+    if vertical_table:
+        clean_headers = _redact_vertical_pairs(clean_headers)
+    sensitive_cols = (
+        set()
+        if vertical_table
+        else {
+            index
+            for index, header in enumerate(headers)
+            if _is_sensitive_table_header(header)
+        }
+    )
+    clean_rows: list[list[str]] = []
+    for row in rows:
+        sanitized_row = [sanitize_student_text(cell) for cell in row]
+        if vertical_table:
+            sanitized_row = _redact_vertical_pairs(sanitized_row)
+        clean_row: list[str] = []
+        for index, cell in enumerate(sanitized_row):
+            if index in sensitive_cols:
+                clean_row.append("<redacted>" if str(cell).strip() else cell)
+            else:
+                clean_row.append(cell)
+        clean_rows.append(clean_row)
+    return clean_headers, clean_rows
+
+
+def sanitize_table_rows(rows: list[list[str]]) -> list[list[str]]:
+    """Mask sensitive columns/labels in a table whose first row is its header row."""
+    if not rows:
+        return []
+    vertical_rows = sum(1 for row in rows if _looks_like_vertical_pair_row(row))
+    vertical_table = vertical_rows >= 2 or (
+        len(rows) == 1 and vertical_rows == 1
+    )
+    first = rows[0]
+    sensitive_cols = (
+        set()
+        if vertical_table
+        else {
+            index
+            for index, header in enumerate(first)
+            if _is_sensitive_table_header(header)
+        }
+    )
+    cleaned_rows: list[list[str]] = []
+    for row_index, row in enumerate(rows):
+        sanitized_row = [sanitize_student_text(cell) for cell in row]
+        if vertical_table:
+            sanitized_row = _redact_vertical_pairs(sanitized_row)
+        clean_row: list[str] = []
+        for index, cell in enumerate(sanitized_row):
+            if index in sensitive_cols and row_index > 0:
+                clean_row.append("<redacted>" if str(cell).strip() else cell)
+            else:
+                clean_row.append(cell)
+        cleaned_rows.append(clean_row)
+    return cleaned_rows
 
 
 def format_semester_code(value: Any) -> str:
@@ -179,18 +301,19 @@ def parse_thesis_plan_html(html: str) -> dict[str, Any]:
             rows = table.find_all("tr")
             if not rows:
                 continue
-            headers = [
+            raw_headers = [
                 _clean_text(cell.get_text(" ", strip=True), max_chars=100)
                 for cell in rows[0].find_all(["th", "td"])
             ]
-            body_rows: list[list[str]] = []
+            raw_rows: list[list[str]] = []
             for row in rows[1:101]:
                 cells = [
                     _clean_text(cell.get_text(" ", strip=True), max_chars=300)
                     for cell in row.find_all(["th", "td"])
                 ]
                 if any(cells):
-                    body_rows.append(cells)
+                    raw_rows.append(cells)
+            headers, body_rows = sanitize_table_with_headers(raw_headers, raw_rows)
             if headers or body_rows:
                 tables.append({"headers": headers, "rows": body_rows})
 
@@ -203,13 +326,16 @@ def parse_thesis_plan_html(html: str) -> dict[str, Any]:
         if any(part in href for part in ("SetLanguage", "Manual", "Manual_MCU")):
             continue
         parsed = urlparse(href)
-        path = parsed.path if parsed.netloc else href.split("?", 1)[0]
+        path = parsed.path if parsed.netloc else href.split("?", 1)[0].split("#", 1)[0]
+        path = sanitize_path_identifiers(path)
         if path in seen_links:
             continue
         seen_links.add(path)
         links.append(
             {
-                "text": _clean_text(link.get_text(" ", strip=True), max_chars=120),
+                "text": sanitize_student_text(
+                    _clean_text(link.get_text(" ", strip=True), max_chars=120)
+                ),
                 "path": path,
             }
         )
@@ -428,8 +554,49 @@ def parse_survey_plans(payload: Any) -> list[dict[str, Any]]:
     if payload is None:
         return []
     if isinstance(payload, dict):
-        if any(key in payload for key in ("items", "plans", "data")):
-            items = payload.get("items") or payload.get("plans") or payload.get("data") or []
+        error_present = bool(payload.get("error"))
+        success_flag = payload.get("success", payload.get("ok"))
+        if success_flag is False or (
+            isinstance(success_flag, str)
+            and success_flag.strip().lower() in {"false", "0", "no", "n"}
+        ):
+            error_present = True
+        for key in ("code", "status", "statusCode", "httpStatus"):
+            if key not in payload:
+                continue
+            value = payload.get(key)
+            if isinstance(value, bool):
+                if value is False:
+                    error_present = True
+                continue
+            if isinstance(value, (int, float)):
+                if not (value == 0 or 200 <= value < 300):
+                    error_present = True
+                continue
+            if isinstance(value, str):
+                lowered = value.strip().lower()
+                if lowered in {"ok", "success", "succeeded", "true"}:
+                    continue
+                if lowered.lstrip("-").isdigit():
+                    numeric = int(lowered)
+                    if not (numeric == 0 or 200 <= numeric < 300):
+                        error_present = True
+                elif lowered:
+                    error_present = True
+        if error_present:
+            raise AppError("urp_parse_error", "URP 問卷端點回傳錯誤資料，無法確認問卷狀態。")
+        list_value = next(
+            (
+                payload.get(key)
+                for key in ("items", "plans", "data")
+                if isinstance(payload.get(key), list)
+            ),
+            None,
+        )
+        if list_value is not None:
+            items = list_value
+        elif any(key in payload for key in ("items", "plans", "data")):
+            raise AppError("urp_parse_error", "URP 問卷端點回傳格式異常，無法確認問卷狀態。")
         elif any(key in payload for key in ("error", "message", "detail", "status", "code")):
             raise AppError("urp_parse_error", "URP 問卷端點回傳錯誤資料，無法確認問卷狀態。")
         else:

@@ -59,6 +59,7 @@ class ConfirmationStore:
         token = secrets.token_urlsafe(32)
         digest = _token_digest(token)
         expires = now + self.ttl_seconds
+        fp = _fingerprint(action, payload)
         precheck_fp = (
             _fingerprint(action, precheck_payload)
             if precheck_payload is not None
@@ -66,16 +67,25 @@ class ConfirmationStore:
         )
         with self._lock:
             self._prune_locked(now)
-            if len(self._tokens) >= self.max_pending:
+            # Repeating the exact same preview refreshes its slot instead of
+            # exhausting the per-action quota with duplicate tokens.
+            for existing_digest, stored in list(self._tokens.items()):
+                stored_action, _stored_precheck, stored_fp, _expires = stored
+                if stored_action == action and secrets.compare_digest(stored_fp, fp):
+                    self._tokens.pop(existing_digest, None)
+            action_pending = sum(
+                1 for stored in self._tokens.values() if stored[0] == action
+            )
+            if action_pending >= self.max_pending:
                 raise AppError(
                     "confirmation_limit_exceeded",
-                    "待確認的操作預覽過多，請完成確認或稍候過期後再試。",
-                    hint="請先完成目前待確認的操作，或等待既有預覽令牌過期後再重試。",
+                    "此類操作待確認的預覽過多，請完成確認或稍候過期後再試。",
+                    hint="請先完成目前同類型的待確認操作，或等待既有預覽令牌過期後再重試。",
                 )
             self._tokens[digest] = (
                 action,
                 precheck_fp,
-                _fingerprint(action, payload),
+                fp,
                 expires,
             )
         return {
@@ -138,19 +148,22 @@ class ConfirmationStore:
         now = self._clock()
         with self._lock:
             self._prune_locked(now)
-            stored = self._tokens.pop(digest, None)
-        if stored is None:
-            raise AppError(
-                "confirmation_invalid",
-                "確認令牌無效、已使用或已過期。",
-                hint="請重新呼叫對應的 preview 工具並取得新的 confirmation_token。",
-            )
-        stored_action, _stored_precheck, stored_fp, _expires = stored
-        if not secrets.compare_digest(stored_action, action) or not secrets.compare_digest(
-            stored_fp, _fingerprint(action, payload)
-        ):
-            raise AppError(
-                "confirmation_mismatch",
-                "確認令牌與本次提交的參數或登入狀態不一致。",
-                hint="請使用與預覽對應的參數，或重新預覽後再確認。",
-            )
+            stored = self._tokens.get(digest)
+            if stored is None:
+                raise AppError(
+                    "confirmation_invalid",
+                    "確認令牌無效、已使用或已過期。",
+                    hint="請重新呼叫對應的 preview 工具並取得新的 confirmation_token。",
+                )
+            stored_action, _stored_precheck, stored_fp, _expires = stored
+            if not secrets.compare_digest(stored_action, action) or not secrets.compare_digest(
+                stored_fp, _fingerprint(action, payload)
+            ):
+                raise AppError(
+                    "confirmation_mismatch",
+                    "確認令牌與本次提交的參數或登入狀態不一致。",
+                    hint="請使用與預覽對應的參數，或重新預覽後再確認。",
+                )
+            # Only consume the token after every binding check succeeds; a
+            # mismatched attempt must not destroy a still-valid confirmation.
+            self._tokens.pop(digest, None)

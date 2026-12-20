@@ -222,9 +222,10 @@ def _cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *,
     # websocket-client falls back to HTTP_PROXY even when http_proxy_host=None.
     # Pass a pre-connected loopback socket so CDP traffic can never be routed
     # through an environment proxy.
-    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    sock = None
     ws = None
     try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
         ws = websocket.create_connection(
             ws_url,
             timeout=timeout,
@@ -235,14 +236,27 @@ def _cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *,
         ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
         while True:
             raw = ws.recv()
-            payload = json.loads(raw)
+            if not raw:
+                raise AppError("cdp_error", "瀏覽器偵錯通道回傳空訊息。")
+            try:
+                payload = json.loads(raw)
+            except (TypeError, ValueError) as exc:
+                raise AppError("cdp_error", "瀏覽器偵錯通道回傳無法解析的訊息。") from exc
+            if not isinstance(payload, dict):
+                raise AppError("cdp_error", "瀏覽器偵錯通道回傳格式無效。")
             if payload.get("id") == msg_id:
                 return payload
+    except AppError:
+        raise
+    except (websocket.WebSocketException, OSError, ValueError, TypeError) as exc:
+        raise AppError("cdp_error", "瀏覽器偵錯通道通訊失敗。") from exc
     finally:
         if ws is not None:
-            ws.close()
+            with contextlib.suppress(Exception):
+                ws.close()
         elif sock is not None:
-            sock.close()
+            with contextlib.suppress(OSError):
+                sock.close()
 
 
 def _cdp_get_cookies(ws_url: str) -> list[dict[str, Any]]:
@@ -337,25 +351,53 @@ def _is_allowed_cdp_tab_url(url: str) -> bool:
     return _is_expected_auth_or_app_page(cleaned)
 
 
+def _validate_cdp_pages(pages: list[dict[str, Any]]) -> None:
+    """Reject every page outside the CDP whitelist before reading browser state."""
+    for page in pages:
+        url = str(page.get("url") or "")
+        if not _is_allowed_cdp_tab_url(url):
+            host = urlparse(url).hostname or url
+            raise AppError(
+                "unexpected_browser_target",
+                f"偵測到登入瀏覽器開啟非預期頁面（{host}），為保護會話已中止。",
+            )
+
+
 def _terminate_browser_tree(proc: subprocess.Popen[bytes] | None) -> None:
-    if proc is None or proc.poll() is not None:
+    if proc is None:
         return
     if sys.platform == "win32":
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                check=False,
-                capture_output=True,
-                timeout=8,
-            )
-    else:
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    check=False,
+                    capture_output=True,
+                    timeout=8,
+                )
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=3)
+        return
+
+    pgid = proc.pid
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    if proc.poll() is None:
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=3)
-        if proc.poll() is None and hasattr(signal, "SIGKILL"):
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    group_alive = False
+    try:
+        os.killpg(pgid, 0)
+        group_alive = True
+    except (ProcessLookupError, PermissionError, OSError):
+        group_alive = False
+    if (proc.poll() is None or group_alive) and hasattr(signal, "SIGKILL"):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, signal.SIGKILL)
+        if proc.poll() is None:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=2)
     if proc.poll() is None:
@@ -403,6 +445,55 @@ def _prepare_browser_profile(
     return profile_dir, False
 
 
+def _account_identifier_from_user_payload(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    preferred_keys = (
+        "userno",
+        "username",
+        "userid",
+        "loginname",
+        "studentid",
+        "studentno",
+        "studentnumber",
+        "account",
+        "login",
+    )
+    container_keys = {
+        "user",
+        "data",
+        "profile",
+        "account",
+        "result",
+        "me",
+        "student",
+        "identity",
+        "info",
+        "attributes",
+        "claims",
+    }
+    found: dict[str, list[str]] = {}
+
+    def _collect(node: Any, depth: int) -> None:
+        if depth > 5 or not isinstance(node, dict):
+            return
+        for raw_key, value in node.items():
+            normalized = "".join(ch for ch in str(raw_key).strip().lower() if ch.isalnum())
+            if normalized in preferred_keys and not isinstance(value, (bool, dict, list, tuple, set)):
+                text = str(value).strip()
+                if text:
+                    found.setdefault(normalized, []).append(text)
+            if isinstance(value, dict) and normalized in container_keys:
+                _collect(value, depth + 1)
+
+    _collect(payload, 0)
+    for key in preferred_keys:
+        for value in found.get(key, []):
+            if len(value) <= 128 and not any(ch.isspace() for ch in value):
+                return value
+    return ""
+
+
 def _verify_and_find_timetable_url(
     cookies: list[StoredCookie],
 ) -> tuple[str, str | None, str]:
@@ -429,47 +520,66 @@ def _verify_and_find_timetable_url(
         account_key = ""
         timetable_url: str | None = None
         with contextlib.suppress(Exception):
-            idx = client.get(f"{BASE_URL}/user/index", headers={"Accept": "text/html"})
-            if idx.status_code == 200:
-                m = LOAD_APPS_UID_RE.search(idx.text)
-                if m:
-                    uid = m.group(1).strip()
-                    account_hint = mask_account(uid)
-                    account_key = account_key_from_identifier(uid)
-                    perms = client.get(f"https://{TRONCLASS_HOST}:8082/api/users/{uid}/permissions")
-                    if perms.status_code == 200:
-                        data = perms.json()
-                        groups = (
-                            data
-                            if isinstance(data, list)
-                            else next((v for v in data.values() if isinstance(v, list)), [])
-                        )
-                        for grp in groups if isinstance(groups, list) else []:
-                            if not isinstance(grp, dict):
+            uid = ""
+            try:
+                idx = client.get(f"{BASE_URL}/user/index", headers={"Accept": "text/html"})
+                if idx.status_code == 200:
+                    m = LOAD_APPS_UID_RE.search(idx.text)
+                    if m:
+                        uid = m.group(1).strip()
+            except Exception:
+                uid = ""
+            if not uid:
+                try:
+                    user_resp = client.get(
+                        f"{BASE_URL}/api/user",
+                        headers={"Accept": "application/json"},
+                    )
+                    if user_resp.status_code == 200:
+                        try:
+                            user_payload = user_resp.json()
+                        except ValueError:
+                            user_payload = None
+                        uid = _account_identifier_from_user_payload(user_payload)
+                except Exception:
+                    uid = ""
+            if uid:
+                account_hint = mask_account(uid)
+                account_key = account_key_from_identifier(uid)
+                perms = client.get(f"https://{TRONCLASS_HOST}:8082/api/users/{uid}/permissions")
+                if perms.status_code == 200:
+                    data = perms.json()
+                    groups = (
+                        data
+                        if isinstance(data, list)
+                        else next((v for v in data.values() if isinstance(v, list)), [])
+                    )
+                    for grp in groups if isinstance(groups, list) else []:
+                        if not isinstance(grp, dict):
+                            continue
+                        for app in grp.get("applications") or grp.get("apps") or []:
+                            if not isinstance(app, dict):
                                 continue
-                            for app in grp.get("applications") or grp.get("apps") or []:
-                                if not isinstance(app, dict):
-                                    continue
-                                labels = " ".join(
-                                    str(app.get(k) or "") for k in ("traditional_name", "name", "english_name")
-                                ).lower()
-                                if "課表" in labels or "timetable" in labels:
-                                    raw_url = str(app.get("url") or "").strip()
+                            labels = " ".join(
+                                str(app.get(k) or "") for k in ("traditional_name", "name", "english_name")
+                            ).lower()
+                            if "課表" in labels or "timetable" in labels:
+                                raw_url = str(app.get("url") or "").strip()
+                                if raw_url:
+                                    try:
+                                        ensure_allowed_url(
+                                            raw_url,
+                                            allowed_hosts=ALLOWED_AUTH_HOSTS,
+                                            allow_8082_for_tronclass=True,
+                                            error_code="disallowed_timetable_url",
+                                        )
+                                    except AppError:
+                                        raw_url = ""
                                     if raw_url:
-                                        try:
-                                            ensure_allowed_url(
-                                                raw_url,
-                                                allowed_hosts=ALLOWED_AUTH_HOSTS,
-                                                allow_8082_for_tronclass=True,
-                                                error_code="disallowed_timetable_url",
-                                            )
-                                        except AppError:
-                                            raw_url = ""
-                                        if raw_url:
-                                            timetable_url = raw_url
-                                            break
-                            if timetable_url:
-                                break
+                                        timetable_url = raw_url
+                                        break
+                        if timetable_url:
+                            break
 
         return account_hint, timetable_url, account_key
 
@@ -481,11 +591,16 @@ def login_via_browser(
     include_urp_sso: bool = True,
     ephemeral: bool | None = None,
     paths: AppPaths | None = None,
+    vault: SessionVault | None = None,
 ) -> SessionRecord:
     """Launch local Edge/Chrome using a persistent (default) or ephemeral SSO profile."""
     browser = find_system_browser(browser_path)
     port = _pick_free_port()
-    profile_dir, cleanup_profile = _prepare_browser_profile(ephemeral=ephemeral, paths=paths)
+    resolved_paths = paths or (vault.paths if vault is not None else resolve_paths())
+    profile_dir, cleanup_profile = _prepare_browser_profile(
+        ephemeral=ephemeral,
+        paths=resolved_paths,
+    )
     proc: subprocess.Popen[bytes] | None = None
     target_ws = ""
     lock_context = (
@@ -525,15 +640,10 @@ def login_via_browser(
                 except (httpx.HTTPError, ValueError):
                     pages = []
 
+                _validate_cdp_pages(pages)
                 for page in pages:
                     url = str(page.get("url") or "")
                     ws_url = str(page.get("webSocketDebuggerUrl") or "")
-                    if not _is_allowed_cdp_tab_url(url):
-                        host = urlparse(url).hostname or url
-                        raise AppError(
-                            "unexpected_browser_target",
-                            f"偵測到登入瀏覽器開啟非預期頁面（{host}），為保護會話已中止。",
-                        )
                     if _is_expected_auth_or_app_page(url):
                         saw_expected_tab = True
                     if saw_expected_tab and url.startswith(f"{BASE_URL}/user/") and ws_url:
@@ -546,6 +656,12 @@ def login_via_browser(
             if not target_ws:
                 raise AppError("login_timeout", "等候微軟統一認證登入逾時，請重試。")
 
+            try:
+                latest_pages = _list_cdp_pages(port)
+            except (httpx.HTTPError, ValueError):
+                pass
+            else:
+                _validate_cdp_pages(latest_pages)
             raw_cookies = _cdp_get_cookies(target_ws)
             cookies = filter_allowed_cdp_cookies(raw_cookies)
             if not cookies:
@@ -563,7 +679,11 @@ def login_via_browser(
                         urp_deadline = time.monotonic() + 15.0
                         reached_urp = False
                         while time.monotonic() < urp_deadline:
-                            pages = _list_cdp_pages(port)
+                            try:
+                                pages = _list_cdp_pages(port)
+                            except (httpx.HTTPError, ValueError):
+                                pages = []
+                            _validate_cdp_pages(pages)
                             if any(
                                 (urlparse(str(p.get("url") or "")).hostname or "").lower() == URP_HOST
                                 for p in pages
@@ -572,6 +692,12 @@ def login_via_browser(
                                 time.sleep(1.0)
                                 break
                             time.sleep(0.6)
+                        try:
+                            latest_pages = _list_cdp_pages(port)
+                        except (httpx.HTTPError, ValueError):
+                            pass
+                        else:
+                            _validate_cdp_pages(latest_pages)
                         refreshed = filter_allowed_cdp_cookies(_cdp_get_cookies(target_ws))
                         if refreshed:
                             cookies = refreshed
@@ -583,9 +709,12 @@ def login_via_browser(
                                 if not reached_urp
                                 else "已跳轉至 URP 頁面但未捕獲到 urp.cityu.edu.mo 會話 Cookie。"
                             )
+                    except AppError:
+                        raise
                     except Exception as exc:
                         urp_warning = f"URP SSO 預熱過程發生異常（{type(exc).__name__}），課表／成績工具可能需要重新登入。"
 
+            lineage_id = new_login_lineage_id()
             return SessionRecord(
                 cookies=cookies,
                 auth_method="browser_sso",
@@ -593,7 +722,8 @@ def login_via_browser(
                 account_key=account_key,
                 base_url=BASE_URL,
                 urp_warning=urp_warning,
-                login_lineage_id=new_login_lineage_id(),
+                login_lineage_id=lineage_id,
+                tronclass_lineage_id=lineage_id,
             )
         finally:
             if target_ws:

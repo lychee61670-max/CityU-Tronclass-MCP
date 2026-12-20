@@ -7,7 +7,7 @@ import re
 import sys
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -25,24 +25,52 @@ from .http_client import ensure_allowed_url
 from .ics_export import get_allowed_export_roots
 from .vault import SessionVault
 
-SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?")
+SEMVER_RE = re.compile(
+    r"\A[vV]?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
+    r"(?:"
+    r"(?:[-_.]?(?P<pep_label>alpha|beta|preview|pre|rc|post|dev|a|b|c)[-_.]?(?P<pep_n>\d*))"
+    r"|-(?P<pre_text>[0-9A-Za-z.-]+)"
+    r")?"
+    r"(?:\+[0-9A-Za-z.-]+)?\Z",
+    re.IGNORECASE,
+)
+_PEP_PRERELEASE_RANK = {
+    "dev": "0dev",
+    "a": "1a",
+    "alpha": "1a",
+    "b": "2b",
+    "beta": "2b",
+    "c": "3c",
+    "rc": "3c",
+    "pre": "3c",
+    "preview": "3c",
+}
 
 
 def parse_semver(version: str) -> tuple[int, int, int]:
     """Parse a semantic version string such as `v0.4.0` or `0.4.0` into a 3-tuple."""
-    match = SEMVER_RE.search(version.strip())
+    match = SEMVER_RE.fullmatch(version.strip())
     if not match:
         return (0, 0, 0)
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    return (int(match.group("major")), int(match.group("minor")), int(match.group("patch")))
 
 
 def _semver_sort_key(version: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
     """Return a SemVer 2.0 comparison key where final releases sort above pre-releases."""
-    match = SEMVER_RE.search(version.strip())
+    match = SEMVER_RE.fullmatch(version.strip())
     if not match:
         return (0, 0, 0, 0, ())
-    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
-    prerelease = match.group(4)
+    major = int(match.group("major"))
+    minor = int(match.group("minor"))
+    patch = int(match.group("patch"))
+    pep_label = (match.group("pep_label") or "").lower()
+    if pep_label:
+        number = int(match.group("pep_n") or 0)
+        if pep_label == "post":
+            return (major, minor, patch, 1, ((1, "post"), (0, number)))
+        rank = _PEP_PRERELEASE_RANK.get(pep_label, pep_label)
+        return (major, minor, patch, 0, ((1, rank), (0, number)))
+    prerelease = match.group("pre_text")
     if not prerelease:
         return (major, minor, patch, 1, ())
     parts: list[tuple[int, int | str]] = []
@@ -76,9 +104,15 @@ def run_doctor(vault: SessionVault | None = None) -> dict[str, Any]:
     client_configs: dict[str, dict[str, Any]] = {}
     for client_name in sorted(AUTO_APPLY_CLIENTS):
         cfg_path = _client_config_path(client_name)
+        exists = False
+        if cfg_path:
+            try:
+                exists = cfg_path.exists()
+            except OSError:
+                exists = False
         client_configs[client_name] = {
             "path": str(cfg_path) if cfg_path else None,
-            "exists": bool(cfg_path and cfg_path.exists()),
+            "exists": exists,
         }
 
     return {
@@ -171,9 +205,19 @@ def check_latest_release(
     tag = str(data.get("tag_name") or "").strip()
     if not tag:
         raise AppError("unexpected_upstream_schema", "GitHub Releases API 缺少 tag_name。")
-    latest_ver = tag.lstrip("vV")
+    latest_ver = re.sub(r"^[vV](?=\d)", "", tag)
     update_available = _semver_sort_key(latest_ver) > _semver_sort_key(current_version)
-    release_url = str(data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases")
+    default_release_url = f"https://github.com/{GITHUB_REPO}/releases"
+    raw_release_url = str(data.get("html_url") or "").strip()
+    parsed_release_url = urlparse(raw_release_url)
+    if (
+        raw_release_url.startswith("https://github.com/")
+        and parsed_release_url.scheme == "https"
+        and (parsed_release_url.hostname or "").lower() == "github.com"
+    ):
+        release_url = raw_release_url
+    else:
+        release_url = default_release_url
     return {
         "ok": True,
         "checked_at": datetime.now(UTC).isoformat(),

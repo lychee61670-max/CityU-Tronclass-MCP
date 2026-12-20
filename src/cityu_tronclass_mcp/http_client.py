@@ -6,6 +6,7 @@ import contextlib
 import math
 import os
 import random
+import re
 import tempfile
 import threading
 import time
@@ -24,6 +25,8 @@ from .config import (
     DEFAULT_TRONCLASS_RPM,
     DEFAULT_USER_AGENT,
     IDENTITY_HOST,
+    LIBRARY_CAS_HOST,
+    PRIMO_HOST,
     TRONCLASS_HOST,
     TRONCLASS_RPM_ENV,
     URP_HOST,
@@ -36,6 +39,36 @@ from .vault import SessionRecord, SessionVault, StoredCookie
 
 def _default_sleep(delay: float) -> None:
     time.sleep(delay)
+
+
+def _is_library_cookie_domain(domain: str) -> bool:
+    return domain.lstrip(".").lower() == PRIMO_HOST
+
+
+def _effective_lineage_for_subsystem(record: SessionRecord, subsystem: str) -> str:
+    """Select the lineage relevant to one login subsystem, with legacy fallback."""
+    if subsystem == "library":
+        return (record.library_lineage_id or "").strip() or (record.login_lineage_id or "").strip()
+    return (record.tronclass_lineage_id or "").strip() or (record.login_lineage_id or "").strip()
+
+
+def _lineage_matches_for_domains(
+    record: SessionRecord,
+    latest: SessionRecord,
+    domains: Iterable[str],
+) -> bool:
+    """Only require lineage equality for subsystems touched by this cookie batch."""
+    subsystems = {
+        "library" if _is_library_cookie_domain(domain) else "tronclass"
+        for domain in domains
+        if domain
+    }
+    for subsystem in subsystems:
+        if _effective_lineage_for_subsystem(record, subsystem) != _effective_lineage_for_subsystem(
+            latest, subsystem
+        ):
+            return False
+    return True
 
 
 class RateLimiter:
@@ -201,8 +234,7 @@ def is_login_redirect_url(url: str) -> bool:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     if (
-        host == IDENTITY_HOST
-        or host == "login.microsoftonline.com"
+        host in {IDENTITY_HOST, LIBRARY_CAS_HOST, "login.microsoftonline.com"}
         or host.endswith(".microsoftonline.com")
         or host.endswith(".msauth.net")
     ):
@@ -359,22 +391,22 @@ def ensure_allowed_url(
     error_code: str = "disallowed_host",
 ) -> None:
     """Verify URL uses HTTPS and targets only allowlisted hosts and ports."""
-    parsed = urlparse(url)
-    if parsed.username or parsed.password:
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError as exc:
+        raise AppError(
+            error_code,
+            "URL 格式或埠號無效。",
+            hint="僅允許連線至已授權的澳門城市大學網域，且 URL 不可包含 userinfo 或非法埠號。",
+        ) from exc
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         raise AppError(
             error_code,
             "拒絕包含帳號或密碼資訊的 URL。",
             hint="僅允許連線至已授權的澳門城市大學網域，且 URL 不可包含 userinfo。",
         )
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise AppError(
-            error_code,
-            f"URL 埠號無效：{url}",
-            hint="僅允許使用 443 埠（TronClass 應用中心另允許 8082）。",
-        ) from exc
-    host = (parsed.hostname or "").lower()
     allowed = {h.lower() for h in allowed_hosts}
     valid_port = port in (None, 443) or (allow_8082_for_tronclass and host == TRONCLASS_HOST and port == 8082)
     if parsed.scheme != "https" or host not in allowed or not valid_port:
@@ -383,6 +415,39 @@ def ensure_allowed_url(
             f"拒絕向未授權網域發起請求：{host or url}",
             hint="僅允許連線至已授權的澳門城市大學網域。",
         )
+
+
+def _looks_like_login_html(head: bytes) -> bool:
+    """Best-effort detection of an HTML login interstitial returned with HTTP 200."""
+    lowered = head.lower()
+    if not any(marker in lowered for marker in (b"<html", b"<!doctype html", b"<form", b"<title")):
+        return False
+    if re.search(rb"""(?:type|name|id)\s*=\s*["']?password\b""", lowered):
+        return True
+    if any(
+        marker in lowered
+        for marker in (
+            b"login.microsoftonline.com",
+            b"/cas/login",
+            b"/auth/login",
+            b"/user/login",
+            b"name=\"username\"",
+            b"name='username'",
+            b"id=\"username\"",
+            b"id='username'",
+        )
+    ):
+        return True
+    return any(
+        marker in lowered or marker in head
+        for marker in (
+            b"login",
+            b"sign in",
+            b"sign-in",
+            "登入".encode(),
+            "登录".encode(),
+        )
+    )
 
 
 def stream_download_verified(
@@ -399,6 +464,7 @@ def stream_download_verified(
     host_error_code: str = "disallowed_host",
     size_error_code: str = "file_too_large",
     fetch_error_code: str = "download_failed",
+    expect_pdf: bool | None = None,
 ) -> tuple[Path, dict[str, str], str]:
     """Stream a file to disk safely, checking every redirect hop and aborting on size overflow."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -424,6 +490,12 @@ def stream_download_verified(
 
     with httpx.Client(**client_kwargs) as client:
         for _ in range(max_hops):
+            if is_login_redirect_url(current_url):
+                raise AppError(
+                    "not_authenticated",
+                    "下載會話已失效並被重導向至登入頁。",
+                    hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                )
             ensure_allowed_url(
                 current_url,
                 allowed_hosts=allowed_hosts,
@@ -441,6 +513,12 @@ def stream_download_verified(
                         if not location:
                             raise AppError(fetch_error_code, "下載重導向缺少目標位址。")
                         current_url = urljoin(current_url, location)
+                        if is_login_redirect_url(current_url):
+                            raise AppError(
+                                "not_authenticated",
+                                "下載會話已失效並被重導向至登入頁。",
+                                hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                            )
                         ensure_allowed_url(
                             current_url,
                             allowed_hosts=allowed_hosts,
@@ -456,7 +534,36 @@ def stream_download_verified(
                     if content_len and content_len.isdigit() and int(content_len) > max_bytes:
                         raise AppError(size_error_code, f"檔案大小超過 {max_bytes // (1024 * 1024)} MB 上限。")
 
+                    headers_lower = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+                    content_type = headers_lower.get("content-type", "").lower()
+                    final_url = str(resp.url)
+                    if is_login_redirect_url(final_url):
+                        raise AppError(
+                            "not_authenticated",
+                            "下載會話已失效：伺服器回傳登入頁面而非檔案。",
+                            hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                        )
+                    require_pdf = (
+                        expect_pdf
+                        if expect_pdf is not None
+                        else (
+                            dest_path.suffix.lower() == ".pdf"
+                            or urlparse(final_url).path.lower().endswith(".pdf")
+                            or urlparse(current_url).path.lower().endswith(".pdf")
+                            or "application/pdf" in content_type
+                        )
+                    )
+                    if require_pdf and "text/html" in content_type:
+                        raise AppError(
+                            "not_authenticated",
+                            "下載會話已失效：伺服器回傳 HTML 登入頁面而非 PDF。",
+                            hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                        )
+
                     total = 0
+                    head = bytearray()
+                    pdf_magic_checked = False
+                    html_checked = False
                     with part_path.open("wb") as fh:
                         for chunk in resp.iter_bytes(chunk_size=65536):
                             if not chunk:
@@ -467,10 +574,51 @@ def stream_download_verified(
                                     size_error_code,
                                     f"檔案大小超過 {max_bytes // (1024 * 1024)} MB 上限。",
                                 )
+                            if len(head) < 8192:
+                                head.extend(chunk[: 8192 - len(head)])
+                            if require_pdf and not pdf_magic_checked and len(head) >= 5:
+                                stripped = bytes(head).lstrip(b"\xef\xbb\xbf \t\r\n")
+                                if not stripped.startswith(b"%PDF-"):
+                                    if stripped.startswith(b"<") or _looks_like_login_html(bytes(head)):
+                                        raise AppError(
+                                            "not_authenticated",
+                                            "下載會話已失效：伺服器回傳 HTML 登入頁面而非 PDF。",
+                                            hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                                        )
+                                    raise AppError(
+                                        fetch_error_code,
+                                        "下載內容不是有效的 PDF 檔案（缺少 %PDF- 標頭）。",
+                                    )
+                                pdf_magic_checked = True
+                            if not require_pdf and not html_checked and len(head) >= 8192:
+                                if _looks_like_login_html(bytes(head)):
+                                    raise AppError(
+                                        "not_authenticated",
+                                        "下載會話已失效：伺服器回傳登入頁面而非檔案。",
+                                        hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                                    )
+                                html_checked = True
                             fh.write(chunk)
-
-                    headers_lower = {str(k).lower(): str(v) for k, v in resp.headers.items()}
-                    final_url = str(resp.url)
+                    head_bytes = bytes(head)
+                    if require_pdf and not pdf_magic_checked:
+                        stripped = head_bytes.lstrip(b"\xef\xbb\xbf \t\r\n")
+                        if not stripped.startswith(b"%PDF-"):
+                            if stripped.startswith(b"<") or _looks_like_login_html(head_bytes):
+                                raise AppError(
+                                    "not_authenticated",
+                                    "下載會話已失效：伺服器回傳 HTML 登入頁面而非 PDF。",
+                                    hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                                )
+                            raise AppError(
+                                fetch_error_code,
+                                "下載內容不是有效的 PDF 檔案（缺少 %PDF- 標頭）。",
+                            )
+                    if not require_pdf and not html_checked and _looks_like_login_html(head_bytes):
+                        raise AppError(
+                            "not_authenticated",
+                            "下載會話已失效：伺服器回傳登入頁面而非檔案。",
+                            hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                        )
 
                 os.replace(part_path, dest_path)
                 return dest_path, headers_lower, final_url
@@ -533,12 +681,21 @@ def persist_cookie_jar_updates(
             path=cookie.path or "/",
             expires=cookie.expires,
         )
+    changed_domains: set[str] = {key[1] for key in removed_keys}
+    for key, updated in jar_map.items():
+        baseline = initial_map.get(key)
+        if (
+            baseline is None
+            or baseline.value != updated.value
+            or baseline.expires != updated.expires
+        ):
+            changed_domains.add(key[1])
 
     def _merge(latest: SessionRecord) -> SessionRecord | None:
         if (
             latest.saved_at != record.saved_at
             or latest.auth_method != record.auth_method
-            or latest.login_lineage_id != record.login_lineage_id
+            or not _lineage_matches_for_domains(record, latest, changed_domains)
         ):
             return None
         merged: dict[tuple[str, str, str], StoredCookie] = {}
@@ -695,8 +852,15 @@ class TronClassHttpClient:
         if path == "/api/my-semesters":
             return _not_authenticated_error("HTTP 403")
         with contextlib.suppress(httpx.HTTPError):
-            probe = client.get(f"{self.base_url}/api/my-semesters", headers={"Accept": "application/json"})
-            if probe.status_code == 200:
+            probe = request_get_with_retry(
+                client,
+                f"{self.base_url}/api/my-semesters",
+                headers={"Accept": "application/json"},
+                rate_limiter=self.rate_limiter,
+                circuit_breaker=self.circuit_breaker,
+                record_403=False,
+            )
+            if probe.status_code == 200 and self._probe_confirms_session(probe):
                 if path.startswith("/api/forum/categories/"):
                     return AppError(
                         "forbidden",
@@ -705,6 +869,17 @@ class TronClassHttpClient:
                     )
                 return AppError("forbidden", "無權存取該資源（HTTP 403），目前登入會話仍有效。")
         return _not_authenticated_error("HTTP 403")
+
+    @staticmethod
+    def _probe_confirms_session(probe: httpx.Response) -> bool:
+        content_type = probe.headers.get("content-type", "").lower()
+        if "text/html" in content_type:
+            return False
+        try:
+            payload = probe.json()
+        except ValueError:
+            return False
+        return isinstance(payload, dict) and isinstance(payload.get("semesters"), list)
 
     def get_raw(
         self,

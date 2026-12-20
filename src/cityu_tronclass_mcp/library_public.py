@@ -38,7 +38,7 @@ PRIMO_SCOPE_MAP: dict[str, tuple[str, str]] = {
     "articles": ("CentralIndex", "CentralIndex"),
 }
 
-DATE_SLASH_RE = re.compile(r"\b(20\d{2}/\d{1,2}/\d{1,2})\b")
+DATE_SLASH_RE = re.compile(r"(?<!\d)(20\d{2}/\d{1,2}/\d{1,2})(?!\d)")
 ANN_ID_RE = re.compile(r"/announcement/(\d+)\.html(?:\?|$|#)", re.IGNORECASE)
 
 
@@ -125,7 +125,7 @@ def search_library_catalog(
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
     """Search CityU Macau Library Primo VE catalog (no login required)."""
-    cleaned_query = query.strip()
+    cleaned_query = " ".join(re.sub(r"[,;]+", " ", query).split())
     if not cleaned_query:
         raise AppError("invalid_query", "搜尋關鍵字不可為空。")
 
@@ -166,7 +166,11 @@ def search_library_catalog(
         raise AppError("unexpected_upstream_schema", "圖書館檢索回傳缺少 docs 陣列。")
 
     info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
-    total = int(info.get("total") or 0)
+    try:
+        total = int(info.get("total") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    total = max(0, total)
 
     items: list[dict[str, Any]] = []
     for doc in docs:
@@ -325,7 +329,7 @@ def parse_library_announcements_html(
     seen_ids: set[int] = set()
     safe_limit = max(1, min(limit, 50))
 
-    for link in soup.select('a[href*="/announcement/"]'):
+    for link in soup.find_all("a", href=True):
         href = str(link.get("href") or "").strip()
         abs_url = urljoin(source_url, href)
         parsed = urlparse(abs_url)

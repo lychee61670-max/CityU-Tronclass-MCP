@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import threading
 import time
 import urllib.error
@@ -126,17 +125,24 @@ def test_setup_server_rotates_csrf_and_limits_password_failures(isolated_env: Pa
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def get_csrf() -> str:
-        with opener.open(base + "/", timeout=5.0) as response:
-            html = response.read().decode("utf-8")
-        match = re.search(r'const CSRF = "([^"]+)";', html)
-        assert match is not None
-        return match.group(1)
+        request = urllib.request.Request(
+            base + "/api/session-auth",
+            data=b"",
+            headers={
+                "Origin": base,
+                "X-Setup-Token": server.setup_token,  # type: ignore[attr-defined]
+            },
+            method="POST",
+        )
+        with opener.open(request, timeout=5.0) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        assert payload["ok"] is True
+        return str(payload["csrf_token"])
 
     def post_login(token: str, password: str) -> tuple[int, dict[str, object]]:
         body = urllib.parse.urlencode(
             {
                 "csrf_token": token,
-                "setup_token": server.setup_token,  # type: ignore[attr-defined]
                 "username": "B22000000",
                 "password": password,
             }
@@ -147,6 +153,7 @@ def test_setup_server_rotates_csrf_and_limits_password_failures(isolated_env: Pa
             headers={
                 "Origin": base,
                 "Content-Type": "application/x-www-form-urlencoded",
+                "X-Setup-Token": server.setup_token,  # type: ignore[attr-defined]
             },
             method="POST",
         )

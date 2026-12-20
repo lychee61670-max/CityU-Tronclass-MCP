@@ -21,6 +21,10 @@ jobs:
           uv run --no-sync ruff check .
           uv run --no-sync pytest -q
           uv run --no-sync python scripts/build_release.py --version-only
+      - name: Audit known dependency vulnerabilities
+        run: |
+          uv export --locked --no-dev --no-hashes --no-emit-project --format requirements-txt --output-file /tmp/requirements-audit.txt
+          uvx pip-audit --requirement /tmp/requirements-audit.txt
 
   test:
     strategy:
@@ -65,12 +69,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
-      - name: Install build tooling
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - name: Install locked build environment
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install build
+          uv sync --locked --extra dev
       - name: Build artifacts, verify checksums, and test isolated wheel/sdist install
-        run: python scripts/build_release.py --verify-version --verify-checksums --verify-install
+        run: uv run --no-sync python scripts/build_release.py --verify-version --verify-checksums --verify-install
       - name: Upload distribution artifacts
         if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

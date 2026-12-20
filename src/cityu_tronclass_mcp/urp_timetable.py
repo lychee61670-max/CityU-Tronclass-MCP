@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 from .config import DEFAULT_TIMEZONE, URP_HOST
 from .errors import AppError
+from .http_client import is_login_redirect_url
 from .urp_base import UrpBaseClient
 from .vault import SessionVault
 
@@ -77,6 +78,15 @@ def normalize_academic_year(value: str) -> str:
     return match.group(1)
 
 
+def option_value(option: Any) -> str:
+    """Return an `<option>`'s submitted value, falling back to its text when value= is absent."""
+    if option is None:
+        return ""
+    if option.has_attr("value"):
+        return str(option.get("value") or "").strip()
+    return " ".join(option.get_text(" ", strip=True).split())
+
+
 def extract_aspnet_form_state(soup: BeautifulSoup) -> dict[str, str]:
     """Extract ASP.NET WebForms hidden inputs and active select values."""
     form = soup.find("form")
@@ -85,16 +95,36 @@ def extract_aspnet_form_state(soup: BeautifulSoup) -> dict[str, str]:
     data: dict[str, str] = {}
     for inp in form.find_all("input"):
         name = inp.get("name")
-        if not name or inp.get("type") in {"submit", "button", "image", "reset"}:
+        if not name or inp.has_attr("disabled"):
+            continue
+        input_type = str(inp.get("type") or "text").strip().lower()
+        if input_type in {"file", "submit", "button", "image", "reset"}:
+            continue
+        if input_type in {"checkbox", "radio"}:
+            if not inp.has_attr("checked"):
+                continue
+            raw_value = inp.get("value")
+            data[str(name)] = "on" if raw_value is None else str(raw_value)
             continue
         data[str(name)] = str(inp.get("value") or "")
     for sel in form.find_all("select"):
         name = sel.get("name")
-        if not name:
+        if not name or sel.has_attr("disabled"):
             continue
-        selected = sel.find("option", selected=True) or sel.find("option")
+        options = sel.find_all("option")
+        selected = next(
+            (opt for opt in options if opt.has_attr("selected") and not opt.has_attr("disabled")),
+            None,
+        )
+        if selected is None:
+            selected = next((opt for opt in options if not opt.has_attr("disabled")), None)
         if selected is not None:
-            data[str(name)] = str(selected.get("value") or "")
+            data[str(name)] = option_value(selected)
+    for textarea in form.find_all("textarea"):
+        name = textarea.get("name")
+        if not name or textarea.has_attr("disabled"):
+            continue
+        data[str(name)] = textarea.get_text()
     return data
 
 
@@ -144,20 +174,72 @@ def _hhmm_to_minutes(hhmm: str) -> int:
     return int(h) * 60 + int(m)
 
 
-def _extract_cell_blocks(cell: Tag) -> list[list[str]]:
-    """Extract `[course_name, instructor, location, ...]` line lists from leaf div blocks."""
+def _time_sort_key(hhmm: str) -> int:
+    try:
+        return _hhmm_to_minutes(hhmm)
+    except (ValueError, AttributeError):
+        return 10**6
+
+
+def _normalize_hhmm(hhmm: str) -> str:
+    hour, minute = hhmm.split(":", 1)
+    return f"{int(hour):02d}:{minute}"
+
+
+def _time_range_from_text(text: str) -> tuple[str, str] | None:
+    match = TIME_SLOT_RE.search(text or "")
+    if match is None:
+        return None
+    try:
+        return _normalize_hhmm(match.group(1)), _normalize_hhmm(match.group(2))
+    except ValueError:
+        return None
+
+
+def _ancestor_direct_text(ancestor: Tag) -> str:
+    parts: list[str] = []
+    for child in ancestor.children:
+        name = getattr(child, "name", None)
+        if name == "div":
+            continue
+        if name is None:
+            parts.append(str(child))
+        else:
+            parts.append(child.get_text(" ", strip=True))
+    return " ".join(parts)
+
+
+def _extract_cell_blocks(cell: Tag) -> list[tuple[list[str], tuple[str, str] | None]]:
+    """Extract course blocks and their own time ranges from leaf div blocks."""
     leaf_divs = [div for div in cell.find_all("div") if not div.find("div")]
     containers: list[Tag] = leaf_divs if leaf_divs else ([cell] if cell.get_text(strip=True) else [])
-    blocks: list[list[str]] = []
+    blocks: list[tuple[list[str], tuple[str, str] | None]] = []
     for container in containers:
         raw_text = container.get_text("\n", strip=True)
-        lines = [
-            " ".join(ln.split())
-            for ln in raw_text.splitlines()
-            if ln.strip() and not TIME_SLOT_RE.fullmatch(" ".join(ln.split()))
-        ]
+        block_time: tuple[str, str] | None = None
+        lines: list[str] = []
+        for raw_line in raw_text.splitlines():
+            line = " ".join(raw_line.split())
+            if not line:
+                continue
+            if TIME_SLOT_RE.fullmatch(line):
+                if block_time is None:
+                    block_time = _time_range_from_text(line)
+                continue
+            if block_time is None and TIME_SLOT_RE.search(line):
+                block_time = _time_range_from_text(line)
+            lines.append(line)
+        if block_time is None and container is not cell:
+            for ancestor in container.parents:
+                if ancestor is cell:
+                    break
+                if getattr(ancestor, "name", None) is None:
+                    continue
+                block_time = _time_range_from_text(_ancestor_direct_text(ancestor))
+                if block_time is not None:
+                    break
         if lines:
-            blocks.append(lines)
+            blocks.append((lines, block_time))
     return blocks
 
 
@@ -239,8 +321,14 @@ def parse_weekly_schedule_table(
             end_row_idx = min(len(body_rows) - 1, r_idx + rowspan - 1)
             end_slot = time_slots[end_row_idx] or start_slot
 
-            if blocks and day_info["date"] and start_slot and end_slot:
-                for lines in blocks:
+            if blocks and day_info["date"]:
+                for lines, block_time in blocks:
+                    if block_time is not None:
+                        block_start, block_end = block_time
+                    elif start_slot and end_slot:
+                        block_start, block_end = start_slot[0], end_slot[1]
+                    else:
+                        continue
                     remaining = list(lines)
                     session_tag = ""
                     is_cancelled = False
@@ -254,8 +342,8 @@ def parse_weekly_schedule_table(
                         TimetableSession(
                             date=day_info["date"],
                             weekday=day_info["weekday"],
-                            start_time=start_slot[0],
-                            end_time=end_slot[1],
+                            start_time=block_start,
+                            end_time=block_end,
                             course_name=course_name,
                             instructor=instructor,
                             location=location,
@@ -279,7 +367,7 @@ def merge_adjacent_sessions(
     """Deduplicate, sort chronologically, and optionally merge adjacent same-course slots."""
     seen: set[tuple[str, str, str, str, str, str, bool, str]] = set()
     unique: list[TimetableSession] = []
-    for item in sorted(sessions, key=lambda s: (s.date, s.start_time, s.end_time, s.course_name, s.is_cancelled)):
+    for item in sessions:
         key = (
             item.date,
             item.start_time,
@@ -295,35 +383,51 @@ def merge_adjacent_sessions(
         seen.add(key)
         unique.append(item)
 
-    if max_gap_minutes <= 0:
-        return unique
-
-    merged: list[TimetableSession] = []
-    for item in unique:
-        if not merged:
-            merged.append(item)
-            continue
-        prev = merged[-1]
-        same_class = (
-            prev.date == item.date
-            and prev.course_name == item.course_name
-            and prev.instructor == item.instructor
-            and prev.location == item.location
-            and prev.is_cancelled == item.is_cancelled
-            and prev.session_tag == item.session_tag
+    def _sort_key(session: TimetableSession) -> tuple[Any, ...]:
+        return (
+            session.date,
+            _time_sort_key(session.start_time),
+            _time_sort_key(session.end_time),
+            session.course_name,
+            session.instructor,
+            session.location,
+            session.is_cancelled,
+            session.session_tag,
         )
-        if same_class:
-            gap = _hhmm_to_minutes(item.start_time) - _hhmm_to_minutes(prev.end_time)
+
+    if max_gap_minutes <= 0:
+        return sorted(unique, key=_sort_key)
+
+    groups: dict[tuple[Any, ...], list[TimetableSession]] = {}
+    for item in unique:
+        group_key = (
+            item.date,
+            item.course_name,
+            item.instructor,
+            item.location,
+            item.is_cancelled,
+            item.session_tag,
+        )
+        groups.setdefault(group_key, []).append(item)
+
+    merged_all: list[TimetableSession] = []
+    for group_items in groups.values():
+        ordered = sorted(group_items, key=_sort_key)
+        current = ordered[0]
+        for item in ordered[1:]:
+            gap = _time_sort_key(item.start_time) - _time_sort_key(current.end_time)
             if 0 <= gap <= max_gap_minutes:
                 later_end = (
                     item.end_time
-                    if _hhmm_to_minutes(item.end_time) >= _hhmm_to_minutes(prev.end_time)
-                    else prev.end_time
+                    if _time_sort_key(item.end_time) >= _time_sort_key(current.end_time)
+                    else current.end_time
                 )
-                merged[-1] = prev.model_copy(update={"end_time": later_end})
-                continue
-        merged.append(item)
-    return merged
+                current = current.model_copy(update={"end_time": later_end})
+            else:
+                merged_all.append(current)
+                current = item
+        merged_all.append(current)
+    return sorted(merged_all, key=_sort_key)
 
 
 def detect_current_week_number(weeks: list[UrpWeekInfo], today: date | None = None) -> int:
@@ -358,6 +462,63 @@ def _rendered_schedule_first_date(soup: BeautifulSoup) -> str:
     if len(cells) < 2:
         return ""
     return _parse_ddmmyyyy(" ".join(cells[1].get_text(" ", strip=True).split()))
+
+
+def _find_schedule_select(soup: BeautifulSoup, element_id: str, token: str) -> Tag | None:
+    select = soup.find(id=element_id)
+    if select is not None:
+        return select
+    token_lower = token.lower()
+    for candidate in soup.find_all("select"):
+        hay = f"{candidate.get('id') or ''} {candidate.get('name') or ''}".lower()
+        if token_lower in hay:
+            return candidate
+    return None
+
+
+def _selected_option_of(select: Tag | None) -> Tag | None:
+    if select is None:
+        return None
+    return select.find("option", selected=True) or select.find("option")
+
+
+def _safe_year_key(value: str) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        return normalize_academic_year(cleaned)
+    except AppError:
+        return cleaned
+
+
+def _safe_semester_key(value: str) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        return normalize_semester_code(cleaned)
+    except AppError:
+        return cleaned
+
+
+def _match_option_value(
+    options: list[Tag],
+    target_key: str,
+    *,
+    exact_value: str = "",
+    key_fn: Any = _safe_year_key,
+) -> str:
+    if exact_value:
+        for opt in options:
+            value = option_value(opt)
+            if value == exact_value:
+                return value
+    for opt in options:
+        value = option_value(opt)
+        if key_fn(value) == target_key:
+            return value
+    return ""
 
 
 class UrpTimetableClient(UrpBaseClient):
@@ -413,8 +574,28 @@ class UrpTimetableClient(UrpBaseClient):
             resp = self._request_post(client, page_url, data=data)
         except httpx.HTTPError as exc:
             raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
-        if 300 <= resp.status_code < 400 and resp.headers.get("location"):
-            resp = self._follow_urp_url(client, urljoin(page_url, resp.headers["location"]))
+        if 300 <= resp.status_code < 400:
+            location = resp.headers.get("location")
+            if not location:
+                raise AppError(
+                    "needs_browser_sso",
+                    "URP 教務會話已過期，切換課表時收到登入重新導向。",
+                    hint="請執行 `cityu-tronclass-mcp login-browser` 重新登入後重試。",
+                )
+            next_url = urljoin(page_url, location)
+            if is_login_redirect_url(next_url):
+                raise AppError(
+                    "needs_browser_sso",
+                    "URP 教務會話已過期，切換課表時被重導向至登入頁面。",
+                    hint="請執行 `cityu-tronclass-mcp login-browser` 重新登入後重試。",
+                )
+            resp = self._follow_urp_url(client, next_url)
+        if resp.status_code in (401, 403):
+            raise AppError(
+                "needs_browser_sso",
+                "URP 教務會話已過期或無權存取課表。",
+                hint="請執行 `cityu-tronclass-mcp login-browser` 重新登入後重試。",
+            )
         if resp.status_code >= 400:
             raise AppError("urp_postback_failed", f"切換 URP 課表週次或學期失敗（HTTP {resp.status_code}）。")
         if self._looks_like_login_response(resp):
@@ -456,32 +637,97 @@ class UrpTimetableClient(UrpBaseClient):
         with self._session_client() as client:
             soup, page_url = self._open_schedule_page(client)
 
-            cur_year_opt = soup.select_one("#ContentPlaceHolder1_ddlOpenSemeYear option[selected]")
-            cur_sem_opt = soup.select_one("#ContentPlaceHolder1_ddlOpenSemeSter option[selected]")
-            cur_year = str(cur_year_opt["value"]) if cur_year_opt else ""
-            cur_sem = str(cur_sem_opt["value"]) if cur_sem_opt else ""
+            year_select = _find_schedule_select(
+                soup, "ContentPlaceHolder1_ddlOpenSemeYear", "ddlopensemeyear"
+            )
+            sem_select = _find_schedule_select(
+                soup, "ContentPlaceHolder1_ddlOpenSemeSter", "ddlopensemester"
+            )
+            cur_year_raw = option_value(_selected_option_of(year_select))
+            cur_year_key = _safe_year_key(cur_year_raw)
+            cur_sem_raw = option_value(_selected_option_of(sem_select))
+            cur_sem_key = _safe_semester_key(cur_sem_raw)
+            year_field_name = (
+                str(year_select.get("name") or "ctl00$ContentPlaceHolder1$ddlOpenSemeYear")
+                if year_select is not None
+                else "ctl00$ContentPlaceHolder1$ddlOpenSemeYear"
+            )
+            sem_field_name = (
+                str(sem_select.get("name") or "ctl00$ContentPlaceHolder1$ddlOpenSemeSter")
+                if sem_select is not None
+                else "ctl00$ContentPlaceHolder1$ddlOpenSemeSter"
+            )
 
-            if target_year and target_year != cur_year:
+            if target_year and target_year != cur_year_key:
+                year_options = year_select.find_all("option") if year_select is not None else []
+                matched_year = _match_option_value(
+                    year_options,
+                    target_year,
+                    exact_value=target_year,
+                    key_fn=_safe_year_key,
+                )
+                if not matched_year:
+                    raise AppError(
+                        "semester_not_available",
+                        f"URP 課表目前不提供學年 `{academic_year}`。",
+                        hint="請確認可查詢的學年後再試。",
+                    )
                 soup = self._postback(
                     client,
                     page_url,
                     soup,
                     event_target="ctl00$ContentPlaceHolder1$ddlOpenSemeYear",
-                    overrides={"ctl00$ContentPlaceHolder1$ddlOpenSemeYear": target_year},
+                    overrides={year_field_name: matched_year},
                 )
-                cur_year = target_year
-                cur_sem_opt = soup.select_one("#ContentPlaceHolder1_ddlOpenSemeSter option[selected]")
-                cur_sem = str(cur_sem_opt["value"]) if cur_sem_opt else cur_sem
+                year_select = _find_schedule_select(
+                    soup, "ContentPlaceHolder1_ddlOpenSemeYear", "ddlopensemeyear"
+                )
+                sem_select = _find_schedule_select(
+                    soup, "ContentPlaceHolder1_ddlOpenSemeSter", "ddlopensemester"
+                )
+                cur_year_raw = option_value(_selected_option_of(year_select))
+                cur_year_key = _safe_year_key(cur_year_raw)
+                if cur_year_key != target_year:
+                    raise AppError(
+                        "semester_not_available",
+                        f"URP 課表未能切換至指定學年 `{academic_year}`。",
+                        hint="請確認該學年是否已開放查詢後再試。",
+                    )
+                cur_sem_raw = option_value(_selected_option_of(sem_select))
+                cur_sem_key = _safe_semester_key(cur_sem_raw)
 
-            if target_sem and target_sem != cur_sem:
+            if target_sem and target_sem != cur_sem_key:
+                sem_options = sem_select.find_all("option") if sem_select is not None else []
+                matched_sem = _match_option_value(
+                    sem_options,
+                    target_sem,
+                    exact_value=target_sem,
+                    key_fn=_safe_semester_key,
+                )
+                if not matched_sem:
+                    raise AppError(
+                        "semester_not_available",
+                        f"URP 課表目前不提供學期 `{semester}`。",
+                        hint="請確認可查詢的學期後再試。",
+                    )
                 soup = self._postback(
                     client,
                     page_url,
                     soup,
                     event_target="ctl00$ContentPlaceHolder1$ddlOpenSemeSter",
-                    overrides={"ctl00$ContentPlaceHolder1$ddlOpenSemeSter": target_sem},
+                    overrides={sem_field_name: matched_sem},
                 )
-                cur_sem = target_sem
+                sem_select = _find_schedule_select(
+                    soup, "ContentPlaceHolder1_ddlOpenSemeSter", "ddlopensemester"
+                )
+                cur_sem_raw = option_value(_selected_option_of(sem_select))
+                cur_sem_key = _safe_semester_key(cur_sem_raw)
+                if cur_sem_key != target_sem:
+                    raise AppError(
+                        "semester_not_available",
+                        f"URP 課表未能切換至指定學期 `{semester}`。",
+                        hint="請確認該學期是否已開放查詢後再試。",
+                    )
 
             weeks = parse_week_list(soup)
             if not weeks:
@@ -537,6 +783,45 @@ class UrpTimetableClient(UrpBaseClient):
                 all_sessions.extend(wk_sessions)
                 for h in wk_holidays:
                     holidays_map[h["date"]] = h["label"]
+
+            final_year_opt = _selected_option_of(
+                _find_schedule_select(
+                    soup, "ContentPlaceHolder1_ddlOpenSemeYear", "ddlopensemeyear"
+                )
+            )
+            final_sem_opt = _selected_option_of(
+                _find_schedule_select(
+                    soup, "ContentPlaceHolder1_ddlOpenSemeSter", "ddlopensemester"
+                )
+            )
+            final_year_raw = option_value(final_year_opt) or cur_year_raw
+            final_sem_raw = option_value(final_sem_opt) or cur_sem_raw
+            final_year_key = _safe_year_key(final_year_raw)
+            final_sem_key = _safe_semester_key(final_sem_raw)
+            if target_year and final_year_key != target_year:
+                raise AppError(
+                    "semester_not_available",
+                    f"URP 課表未能切換至指定學年 `{academic_year}`。",
+                    hint="請確認該學年是否已開放查詢後再試。",
+                )
+            if target_sem and final_sem_key != target_sem:
+                raise AppError(
+                    "semester_not_available",
+                    f"URP 課表未能切換至指定學期 `{semester}`。",
+                    hint="請確認該學期是否已開放查詢後再試。",
+                )
+            cur_year = final_year_key or final_year_raw
+            cur_sem = final_sem_key or final_sem_raw
+            if cur_sem == "10:10":
+                sem_label = "第一學期"
+            elif cur_sem == "10:20":
+                sem_label = "第二學期"
+            else:
+                sem_label = (
+                    " ".join(final_sem_opt.get_text(" ", strip=True).split())
+                    if final_sem_opt is not None
+                    else cur_sem
+                )
 
         if range_start or range_end:
             start_iso = range_start.isoformat() if range_start else ""
@@ -604,7 +889,6 @@ class UrpTimetableClient(UrpBaseClient):
         else:
             effective_scope = normalized_scope
 
-        sem_label = "第一學期" if cur_sem == "10:10" else ("第二學期" if cur_sem == "10:20" else cur_sem)
         return {
             "ok": True,
             "source_url": f"https://{URP_HOST}/ClassManagement/Pages/OuterStudWeeklySchedule.aspx",

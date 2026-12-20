@@ -266,7 +266,8 @@ def test_confirmation_store_is_bound_single_use_and_expiring() -> None:
     with pytest.raises(AppError) as mismatch:
         store.consume(token, "act", "campus=golden_dragon")
     assert mismatch.value.code == "confirmation_mismatch"
-    # Failed fingerprint attempt still consumes the token.
+    # A mismatched attempt must not destroy a still-valid confirmation token.
+    store.consume(token, "act", "campus=taipa")
     with pytest.raises(AppError) as reused:
         store.consume(token, "act", "campus=taipa")
     assert reused.value.code == "confirmation_invalid"

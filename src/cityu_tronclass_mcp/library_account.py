@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
+import math
+import re
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -124,6 +125,19 @@ _RAW_PRIMO_SAFE_KEYS = (
 PRIMO_SAFE_KEYS = frozenset(normalize_key_name(key) for key in _RAW_PRIMO_SAFE_KEYS)
 PRIMO_SAFE_COLLAPSED = frozenset(key.replace("_", "") for key in PRIMO_SAFE_KEYS)
 PRIMO_DROP_NORMALIZED = frozenset(normalize_key_name(key) for key in PRIMO_DROP_KEYS)
+_PRIMO_AUTH_ERROR_CODES = frozenset({"401", "403", "0002", "0003", "0004"})
+_PRIMO_AUTH_MESSAGE_TOKENS = (
+    "expired",
+    "unauthor",
+    "not login",
+    "not logged",
+    "login required",
+    "session",
+    "token",
+    "jwt",
+    "patron",
+    "unauthenticated",
+)
 
 
 def _sanitize_record(value: Any, *, depth: int = 0) -> Any:
@@ -152,6 +166,102 @@ def _primo_truthy(value: Any) -> bool:
     if value is None:
         return False
     return value is True or str(value).strip().lower() in {"y", "yes", "true", "1"}
+
+
+def _parse_money(value: Any) -> float | None:
+    """Parse a numeric amount, tolerating commas and currency prefixes/suffixes."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().replace(",", "").replace("，", "")
+    if not cleaned:
+        return None
+    match = re.search(r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)", cleaned)
+    if not match:
+        return None
+    try:
+        number = float(match.group(0))
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _resolve_fine_amount(item: dict[str, Any]) -> tuple[float | None, Any]:
+    """Return ``(parsed_amount, raw_value)`` trying all fine amount aliases in order."""
+    fallback_raw: Any = None
+    for key in ("fineSum", "fine_sum", "finesum", "amount", "sum"):
+        found, raw = _lookup_ci(item, key)
+        if not found or raw is None:
+            continue
+        if isinstance(raw, str) and not raw.strip():
+            continue
+        if isinstance(raw, float) and not math.isfinite(raw):
+            continue
+        if fallback_raw is None:
+            fallback_raw = raw
+        parsed = _parse_money(raw)
+        if parsed is not None:
+            return parsed, raw
+    return None, fallback_raw
+
+
+def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
+    """Detect HTTP-200 Primo error envelopes case-insensitively."""
+    status_found, status_value = _lookup_ci(payload, "status")
+    status_text = str(status_value).strip().lower() if status_found else ""
+    ok_found, ok_value = _lookup_ci(payload, "ok")
+    ok_failed = ok_found and (
+        ok_value is False
+        or (isinstance(ok_value, str) and ok_value.strip().lower() in {"false", "0", "no"})
+    )
+    errors_found, errors_value = _lookup_ci(payload, "errors")
+    error_container = False
+    code = ""
+    message = ""
+    if errors_found and errors_value not in (None, "", [], {}):
+        error_container = True
+        first: Any = errors_value
+        if isinstance(errors_value, list) and errors_value:
+            first = errors_value[0]
+        if isinstance(first, dict):
+            _, raw_code = _pick_first_pair(first, "errorCode", "code", "status", "error")
+            _, raw_message = _pick_first_pair(
+                first,
+                "errorMessage",
+                "message",
+                "detail",
+                "description",
+                "reason",
+            )
+            code = str(raw_code or "").strip()
+            message = str(raw_message or "").strip()
+        elif first not in (None, ""):
+            message = str(first)
+    if status_text in {"failed", "fail", "failure", "error", "false"} or ok_failed or error_container:
+        reply_code_found, reply_code = _lookup_ci(payload, "reply-code")
+        reply_text_found, reply_text = _lookup_ci(payload, "reply-text")
+        if not code and reply_code_found and reply_code not in (None, ""):
+            code = str(reply_code).strip()
+        if not message and reply_text_found and reply_text not in (None, ""):
+            message = str(reply_text).strip()
+        if not message:
+            _, raw_message = _pick_first_pair(payload, "message", "errorMessage", "detail")
+            if raw_message not in (None, ""):
+                message = str(raw_message).strip()
+        return True, code, message
+    return False, "", ""
+
+
+def _pick_first_pair(mapping: dict[str, Any], *keys: str) -> tuple[bool, Any]:
+    for key in keys:
+        found, value = _lookup_ci(mapping, key)
+        if found and value not in (None, ""):
+            return True, value
+    return False, None
 
 
 def _lookup_ci(mapping: dict[str, Any], key: str) -> tuple[bool, Any]:
@@ -241,14 +351,14 @@ def _format_loan(item: Any) -> dict[str, Any]:
     output: dict[str, Any] = {
         "loan_id": str(loan_id) if loan_id is not None else "",
         "title": str(title or ""),
-        "author": str(sanitized.get("author") or ""),
+        "author": str(_pick_first(sanitized, "author") or ""),
         "due_date": str(due_date or ""),
         "loan_date": str(loan_date or ""),
-        "status": str(sanitized.get("status") or ""),
+        "status": str(_pick_first(sanitized, "status") or ""),
         "location": str(location or ""),
         "call_number": str(call_number or ""),
         "can_renew": can_renew,
-        "renewed": sanitized.get("renewed"),
+        "renewed": _pick_first(sanitized, "renewed"),
         "details": sanitized,
     }
     return output
@@ -280,14 +390,14 @@ def _format_fine(item: Any) -> Any:
     if not isinstance(sanitized, dict):
         return sanitized
     fine_id = _pick_first(sanitized, "fineId", "fine_id", "id")
-    raw_amount = _pick_first(sanitized, "fineSum", "fine_sum", "finesum", "amount", "sum")
+    parsed_amount, _ = _resolve_fine_amount(sanitized)
     formatted: dict[str, Any] = {
         **sanitized,
         "fine_id": str(fine_id) if fine_id is not None else "",
         "title": str(_pick_first(sanitized, "title", "titleShort", "title_short") or ""),
         "fine_type": str(_pick_first(sanitized, "fineType", "fine_type", "type") or ""),
         "fine_date": str(_pick_first(sanitized, "fineDate", "fine_date") or ""),
-        "amount": raw_amount,
+        "amount": parsed_amount,
     }
     return formatted
 
@@ -363,6 +473,7 @@ class LibraryAccountClient:
                         params=merged_params,
                         rate_limiter=self.rate_limiter,
                         circuit_breaker=self.circuit_breaker,
+                        record_403=False,
                     )
                 else:
                     resp = request_post_with_retry(
@@ -373,6 +484,7 @@ class LibraryAccountClient:
                         headers={"Accept": "application/json", "Content-Type": "application/json"},
                         rate_limiter=self.rate_limiter,
                         circuit_breaker=self.circuit_breaker,
+                        record_403=False,
                         max_retries=2 if retry else 0,
                     )
             except httpx.HTTPError as exc:
@@ -418,10 +530,19 @@ class LibraryAccountClient:
             payload = resp.json()
         except ValueError as exc:
             raise AppError("invalid_json", "圖書館系統回傳非 JSON 資料。") from exc
-        if isinstance(payload, dict) and str(payload.get("status") or "").lower() == "failed":
-            reply_code = str(payload.get("reply-code") or "")
-            reply_text = str(payload.get("reply-text") or "")
-            if reply_code in {"0002", "0003", "0004"} or "patron" in reply_text.lower():
+        if not isinstance(payload, dict):
+            raise AppError(
+                "unexpected_upstream_schema",
+                "圖書館系統回傳格式異常（最外層不是 JSON 物件）。",
+            )
+        failed, error_code, error_message = _classify_primo_error(payload)
+        if failed:
+            lowered_message = error_message.lower()
+            lowered_code = error_code.lower()
+            if error_code in _PRIMO_AUTH_ERROR_CODES or any(
+                token in lowered_message or token in lowered_code
+                for token in _PRIMO_AUTH_MESSAGE_TOKENS
+            ):
                 raise AppError(
                     "library_login_required",
                     "圖書館個人帳戶尚未登入或登入已失效。",
@@ -429,7 +550,13 @@ class LibraryAccountClient:
                 )
             raise AppError(
                 "library_request_failed",
-                reply_text or "圖書館系統拒絕了本次操作。",
+                error_message or "圖書館系統拒絕了本次操作。",
+            )
+        found_data, data = _lookup_ci(payload, "data")
+        if not found_data or not isinstance(data, dict):
+            raise AppError(
+                "unexpected_upstream_schema",
+                "圖書館系統回傳格式異常（缺少 data 物件）。",
             )
         return payload, resp.url.path
 
@@ -449,13 +576,18 @@ class LibraryAccountClient:
                 "offset": safe_offset,
             },
         )
-        data = payload.get("data") if isinstance(payload, dict) else {}
-        loans_node = data.get("loans") if isinstance(data, dict) else {}
+        _, data = _lookup_ci(payload, "data")
+        found_loans, raw_loans = _lookup_ci(data, "loans") if isinstance(data, dict) else (False, None)
+        loans_node = raw_loans if found_loans else data
         items_raw = _extract_items(loans_node, ("loan", "loans"))
         loans = [loan for loan in (_format_loan(item) for item in items_raw) if loan]
         found_showmore, showmore = (
             _lookup_ci(loans_node, "showMore") if isinstance(loans_node, dict) else (False, None)
         )
+        if not found_showmore and isinstance(loans_node, dict):
+            found_showmore, showmore = _lookup_ci(loans_node, "hasMore")
+        if not found_showmore and isinstance(data, dict) and data is not loans_node:
+            found_showmore, showmore = _lookup_ci(data, "showMore")
         if isinstance(showmore, list):
             has_more = bool(showmore) and _primo_truthy(showmore[0])
         else:
@@ -489,7 +621,7 @@ class LibraryAccountClient:
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload, path = self._request(endpoint, params=params)
-        data = payload.get("data") if isinstance(payload, dict) else payload
+        _, data = _lookup_ci(payload, "data")
         items = _extract_items(data, candidate_keys)
         sanitized_items = [_sanitize_record(item) for item in items]
         return {
@@ -520,12 +652,9 @@ class LibraryAccountClient:
         for item in fines:
             if not isinstance(item, dict):
                 continue
-            for key in ("fineSum", "fine_sum", "finesum", "amount", "sum"):
-                raw = item.get(key)
-                if raw is not None:
-                    with contextlib.suppress(ValueError):
-                        balance += float(str(raw).replace(",", ""))
-                    break
+            parsed, _ = _resolve_fine_amount(item)
+            if parsed is not None:
+                balance += parsed
         result["total_fines"] = round(balance, 2)
         return result
 
@@ -539,10 +668,11 @@ class LibraryAccountClient:
     def get_counters(self) -> dict[str, Any]:
         """Read library account counters (loans/requests/fines counts)."""
         payload, path = self._request("counters")
+        _, data = _lookup_ci(payload, "data")
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
-            "counters": _sanitize_record(payload.get("data") if isinstance(payload, dict) else payload),
+            "counters": _sanitize_record(data),
             "source_path": path,
         }
 
@@ -583,6 +713,49 @@ class LibraryAccountClient:
             output["blocks"] = self.get_blocks()
         return output
 
+    def _fetch_all_active_loans(self) -> list[dict[str, Any]]:
+        """Fetch every active-loans page so renew_all previews cover the whole list."""
+        collected: list[dict[str, Any]] = []
+        seen_markers: set[tuple[str, ...]] = set()
+        offset = 1
+        max_pages = 50
+        for _ in range(max_pages):
+            page = self.get_loans(loan_type="active", bulk=100, offset=offset)
+            page_loans = list(page.get("loans") or [])
+            added = 0
+            for loan in page_loans:
+                if not isinstance(loan, dict):
+                    continue
+                marker_id = str(loan.get("loan_id") or "").strip()
+                marker = (
+                    (marker_id,)
+                    if marker_id
+                    else (
+                        str(loan.get("title") or ""),
+                        str(loan.get("due_date") or ""),
+                        str(loan.get("loan_date") or ""),
+                    )
+                )
+                if marker in seen_markers:
+                    continue
+                seen_markers.add(marker)
+                collected.append(loan)
+                added += 1
+            if not page.get("has_more"):
+                return collected
+            if not page_loans or added == 0:
+                raise AppError(
+                    "library_renew_preview_incomplete",
+                    "圖書館借閱清單分頁未完整取得，無法安全預覽全部續借項目，已拒絕續借。",
+                    hint="請稍後重試；為避免誤續未預覽館藏，本次未提交任何續借。",
+                )
+            offset += 1
+        raise AppError(
+            "library_renew_preview_incomplete",
+            "圖書館借閱清單超過安全分頁上限，無法完整預覽全部續借項目，已拒絕續借。",
+            hint="請先分批手動續借，或稍後再試。",
+        )
+
     def renew_loans(
         self,
         *,
@@ -600,14 +773,21 @@ class LibraryAccountClient:
                 "請提供要續借的 loan_id，或設定 renew_all=true 續借全部可續借項目。",
             )
         if not submit:
-            active = self.get_loans(loan_type="active", bulk=100)
-            loans = active.get("loans") or []
             if renew_all:
+                loans = self._fetch_all_active_loans()
                 targets = [loan for loan in loans if loan.get("can_renew")]
                 if not targets:
                     raise AppError("no_renewable_loans", "目前沒有可續借的館藏。")
+                if any(not str(loan.get("loan_id") or "").strip() for loan in targets):
+                    raise AppError(
+                        "library_renew_preview_incomplete",
+                        "圖書館回傳的可續借項目缺少 loan_id，無法綁定續借範圍，已拒絕續借。",
+                        hint="請稍後重試；為避免誤續未預覽館藏，本次未提交任何續借。",
+                    )
                 action = "renew_all"
             else:
+                active = self.get_loans(loan_type="active", bulk=100)
+                loans = active.get("loans") or []
                 target = next((loan for loan in loans if loan.get("loan_id") == cleaned_id), None)
                 if target is None:
                     raise AppError("loan_not_found", f"找不到借閱項目：{cleaned_id}")
@@ -641,16 +821,29 @@ class LibraryAccountClient:
                 retry=False,
             )
             action = "renew_one"
-        data = payload.get("data") if isinstance(payload, dict) else {}
-        loans_node = data.get("loans") if isinstance(data, dict) else {}
+        _, data = _lookup_ci(payload, "data")
+        found_loans, raw_loans = _lookup_ci(data, "loans") if isinstance(data, dict) else (False, None)
+        loans_node = raw_loans if found_loans else data
         items_raw = _extract_items(loans_node, ("loan", "loans"))
         renewed_items = [loan for loan in (_format_loan(item) for item in items_raw) if loan]
+        if renew_all:
+            scoped_items = renewed_items
+        else:
+            scoped_items = [
+                loan for loan in renewed_items if str(loan.get("loan_id") or "").strip() == cleaned_id
+            ]
+            if not scoped_items:
+                raise AppError(
+                    "library_renew_result_unknown",
+                    f"續借回應中找不到目標借閱項目（{cleaned_id}），無法確認續借結果。",
+                    hint="請先重新查詢目前借閱清單確認狀態，勿立即重複續借。",
+                )
         renewed_ok = [
             loan
-            for loan in renewed_items
-            if str(loan.get("renewed") or "").strip().upper() in {"Y", "TRUE", "1"}
+            for loan in scoped_items
+            if _primo_truthy(loan.get("renewed"))
         ]
-        not_renewed_count = len(renewed_items) - len(renewed_ok)
+        not_renewed_count = len(scoped_items) - len(renewed_ok)
         return {
             "ok": True,
             "action": action,
@@ -658,15 +851,15 @@ class LibraryAccountClient:
             "fetched_at": datetime.now(UTC).isoformat(),
             "renewed_count": len(renewed_ok),
             "not_renewed_count": not_renewed_count,
-            "all_renewed": not_renewed_count == 0 and bool(renewed_items),
-            "loans": renewed_items,
+            "all_renewed": not_renewed_count == 0 and bool(scoped_items),
+            "loans": scoped_items,
             "details": _sanitize_record(data),
             "source_path": path,
             "message": (
                 "已提交全部續借請求；"
                 + (
                     "全部項目續借成功。"
-                    if not not_renewed_count and renewed_items
+                    if not not_renewed_count and scoped_items
                     else f"其中 {len(renewed_ok)} 項續借成功、{not_renewed_count} 項未成功。"
                 )
                 if renew_all

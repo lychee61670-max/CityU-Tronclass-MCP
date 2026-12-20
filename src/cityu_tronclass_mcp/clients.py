@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -15,13 +16,39 @@ from pathlib import Path
 from typing import Any
 
 import tomlkit
+from tomlkit.items import InlineTable
 
 from .config import resolve_paths
 from .errors import AppError
+from .vault import SessionVault
 
 SUPPORTED_CLIENTS = ("claude-desktop", "claude-code", "cursor", "codex", "cherry-studio", "generic")
 AUTO_APPLY_CLIENTS = frozenset({"claude-desktop", "claude-code", "cursor", "codex"})
-FOREIGN_RUNNERS = frozenset({"npx", "node", "bunx", "bun", "deno", "docker", "podman"})
+FOREIGN_RUNNERS = frozenset(
+    {
+        "npx",
+        "node",
+        "bunx",
+        "bun",
+        "deno",
+        "docker",
+        "podman",
+        "uvx",
+        "uv",
+        "pipx",
+        "python",
+        "python3",
+        "pypy",
+        "pypy3",
+        "py",
+        "pip",
+        "pip3",
+        "npm",
+        "pnpm",
+        "yarn",
+    }
+)
+_TARGET_SERVER_NAME = "cityu-tronclass"
 
 
 def _resolve_server_command() -> tuple[str, list[str]]:
@@ -106,6 +133,14 @@ def _merge_serve_args(new_args: list[str], existing_args: Any) -> list[str]:
     return list(new_args) + preserved
 
 
+def _is_foreign_runner_command(cmd_base: str) -> bool:
+    if not cmd_base:
+        return False
+    if cmd_base in FOREIGN_RUNNERS:
+        return True
+    return bool(re.fullmatch(r"(?:python|pip)\d*(?:\.\d+)?", cmd_base))
+
+
 def _ensure_compatible_existing_entry(existing_entry: Any, target: Path) -> None:
     if existing_entry is None:
         return
@@ -122,9 +157,14 @@ def _ensure_compatible_existing_entry(existing_entry: Any, target: Path) -> None
     raw_cmd = str(existing_entry.get("command") or "").strip()
     raw_args = existing_entry.get("args")
     args_text = " ".join(str(a) for a in raw_args) if isinstance(raw_args, list) else ""
-    cmd_base = Path(raw_cmd).stem.lower() if raw_cmd else ""
+    cmd_name = raw_cmd.replace("\\", "/").rsplit("/", 1)[-1].lower() if raw_cmd else ""
+    cmd_base = Path(cmd_name).stem.lower() if cmd_name else ""
     combined = f"{raw_cmd} {args_text}".lower()
-    if cmd_base in FOREIGN_RUNNERS and "cityu" not in combined:
+    looks_like_this_server = any(
+        marker in combined
+        for marker in ("cityu-tronclass-mcp", "cityu_tronclass_mcp")
+    )
+    if _is_foreign_runner_command(cmd_base) and not looks_like_this_server:
         raise AppError(
             "client_config_conflict",
             f"現有 `cityu-tronclass` 指向非本程式命令（{raw_cmd}），為避免覆蓋衝突設定已中止 `--apply`。",
@@ -138,61 +178,177 @@ def _atomic_write_text_with_backup(
     client_name: str = "",
 ) -> Path | None:
     """Create a timestamped `.bak` backup if `target` exists and atomically update `target` (preserving symlinks)."""
-    is_link = target.is_symlink()
-    write_target = target.resolve(strict=False) if is_link else target
-    if write_target.exists() and write_target.is_dir():
-        raise AppError("invalid_client_config", f"目標設定路徑是目錄而非檔案：{write_target}")
-
-    write_target.parent.mkdir(parents=True, exist_ok=True)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    preserved_mode: int | None = None
-    if write_target.exists():
-        with contextlib.suppress(OSError):
-            preserved_mode = stat.S_IMODE(write_target.stat().st_mode)
-
-    backup_path: Path | None = None
-    if write_target.exists():
-        backup_dir = resolve_paths().data_dir / "config-backups"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            os.chmod(backup_dir, 0o700)
-        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-        base_name = f"{client_name}-{target.name}" if client_name else target.name
-        candidate = backup_dir / f"{base_name}.{stamp}.bak"
-        idx = 1
-        while candidate.exists():
-            candidate = backup_dir / f"{base_name}.{stamp}.{idx}.bak"
-            idx += 1
-        backup_path = candidate
-        shutil.copy2(write_target, backup_path)
-        with contextlib.suppress(OSError):
-            os.chmod(backup_path, 0o600)
-
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{write_target.name}.",
-        suffix=".tmp",
-        dir=str(write_target.parent),
-    )
-    tmp_path = Path(tmp_name)
-    desired_mode = preserved_mode if (is_link and preserved_mode is not None) else (preserved_mode or 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        with contextlib.suppress(OSError):
-            os.chmod(tmp_path, desired_mode)
-        os.replace(tmp_path, write_target)
-        with contextlib.suppress(OSError):
-            os.chmod(write_target, desired_mode)
-    except Exception:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
+        is_link = target.is_symlink()
+        write_target = target.resolve(strict=False) if is_link else target
+        if write_target.exists() and write_target.is_dir():
+            raise AppError("invalid_client_config", f"目標設定路徑是目錄而非檔案：{write_target}")
+
+        write_target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        preserved_mode: int | None = None
+        if write_target.exists():
+            with contextlib.suppress(OSError):
+                preserved_mode = stat.S_IMODE(write_target.stat().st_mode)
+
+        backup_path: Path | None = None
+        if write_target.exists():
+            backup_dir = resolve_paths().data_dir / "config-backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            if not SessionVault._restrict_path_permissions(backup_dir):
+                raise AppError(
+                    "client_config_io_failed",
+                    f"無法限制用戶端設定備份目錄權限：{backup_dir}",
+                )
+            stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+            base_name = f"{client_name}-{target.name}" if client_name else target.name
+            candidate = backup_dir / f"{base_name}.{stamp}.bak"
+            idx = 1
+            while candidate.exists():
+                candidate = backup_dir / f"{base_name}.{stamp}.{idx}.bak"
+                idx += 1
+            backup_path = candidate
+            shutil.copy2(write_target, backup_path)
+            if not SessionVault._restrict_path_permissions(backup_path):
+                with contextlib.suppress(OSError):
+                    os.chmod(backup_path, 0o600)
+
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{write_target.name}.",
+            suffix=".tmp",
+            dir=str(write_target.parent),
+        )
+        tmp_path = Path(tmp_name)
+        desired_mode = (
+            preserved_mode if (is_link and preserved_mode is not None) else (preserved_mode or 0o600)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, desired_mode)
+            os.replace(tmp_path, write_target)
+            with contextlib.suppress(OSError):
+                os.chmod(write_target, desired_mode)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
+    except AppError:
         raise
+    except OSError as exc:
+        raise AppError(
+            "client_config_io_failed",
+            f"寫入用戶端設定檔失敗：{target}",
+        ) from exc
     return backup_path
 
 
+def _inline_table_to_table(inline: Any) -> Any:
+    table = tomlkit.table()
+    comment = getattr(getattr(inline, "trivia", None), "comment", "")
+    if comment:
+        with contextlib.suppress(Exception):
+            table.comment(comment)
+    for key, value in inline.items():
+        if isinstance(value, InlineTable):
+            nested = tomlkit.table()
+            for nested_key, nested_value in value.items():
+                nested[nested_key] = nested_value
+            table[key] = nested
+        else:
+            table[key] = value
+    return table
+
+
+def _codex_target_snippet(command: str, args: list[str]) -> str:
+    entry = tomlkit.table()
+    entry["command"] = command
+    entry["args"] = list(args)
+    document = tomlkit.document()
+    servers = tomlkit.table()
+    servers[_TARGET_SERVER_NAME] = entry
+    document["mcp_servers"] = servers
+    return tomlkit.dumps(document)
+
+
+def _append_codex_snippet(existing_text: str, snippet: str) -> str:
+    if not existing_text:
+        return snippet
+    newline = "\r\n" if "\r\n" in existing_text else "\n"
+    updated = existing_text
+    if not updated.endswith(("\n", "\r")):
+        updated += newline
+    if not updated.endswith(("\r\n\r\n", "\n\n")):
+        updated += newline
+    return updated + snippet.replace("\n", newline)
+
+
+def _codex_semantic_parts(
+    document: dict[str, Any],
+    *,
+    target: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    roots = {key: value for key, value in document.items() if key != "mcp_servers"}
+    servers = document.get("mcp_servers")
+    if servers is None:
+        return roots, {}
+    if not isinstance(servers, dict):
+        raise AppError("invalid_client_config", f"`mcp_servers` 欄位格式不正確：{target}")
+    siblings = {key: value for key, value in servers.items() if key != _TARGET_SERVER_NAME}
+    return roots, siblings
+
+
+def _validate_codex_semantic_preservation(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    target: Path,
+) -> None:
+    before_roots, before_siblings = _codex_semantic_parts(before, target=target)
+    after_roots, after_siblings = _codex_semantic_parts(after, target=target)
+    if before_roots != after_roots:
+        raise AppError(
+            "invalid_client_config",
+            f"更新 Codex 設定會改動根級設定，已中止寫入：{target}",
+        )
+    if before_siblings != after_siblings:
+        raise AppError(
+            "invalid_client_config",
+            f"更新 Codex 設定會改動其他 MCP 伺服器設定，已中止寫入：{target}",
+        )
+    after_servers = after.get("mcp_servers")
+    if not isinstance(after_servers, dict) or not isinstance(
+        after_servers.get(_TARGET_SERVER_NAME), dict
+    ):
+        raise AppError(
+            "invalid_client_config",
+            f"更新後的 Codex 設定缺少目標 `{_TARGET_SERVER_NAME}` 條目：{target}",
+        )
+
+
 def _apply_codex_toml(target: Path, command: str, args: list[str]) -> Path | None:
-    source_path = target.resolve(strict=False) if target.is_symlink() else target
-    existing_text = source_path.read_text(encoding="utf-8") if source_path.exists() else ""
+    try:
+        source_path = target.resolve(strict=False) if target.is_symlink() else target
+        source_exists = source_path.exists()
+    except OSError as exc:
+        raise AppError("client_config_io_failed", f"無法讀取 Codex 設定檔：{target}") from exc
+    try:
+        existing_text = source_path.read_text(encoding="utf-8-sig") if source_exists else ""
+    except (OSError, UnicodeError) as exc:
+        raise AppError("client_config_io_failed", f"無法讀取 Codex 設定檔：{target}") from exc
+
+    if existing_text.strip():
+        try:
+            before_semantic = tomllib.loads(existing_text)
+        except tomllib.TOMLDecodeError as exc:
+            raise AppError(
+                "invalid_client_config",
+                f"現有 Codex 設定檔不是合法的 TOML：{target}",
+            ) from exc
+    else:
+        before_semantic = {}
+
     try:
         doc = tomlkit.parse(existing_text) if existing_text.strip() else tomlkit.document()
     except Exception as exc:
@@ -202,32 +358,59 @@ def _apply_codex_toml(target: Path, command: str, args: list[str]) -> Path | Non
         ) from exc
 
     servers = doc.get("mcp_servers")
-    if servers is None:
-        servers = tomlkit.table()
-        doc["mcp_servers"] = servers
-    if not isinstance(servers, dict):
+    if servers is not None and not isinstance(servers, dict):
         raise AppError("invalid_client_config", f"`mcp_servers` 欄位格式不正確：{target}")
 
-    existing_entry = servers.get("cityu-tronclass")
+    was_inline = isinstance(servers, InlineTable)
+    if was_inline:
+        converted = _inline_table_to_table(servers)
+        doc["mcp_servers"] = converted
+        servers = converted
+
+    existing_entry = servers.get(_TARGET_SERVER_NAME) if isinstance(servers, dict) else None
     _ensure_compatible_existing_entry(existing_entry, target)
+    expected_args = list(args)
     if isinstance(existing_entry, dict):
-        merged_args = _merge_serve_args(args, existing_entry.get("args"))
-        existing_entry["command"] = command
-        existing_entry["args"] = merged_args
-        entry = existing_entry
-    else:
+        expected_args = _merge_serve_args(args, existing_entry.get("args"))
+        try:
+            existing_entry["command"] = command
+            existing_entry["args"] = expected_args
+            updated = tomlkit.dumps(doc)
+        except Exception as exc:
+            raise AppError(
+                "invalid_client_config",
+                f"無法序列化 Codex 設定檔：{target}",
+            ) from exc
+    elif was_inline and isinstance(servers, dict):
         entry = tomlkit.table()
         entry["command"] = command
-        entry["args"] = list(args)
-        servers["cityu-tronclass"] = entry
-
-    # Validate the serialized output to avoid corrupting a user's config.
-    updated = tomlkit.dumps(doc)
+        entry["args"] = expected_args
+        try:
+            servers[_TARGET_SERVER_NAME] = entry
+            updated = tomlkit.dumps(doc)
+        except Exception as exc:
+            raise AppError(
+                "invalid_client_config",
+                f"無法序列化 Codex 設定檔：{target}",
+            ) from exc
+    else:
+        updated = _append_codex_snippet(
+            existing_text,
+            _codex_target_snippet(command, expected_args),
+        )
 
     try:
-        tomllib.loads(updated)
+        after_semantic = tomllib.loads(updated)
     except tomllib.TOMLDecodeError as exc:
         raise AppError("invalid_client_config", f"產生的 Codex TOML 驗證失敗：{exc}") from exc
+
+    _validate_codex_semantic_preservation(before_semantic, after_semantic, target=target)
+    after_entry = after_semantic["mcp_servers"][_TARGET_SERVER_NAME]
+    if after_entry.get("command") != command or after_entry.get("args") != expected_args:
+        raise AppError(
+            "invalid_client_config",
+            f"更新後的 Codex 目標設定與預期不符，已中止寫入：{target}",
+        )
 
     return _atomic_write_text_with_backup(target, updated, client_name="codex")
 
@@ -272,9 +455,22 @@ def connect_client(
         return result
 
     existing: dict[str, Any] = {}
-    source_path = target.resolve(strict=False) if target.is_symlink() else target
-    if source_path.exists():
-        raw_text = source_path.read_text(encoding="utf-8").strip()
+    try:
+        source_path = target.resolve(strict=False) if target.is_symlink() else target
+        source_exists = source_path.exists()
+    except OSError as exc:
+        raise AppError(
+            "client_config_io_failed",
+            f"無法讀取用戶端設定檔：{target}",
+        ) from exc
+    if source_exists:
+        try:
+            raw_text = source_path.read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeError) as exc:
+            raise AppError(
+                "client_config_io_failed",
+                f"無法讀取用戶端設定檔：{target}",
+            ) from exc
         if raw_text:
             try:
                 loaded = json.loads(raw_text)
@@ -327,8 +523,11 @@ def read_bundled_skill_markdown() -> str:
             return pkg_res.read_text(encoding="utf-8")
 
     repo_fallback = Path(__file__).resolve().parents[2] / "skills" / "cityu-tronclass" / "SKILL.md"
-    if repo_fallback.is_file():
-        return repo_fallback.read_text(encoding="utf-8")
+    try:
+        if repo_fallback.is_file():
+            return repo_fallback.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise AppError("skill_not_found", "找不到內建的 SKILL.md 資源檔案。") from exc
 
     raise AppError(
         "skill_not_found",

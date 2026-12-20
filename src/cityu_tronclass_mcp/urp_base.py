@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -31,6 +32,7 @@ from .http_client import (
     ensure_allowed_url,
     get_shared_circuit_breaker,
     get_shared_rate_limiter,
+    is_login_redirect_url,
     persist_cookie_jar_updates,
     request_get_with_retry,
     request_post_with_retry,
@@ -43,19 +45,59 @@ JS_REDIRECT_RE = re.compile(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]")
 LOGIN_PASSWORD_RE = re.compile(r"""<input[^>]+type\s*=\s*["']password["']""", re.IGNORECASE)
 
 
+def _reject_json_constant(constant: str) -> Any:
+    raise ValueError(f"Unsupported JSON constant: {constant}")
+
+
 def extract_js_json_value(text: str, lhs_pattern: str, default: Any = None) -> Any:
     """Extract a JSON literal assigned after `lhs_pattern` using `JSONDecoder.raw_decode`."""
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(parse_constant=_reject_json_constant)
     for match in re.finditer(lhs_pattern, text):
         rest = text[match.end() :].lstrip()
         if not rest:
             continue
         try:
-            value, _ = decoder.raw_decode(rest)
-            return value
+            value, end = decoder.raw_decode(rest)
         except ValueError:
             continue
+        # Reject JS identifier prefixes such as `nullables` or `InfinityLoop`.
+        if end < len(rest) and (rest[end].isalnum() or rest[end] in "_$"):
+            continue
+        return value
     return default
+
+
+def _is_login_target_url(url: str) -> bool:
+    if is_login_redirect_url(url):
+        return True
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host == IDENTITY_HOST:
+        return True
+    path = (parsed.path or "").lower()
+    filename = path.rsplit("/", 1)[-1]
+    return (
+        any(token in path for token in ("/login", "/signin"))
+        or filename.startswith(("login", "signin"))
+    )
+
+
+def looks_like_login_html(html: str, base_url: str = "") -> bool:
+    """Detect login redirects/forms before hidden `<script>` tags are stripped."""
+    if not html:
+        return False
+    sample = html[:50000]
+    # JS redirects often live inside `<script>`, which strip_hidden_html removes.
+    # Check them first so expired URP POST responses are not mistaken for empty data.
+    for match in JS_REDIRECT_RE.finditer(sample):
+        target = match.group(1).strip()
+        if not target:
+            continue
+        resolved = urljoin(base_url, target) if base_url else target
+        if _is_login_target_url(resolved):
+            return True
+    visible = strip_hidden_html(sample)
+    return bool(LOGIN_PASSWORD_RE.search(visible) and "<form" in visible.lower())
 
 
 class UrpBaseClient:
@@ -79,6 +121,8 @@ class UrpBaseClient:
         self.circuit_breaker = circuit_breaker or get_shared_circuit_breaker(URP_HOST)
         self._transport = transport
         self._tronclass = tronclass
+        self._default_download_broker: Any = None
+        self._default_download_broker_lock = threading.Lock()
 
     @staticmethod
     def _ensure_allowed_host(url: str) -> None:
@@ -140,12 +184,40 @@ class UrpBaseClient:
         host = (resp.url.host or "").lower()
         if host == IDENTITY_HOST:
             return True
-        path = (resp.url.path or "").lower()
-        if host == URP_HOST and any(token in path for token in ("/login", "/signin")):
-            return True
         sample = resp.text[:50000] if resp.text else ""
-        visible = strip_hidden_html(sample)
-        return bool(LOGIN_PASSWORD_RE.search(visible) and "<form" in visible.lower())
+        content_type = resp.headers.get("content-type", "").lower()
+        looks_json = "json" in content_type or sample.lstrip().startswith(("{", "["))
+        lowered_sample = sample.lower()
+        looks_html = (
+            "html" in content_type
+            or "<html" in lowered_sample
+            or "<form" in lowered_sample
+            or "<body" in lowered_sample
+        )
+        path = (resp.url.path or "").lower()
+        if (
+            host == URP_HOST
+            and not looks_json
+            and looks_html
+            and any(token in path for token in ("/login", "/signin"))
+        ):
+            return True
+        return looks_like_login_html(sample, str(resp.url))
+
+    def _ensure_urp_session_response(self, resp: httpx.Response, *, context: str) -> None:
+        """Raise `needs_browser_sso` for URP redirects, auth failures, or login pages."""
+        if 300 <= resp.status_code < 400 or resp.status_code in (401, 403):
+            raise AppError(
+                "needs_browser_sso",
+                f"{context}需要有效的 URP 會話（會話可能已過期或被重導向至登入）。",
+                hint="請執行 `cityu-tronclass-mcp login-browser` 更新 URP 會話。",
+            )
+        if self._looks_like_login_response(resp):
+            raise AppError(
+                "needs_browser_sso",
+                f"{context}回傳登入頁面，URP 會話已過期。",
+                hint="請執行 `cityu-tronclass-mcp login-browser` 更新 URP 會話。",
+            )
 
     def _follow_urp_url(self, client: httpx.Client, url: str, *, max_hops: int = 12) -> httpx.Response:
         current = url

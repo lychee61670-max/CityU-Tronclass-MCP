@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -49,6 +51,50 @@ from .urp_workflows import (
 ROOM_CONFIG_URL = f"https://{URP_HOST}/RoomManagement/Reports/Room/customizedroomrental"
 ROOM_TIMETABLE_URL = f"https://{URP_HOST}/RoomManagement/WebPage/RoomListForForm.aspx?id=DiscussionRoom"
 ROOM_AVAILABLE_URL = f"https://{URP_HOST}/RoomManagement/Reports/Room/GetAvailableRoom"
+_BOOKING_LOCK = threading.Lock()
+
+
+def _is_discussion_room_form(form_name: str) -> bool:
+    lowered = form_name.lower()
+    return (
+        any(marker in form_name for marker in ("研討室", "研讨室", "討論室", "讨论室"))
+        or "discussion room" in lowered
+    )
+
+
+def _form_campus_key(form_name: str) -> str:
+    lowered = form_name.lower()
+    if "氹仔" in form_name or "taipa" in lowered:
+        return "taipa"
+    if (
+        "金龍" in form_name
+        or "金龙" in form_name
+        or "golden dragon" in lowered
+    ):
+        return "golden_dragon"
+    return ""
+
+
+def _has_new_confirmed_application(
+    before: dict[str, str] | None,
+    after: dict[str, str] | None,
+) -> bool:
+    if before is None or after is None:
+        return False
+    numeric_before = [
+        int(number)
+        for number in before.values()
+        if str(number).strip().isdigit()
+    ]
+    max_before = max(numeric_before) if numeric_before else None
+    for row_key in set(after) - set(before):
+        number = str(after.get(row_key) or "").strip()
+        if not number.isdigit():
+            continue
+        if max_before is not None and int(number) <= max_before:
+            continue
+        return True
+    return False
 
 
 def _booking_flag(value: Any) -> bool | None:
@@ -79,6 +125,12 @@ class UrpRoomBookingMixin(UrpBaseClient):
 
     def _fetch_room_timetable(self, client: httpx.Client, day: date) -> list[dict[str, Any]]:
         page = self._follow_urp_url(client, ROOM_TIMETABLE_URL)
+        if self._looks_like_login_response(page):
+            raise AppError(
+                "needs_browser_sso",
+                "URP 會話已進入登入流程，無法讀取研討室時刻表。",
+                hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
+            )
         soup = BeautifulSoup(page.text, "html.parser")
         form_data = extract_aspnet_form_state(soup)
         form_data["ctl00$ContentPlaceHolder1$Date$txtDate"] = day.strftime("%d/%m/%Y")
@@ -111,36 +163,64 @@ class UrpRoomBookingMixin(UrpBaseClient):
             resp = self._follow_urp_url(client, next_url)
         if resp.status_code >= 400:
             raise AppError("urp_fetch_failed", f"讀取研討室時刻表失敗（HTTP {resp.status_code}）。")
+        if self._looks_like_login_response(resp):
+            raise AppError(
+                "needs_browser_sso",
+                "URP 會話已進入登入流程，無法讀取研討室時刻表。",
+                hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
+            )
         return parse_single_day_room_timetable(resp.text)
 
     @staticmethod
-    def _application_numbers(
+    def _application_snapshot(
         applications: list[dict[str, Any]],
-    ) -> set[str] | None:
-        numbers: set[str] = set()
+        *,
+        campus_key: str = "",
+    ) -> dict[str, str] | None:
+        snapshot: dict[str, str] = {}
         for item in applications:
             if not isinstance(item, dict):
                 continue
+            form_name = str(item.get("form_name") or "").strip()
+            if not _is_discussion_room_form(form_name):
+                continue
+            detected_campus = _form_campus_key(form_name)
+            if campus_key and detected_campus and detected_campus != campus_key:
+                continue
             number = str(item.get("application_no") or "").strip()
-            if not number:
+            detail_path = str(item.get("detail_path") or "").strip()
+            row_key = (
+                detail_path
+                if detail_path and "{uid}" not in detail_path
+                else (number or detail_path)
+            )
+            if not row_key:
                 return None
-            numbers.add(number)
-        return numbers
+            snapshot[row_key] = number
+        return snapshot
 
-    def _fetch_application_numbers(
+    def _fetch_application_snapshot(
         self,
         client: httpx.Client | None = None,
-    ) -> set[str] | None:
+        *,
+        campus_key: str = "",
+    ) -> dict[str, str] | None:
         try:
             if client is None:
                 with self._session_client() as verify_client:
-                    return self._fetch_application_numbers(verify_client)
+                    return self._fetch_application_snapshot(
+                        verify_client,
+                        campus_key=campus_key,
+                    )
             resp = self._follow_urp_url(client, WORKFLOW_MY_URL)
             if resp.status_code != 200 or self._looks_like_login_response(resp):
                 return None
             if not looks_like_workflow_list_page(resp.text):
                 return None
-            return self._application_numbers(parse_my_workflow_applications(resp.text))
+            return self._application_snapshot(
+                parse_my_workflow_applications(resp.text),
+                campus_key=campus_key,
+            )
         except Exception:
             return None
 
@@ -154,6 +234,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
         """List campuses' seminar rooms, busy/free slots, and availability for a requested slot."""
         campus_info = resolve_room_campus(campus)
         day = parse_booking_date(date)
+        now_dt = _urp_rooms.macau_now()
 
         start_raw = str(start_time or "").strip()
         end_raw = str(end_time or "").strip()
@@ -169,7 +250,8 @@ class UrpRoomBookingMixin(UrpBaseClient):
 
         with self._session_client() as client:
             config = self._fetch_room_config(client, campus_info)
-            in_window = config.is_in_booking_window(day)
+            past_date = day < now_dt.date()
+            in_window = config.is_in_booking_window(day) and not past_date
             open_windows = config.open_windows_for(day)
             weekday = day.isoweekday()
             base_result: dict[str, Any] = {
@@ -187,7 +269,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     "start_date": config.booking_start.isoformat(),
                     "end_date": config.booking_end.isoformat(),
                 },
-                "open": bool(open_windows),
+                "open": bool(open_windows) and not past_date,
                 "open_windows": [
                     {"start": format_minutes(start), "end": format_minutes(end)}
                     for start, end in open_windows
@@ -202,6 +284,9 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 "available_rooms": None,
                 "rooms": [],
             }
+            if past_date:
+                base_result["message"] = "所選日期已過去，無法查詢或預約。"
+                return base_result
             if not in_window:
                 base_result["message"] = (
                     f"所選日期不在目前可預約範圍（{config.booking_start.isoformat()} 至 "
@@ -214,14 +299,16 @@ class UrpRoomBookingMixin(UrpBaseClient):
 
             parsed_rooms = self._fetch_room_timetable(client, day)
 
-        now_dt = _urp_rooms.macau_now()
         current_minutes = now_dt.hour * 60 + now_dt.minute if day == now_dt.date() else None
         slot_valid_for_rules = True
         slot_message = ""
         requested_slot_info: dict[str, Any] | None = None
         if requested_start is not None and requested_end is not None:
             duration = requested_end - requested_start
-            if current_minutes is not None and requested_start < ((current_minutes + 9) // 10) * 10:
+            if requested_start % 10 != 0 or requested_end % 10 != 0:
+                slot_valid_for_rules = False
+                slot_message = "所選時間必須以 10 分鐘為步長（例如 10:00、10:10）。"
+            elif current_minutes is not None and requested_start < ((current_minutes + 9) // 10) * 10:
                 slot_valid_for_rules = False
                 slot_message = "所選時段已過去，請選擇目前時間之後的 10 分鐘步長時段。"
             elif not any(
@@ -284,8 +371,44 @@ class UrpRoomBookingMixin(UrpBaseClient):
         purpose: str = "自習",
         *,
         submit: bool = True,
+        on_before_submit: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Submit a seminar room booking through URP `服務申請` (explicit user request only)."""
+        if not submit:
+            return self._book_seminar_room_impl(
+                campus,
+                date,
+                start_time,
+                end_time,
+                room_id,
+                purpose,
+                submit=False,
+                on_before_submit=None,
+            )
+        with _BOOKING_LOCK:
+            return self._book_seminar_room_impl(
+                campus,
+                date,
+                start_time,
+                end_time,
+                room_id,
+                purpose,
+                submit=True,
+                on_before_submit=on_before_submit,
+            )
+
+    def _book_seminar_room_impl(
+        self,
+        campus: str,
+        date: str,
+        start_time: str,
+        end_time: str,
+        room_id: str,
+        purpose: str = "自習",
+        *,
+        submit: bool = True,
+        on_before_submit: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         campus_info = resolve_room_campus(campus)
         day = parse_booking_date(date)
         start_minutes = parse_time_to_minutes(start_time)
@@ -298,6 +421,12 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 "研討室預約時間必須以 10 分鐘為步長（例如 10:00、10:10）。",
             )
         now_dt = _urp_rooms.macau_now()
+        if day < now_dt.date():
+            raise AppError(
+                "date_not_bookable",
+                "無法預約已過去的日期。",
+                hint="請選擇澳門時間今天或之後的可預約日期。",
+            )
         if day == now_dt.date():
             now_minutes = now_dt.hour * 60 + now_dt.minute
             if start_minutes < ((now_minutes + 9) // 10) * 10:
@@ -505,7 +634,12 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 "Referer": form_url,
                 "Origin": f"https://{URP_HOST}",
             }
-            before_apps = self._fetch_application_numbers(client)
+            before_apps = self._fetch_application_snapshot(
+                client,
+                campus_key=campus_info.key,
+            )
+            if on_before_submit is not None:
+                on_before_submit()
             try:
                 post_resp = self._request_post_once(
                     client,
@@ -662,11 +796,12 @@ class UrpRoomBookingMixin(UrpBaseClient):
                             + (f"：{html_err}" if html_err else "。"),
                             hint="請先到 URP「我發起的申請」檢查，確認未提交後再重試。",
                         )
-                after_apps = self._fetch_application_numbers()
-                confirmed_via_list = (
-                    before_apps is not None
-                    and after_apps is not None
-                    and bool(after_apps - before_apps)
+                after_apps = self._fetch_application_snapshot(
+                    campus_key=campus_info.key,
+                )
+                confirmed_via_list = _has_new_confirmed_application(
+                    before_apps,
+                    after_apps,
                 )
                 if not confirmed_via_list:
                     raise AppError(

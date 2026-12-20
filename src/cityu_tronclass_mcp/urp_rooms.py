@@ -14,8 +14,13 @@ from bs4 import BeautifulSoup
 
 from .config import DEFAULT_TIMEZONE
 from .errors import AppError
-from .privacy import html_to_plain_text, scrub_sensitive_fields, strip_hidden_html
-from .urp_base import extract_js_json_value
+from .privacy import (
+    STUDENT_UID_TOKEN_RE,
+    html_to_plain_text,
+    scrub_sensitive_fields,
+    strip_hidden_html,
+)
+from .urp_base import extract_js_json_value, looks_like_login_html
 
 
 @dataclass(frozen=True)
@@ -419,6 +424,12 @@ def _parse_compact_time(raw: str) -> int | None:
 
 def parse_single_day_room_timetable(html: str) -> list[dict[str, Any]]:
     """Parse `RoomListForForm.aspx?id=DiscussionRoom` timetable rows."""
+    if looks_like_login_html(html):
+        raise AppError(
+            "needs_browser_sso",
+            "URP 回傳登入頁面，無法讀取研討室時刻表。",
+            hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
+        )
     soup = BeautifulSoup(html, "html.parser")
     table = soup.select_one("#ContentPlaceHolder1_uiTable")
     if table is None:
@@ -763,20 +774,32 @@ def build_room_booking_payload(
 
 
 def _redact_known_values(text: str, values: Any) -> str:
-    cleaned = text
+    cleaned = str(text or "")
     candidates: set[str] = set()
+    if isinstance(values, str):
+        values = (values,)
     for item in values or ():
         raw = str(item).strip() if item else ""
         if not raw:
             continue
         if len(raw) >= 4:
             candidates.add(raw)
-        for part in raw.split("/"):
+        for part in re.split(
+            r"\s*(?:/|／|\||\s+[-–—]\s+|\s*[–—]\s*|(?<!\d)-(?!\d))\s*",
+            raw,
+        ):
             segment = part.strip()
             if len(segment) >= 2:
                 candidates.add(segment)
     for value in sorted(candidates, key=len, reverse=True):
-        cleaned = cleaned.replace(value, "<redacted>")
+        if value:
+            cleaned = re.sub(re.escape(value), "<redacted>", cleaned, flags=re.IGNORECASE)
+    cleaned = STUDENT_UID_TOKEN_RE.sub("<redacted>", cleaned)
+    cleaned = re.sub(
+        r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        "<redacted>",
+        cleaned,
+    )
     return cleaned
 
 
@@ -825,21 +848,6 @@ def extract_booking_html_error_message(
     """Extract visible validation/rejection messages from an HTML error response."""
     if not html or "<" not in html:
         return ""
-    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
-    for selector in (
-        ".validation-summary-errors",
-        ".field-validation-error",
-        ".alert-danger",
-        ".alert-error",
-        ".error-message",
-        "#error",
-    ):
-        el = soup.select_one(selector)
-        if el is not None:
-            text = " ".join(el.get_text(" ", strip=True).split())
-            if text:
-                return _redact_known_values(scrub_sensitive_fields(text[:400]), redact_values)
-    plain = " ".join(soup.get_text(" ", strip=True).split())[:600]
     rejection_markers = (
         "超過",
         "超过",
@@ -856,6 +864,42 @@ def extract_booking_html_error_message(
         "失败",
         "失敗",
     )
+    # ASP.NET rejection alerts live in <script>alert('...')</script> and would be
+    # removed by strip_hidden_html. Only inspect alert string literals (not console.error
+    # or ordinary JS variables) to preserve the false-positive hardening.
+    raw_soup = BeautifulSoup(html, "html.parser")
+    alert_messages: list[str] = []
+    alert_re = re.compile(
+        r"(?<![\w$.])(?:window\.)?alert\s*\(\s*(['\"`])((?:\\.|(?!\1).)*)\1\s*\)",
+        re.DOTALL,
+    )
+    for script in raw_soup.find_all("script"):
+        script_text = script.string if script.string is not None else script.get_text()
+        for match in alert_re.finditer(script_text or ""):
+            message = re.sub(r"\\(['\"`\\])", r"\1", match.group(2))
+            message = " ".join(html_to_plain_text(message, max_chars=400).split())
+            if message:
+                alert_messages.append(message)
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
+    for selector in (
+        ".validation-summary-errors",
+        ".field-validation-error",
+        ".alert-danger",
+        ".alert-error",
+        ".error-message",
+        "#error",
+    ):
+        el = soup.select_one(selector)
+        if el is not None:
+            text = " ".join(el.get_text(" ", strip=True).split())
+            if text:
+                return _redact_known_values(scrub_sensitive_fields(text[:400]), redact_values)
+    for message in alert_messages:
+        if any(marker in message for marker in rejection_markers):
+            return _redact_known_values(
+                scrub_sensitive_fields(message[:400]), redact_values
+            )
+    plain = " ".join(soup.get_text(" ", strip=True).split())[:600]
     if any(marker in plain for marker in rejection_markers):
         return _redact_known_values(scrub_sensitive_fields(plain[:400]), redact_values)
     return ""

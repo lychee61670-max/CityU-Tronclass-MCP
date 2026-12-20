@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import html
 import json
@@ -11,7 +12,6 @@ import threading
 import time
 import webbrowser
 from http import HTTPStatus
-from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -102,14 +102,23 @@ def _validate_local_headers(
 
     origin = origin_header.strip().lower()
     if origin:
-        parsed = urlparse(origin)
+        try:
+            parsed = urlparse(origin)
+            origin_port = parsed.port
+        except ValueError:
+            return False
         if parsed.scheme != "http" or (parsed.hostname or "") not in {"127.0.0.1", "localhost"}:
             return False
-        if parsed.port != expected_port:
+        if (origin_port if origin_port is not None else 80) != expected_port:
             return False
     elif require_origin_match:
         return False
     return True
+
+
+def _is_cross_site_fetch_site(header_value: str) -> bool:
+    value = header_value.strip().lower()
+    return bool(value) and value not in {"same-origin", "none"}
 
 
 def _render_page(
@@ -243,6 +252,7 @@ def _render_page(
 
   <script nonce="{csp_nonce}">
     const CSRF = {json.dumps(csrf_token)};
+    let CSRF_TOKEN = CSRF;
     let SETUP_TOKEN = "";
     function showMsg(id, ok, text) {{
       const el = document.getElementById(id);
@@ -258,13 +268,15 @@ def _render_page(
       document.getElementById("saved_at").textContent = st.saved_at || "-";
     }}
     async function postForm(url, data) {{
-      data.csrf_token = CSRF;
-      if (SETUP_TOKEN && !data.setup_token) data.setup_token = SETUP_TOKEN;
-      const body = new URLSearchParams(data);
+      const payload = Object.assign({{}}, data);
+      if (CSRF_TOKEN && !payload.csrf_token) payload.csrf_token = CSRF_TOKEN;
+      const headers = {{ "Content-Type": "application/x-www-form-urlencoded" }};
+      if (SETUP_TOKEN) headers["X-Setup-Token"] = SETUP_TOKEN;
+      const body = new URLSearchParams(payload);
       const res = await fetch(url, {{
         method: "POST",
         credentials: "same-origin",
-        headers: {{ "Content-Type": "application/x-www-form-urlencoded" }},
+        headers,
         body
       }});
       return await res.json();
@@ -277,14 +289,18 @@ def _render_page(
       if (!rawToken) return;
       SETUP_TOKEN = rawToken;
       try {{
-        const res = await postForm("/api/session-auth", {{ setup_token: rawToken }});
+        const res = await postForm("/api/session-auth", {{}});
         if (res.ok) {{
-          SETUP_TOKEN = "";
+          if (res.csrf_token) CSRF_TOKEN = res.csrf_token;
           if (res.status) refreshMeta(res.status);
         }} else {{
+          SETUP_TOKEN = "";
+          CSRF_TOKEN = "";
           showMsg("global-msg", false, res.error?.message || "本地設定授權無效，請從終端重新開啟連結。");
         }}
       }} catch (_err) {{
+        SETUP_TOKEN = "";
+        CSRF_TOKEN = "";
         showMsg("global-msg", false, "無法完成本地授權握手，請重新整理頁面。");
       }}
     }})();
@@ -340,6 +356,13 @@ def _render_page(
     }}
     async function logoutSession() {{
       const res = await postForm("/api/logout", {{}});
+      const loggedOut = res.ok || (res.status && !res.status.logged_in);
+      if (loggedOut) {{
+        SETUP_TOKEN = "";
+        CSRF_TOKEN = "";
+        document.getElementById("password").value = "";
+        document.getElementById("cookie_header").value = "";
+      }}
       showMsg("global-msg", res.ok, res.ok ? "已清除本地加密會話與金鑰。" : (res.error?.message || "清除失敗"));
       if (res.status) refreshMeta(res.status);
     }}
@@ -384,16 +407,94 @@ def _make_setup_server(
     def _setup_token_ok(provided: str) -> bool:
         return bool(provided) and secrets.compare_digest(provided, effective_setup_token)
 
-    def _extract_cookie_setup_token(cookie_header: str) -> str:
-        if not cookie_header:
-            return ""
-        jar = SimpleCookie()
+    def _safe_status() -> dict[str, Any]:
         try:
-            jar.load(cookie_header)
+            return session_vault.status(include_local_path=False)
+        except Exception as exc:
+            logger.warning("Failed to read setup session status: %s", type(exc).__name__)
+            return {
+                "logged_in": False,
+                "tronclass_session": False,
+                "auth_method": None,
+                "account_hint": "",
+                "saved_at": None,
+                "cookie_count": 0,
+                "urp_session": False,
+                "urp_warning": "",
+                "library_session": False,
+                "error": {"code": "vault_unavailable", "message": "無法讀取本地會話狀態。"},
+            }
+
+    state_lock = threading.RLock()
+    logout_state = {"epoch": 0}
+
+    def _persistent_epoch() -> str:
+        marker_fn = getattr(session_vault, "logout_epoch", None)
+        if not callable(marker_fn):
+            return ""
+        try:
+            return str(marker_fn())
         except Exception:
             return ""
-        morsel = jar.get("cityu_setup_token")
-        return morsel.value if morsel is not None else ""
+
+    def _current_epoch() -> tuple[int, str]:
+        with state_lock:
+            memory_epoch = int(logout_state["epoch"])
+        return memory_epoch, _persistent_epoch()
+
+    def _commit_login(
+        epoch: tuple[int, str],
+        record: Any,
+        merger: Any | None = None,
+    ) -> None:
+        with state_lock:
+            locked = getattr(session_vault, "_locked", None)
+            lock_context = locked() if callable(locked) else contextlib.nullcontext()
+            with lock_context:
+                if (
+                    int(logout_state["epoch"]) != epoch[0]
+                    or _persistent_epoch() != epoch[1]
+                ):
+                    raise AppError(
+                        "login_superseded",
+                        "登出後已忽略先前的登入結果，請重新登入。",
+                    )
+                if merger is not None:
+                    if hasattr(session_vault, "merge_and_save"):
+                        session_vault.merge_and_save(merger)
+                    else:
+                        _save_preserving_library(merger(None))
+                else:
+                    _save_preserving_library(record)
+
+    class _StagedLibraryVault:
+        """Capture library login writes so logout can cancel them before commit."""
+
+        def __init__(self, real_vault: Any) -> None:
+            self._real = real_vault
+            self.paths = getattr(real_vault, "paths", None)
+            self.merger: Any | None = None
+
+        def _load_existing(self) -> Any:
+            if not hasattr(self._real, "load"):
+                return None
+            try:
+                return self._real.load()
+            except Exception:
+                return None
+
+        def merge_and_save(self, merger: Any) -> Any:
+            self.merger = merger
+            return merger(self._load_existing())
+
+        def load(self) -> Any:
+            return self._load_existing()
+
+        def save(self, record: Any) -> None:
+            return None
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._real, name)
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 15
@@ -427,6 +528,9 @@ def _make_setup_server(
             ):
                 self.send_error(HTTPStatus.FORBIDDEN, "Disallowed Host or Origin")
                 return
+            if _is_cross_site_fetch_site(self.headers.get("Sec-Fetch-Site", "")):
+                self.send_error(HTTPStatus.FORBIDDEN, "Cross-site GET is not allowed")
+                return
             parsed = urlparse(self.path)
             if parsed.path != "/":
                 self.send_error(HTTPStatus.NOT_FOUND)
@@ -437,15 +541,10 @@ def _make_setup_server(
                     "URL query token is disabled; open the #token=... fragment URL printed in terminal",
                 )
                 return
-            cookie_tok = _extract_cookie_setup_token(self.headers.get("Cookie", ""))
-            cookie_authed = _setup_token_ok(cookie_tok)
+            setup_authed = _setup_token_ok((self.headers.get("X-Setup-Token") or "").strip())
             csp_nonce = secrets.token_urlsafe(16)
-            csrf_token = csrf_tokens.issue()
-            initial_status = (
-                session_vault.status(include_local_path=False)
-                if cookie_authed
-                else {"logged_in": False}
-            )
+            csrf_token = csrf_tokens.issue() if setup_authed else ""
+            initial_status = _safe_status() if setup_authed else {"logged_in": False}
             body = _render_page(
                 csrf_token=csrf_token,
                 status=initial_status,
@@ -476,6 +575,9 @@ def _make_setup_server(
             ):
                 self._send_json({"ok": False, "error": {"message": "Disallowed Host or Origin"}}, code=403)
                 return
+            if _is_cross_site_fetch_site(self.headers.get("Sec-Fetch-Site", "")):
+                self._send_json({"ok": False, "error": {"message": "Cross-site request is not allowed"}}, code=403)
+                return
 
             raw_len = (self.headers.get("Content-Length") or "0").strip()
             try:
@@ -492,42 +594,56 @@ def _make_setup_server(
 
             raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
             form = {k: v[0] for k, v in parse_qs(raw_body, keep_blank_values=True).items()}
+            provided_setup_token = (
+                (self.headers.get("X-Setup-Token") or "").strip()
+                or form.get("setup_token", "")
+            )
+            if self.path == "/api/session-auth":
+                if not _setup_token_ok(provided_setup_token):
+                    self._send_json({"ok": False, "error": {"message": "Invalid setup token"}}, code=403)
+                    return
+                csrf_token = csrf_tokens.issue()
+                self._send_json(
+                    {
+                        "ok": True,
+                        "csrf_token": csrf_token,
+                        "status": _safe_status(),
+                    }
+                )
+                return
             if not csrf_tokens.validate(form.get("csrf_token", "")):
                 self._send_json({"ok": False, "error": {"message": "CSRF token 無效，請重新整理頁面。"}}, code=403)
                 return
-            provided_setup_token = (
-                form.get("setup_token", "")
-                or _extract_cookie_setup_token(self.headers.get("Cookie", ""))
-                or (self.headers.get("X-Setup-Token") or "").strip()
-            )
             if not _setup_token_ok(provided_setup_token):
                 self._send_json({"ok": False, "error": {"message": "Invalid setup token"}}, code=403)
-                return
-            if self.path == "/api/session-auth":
-                cookie_header = (
-                    f"cityu_setup_token={effective_setup_token}; HttpOnly; SameSite=Strict; Path=/"
-                )
-                self._send_json(
-                    {"ok": True, "status": session_vault.status(include_local_path=False)},
-                    headers={"Set-Cookie": cookie_header},
-                )
                 return
 
             try:
                 if self.path == "/api/login-browser":
+                    epoch = _current_epoch()
                     ephemeral = is_ephemeral_env()
-                    maybe_warn_profile_risk(ephemeral=ephemeral)
-                    record = login_via_browser(ephemeral=ephemeral)
-                    _save_preserving_library(record)
-                    self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
+                    vault_paths = getattr(session_vault, "paths", None)
+                    maybe_warn_profile_risk(ephemeral=ephemeral, paths=vault_paths)
+                    record = login_via_browser(ephemeral=ephemeral, paths=vault_paths)
+                    _commit_login(epoch, record)
+                    self._send_json({"ok": True, "status": _safe_status()})
                     return
                 if self.path == "/api/login-library":
+                    epoch = _current_epoch()
                     ephemeral = is_ephemeral_env()
-                    maybe_warn_profile_risk(ephemeral=ephemeral)
-                    login_library_via_browser(ephemeral=ephemeral, vault=session_vault)
-                    self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
+                    vault_paths = getattr(session_vault, "paths", None)
+                    maybe_warn_profile_risk(ephemeral=ephemeral, paths=vault_paths)
+                    staged = _StagedLibraryVault(session_vault)
+                    record = login_library_via_browser(
+                        ephemeral=ephemeral,
+                        paths=vault_paths,
+                        vault=staged,  # type: ignore[arg-type]
+                    )
+                    _commit_login(epoch, record, merger=staged.merger)
+                    self._send_json({"ok": True, "status": _safe_status()})
                     return
                 if self.path == "/api/login":
+                    epoch = _current_epoch()
                     try:
                         record = cas_auth.login_with_password(form.get("username", ""), form.get("password", ""))
                     except AppError as exc:
@@ -542,20 +658,21 @@ def _make_setup_server(
                             self._send_json(
                                 {
                                     **exc.to_result(),
-                                    "status": session_vault.status(include_local_path=False),
+                                    "status": _safe_status(),
                                 },
                                 code=429,
                                 headers=headers,
                             )
                             return
                         raise
-                    _save_preserving_library(record)
-                    self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
+                    _commit_login(epoch, record)
+                    self._send_json({"ok": True, "status": _safe_status()})
                     return
                 if self.path == "/api/import-cookie":
+                    epoch = _current_epoch()
                     record = cas_auth.import_cookie_header(form.get("cookie_header", ""), verify=True)
-                    _save_preserving_library(record)
-                    self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
+                    _commit_login(epoch, record)
+                    self._send_json({"ok": True, "status": _safe_status()})
                     return
                 if self.path == "/api/verify":
                     client = TronClassClient(TronClassHttpClient(session_vault))
@@ -564,18 +681,20 @@ def _make_setup_server(
                         {
                             "ok": True,
                             "semester_count": semesters["count"],
-                            "status": session_vault.status(include_local_path=False),
+                            "status": _safe_status(),
                         }
                     )
                     return
                 if self.path == "/api/logout":
-                    session_vault.clear()
-                    self._send_json({"ok": True, "status": session_vault.status(include_local_path=False)})
+                    with state_lock:
+                        logout_state["epoch"] = int(logout_state["epoch"]) + 1
+                        session_vault.clear()
+                    self._send_json({"ok": True, "status": _safe_status()})
                     return
                 self._send_json({"ok": False, "error": {"message": "Unknown endpoint"}}, code=404)
             except AppError as exc:
                 self._send_json(
-                    {**exc.to_result(), "status": session_vault.status(include_local_path=False)},
+                    {**exc.to_result(), "status": _safe_status()},
                     code=400,
                 )
             except Exception as exc:
@@ -584,7 +703,7 @@ def _make_setup_server(
                     {
                         "ok": False,
                         "error": {"code": "internal_error", "message": "操作失敗，請查看終端日誌或重試。"},
-                        "status": session_vault.status(include_local_path=False),
+                        "status": _safe_status(),
                     },
                     code=500,
                 )

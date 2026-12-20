@@ -12,10 +12,21 @@ from bs4 import BeautifulSoup
 
 from .config import URP_HOST
 from .errors import AppError
+from .http_client import is_login_redirect_url
 from .privacy import scrub_sensitive_fields
-from .urp_academic import CLASS_SELECT_STEP_URL, parse_course_selection_step
+from .urp_academic import (
+    CLASS_SELECT_STEP_URL,
+    parse_course_selection_step,
+    sanitize_student_text,
+    sanitize_table_rows,
+)
 from .urp_base import UrpBaseClient, extract_js_json_value
-from .urp_timetable import extract_aspnet_form_state, normalize_academic_year, normalize_semester_code
+from .urp_timetable import (
+    extract_aspnet_form_state,
+    normalize_academic_year,
+    normalize_semester_code,
+    option_value,
+)
 
 FLOAT_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
@@ -28,6 +39,37 @@ def _to_float_or_none(value: str) -> float | None:
         return float(cleaned)
     except ValueError:
         return None
+
+
+def _table_direct_rows(table: Any) -> list[Any]:
+    rows: list[Any] = []
+    for child in table.children:
+        name = getattr(child, "name", None)
+        if name == "tr":
+            rows.append(child)
+        elif name in {"thead", "tbody", "tfoot"}:
+            rows.extend(child.find_all("tr", recursive=False))
+    return rows
+
+
+def _normalize_year_key(value: str) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        return normalize_academic_year(cleaned)
+    except AppError:
+        return cleaned
+
+
+def _normalize_semester_key(value: str) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        return normalize_semester_code(cleaned)
+    except AppError:
+        return cleaned
 
 
 def parse_academic_records_html(html: str) -> dict[str, Any]:
@@ -47,7 +89,7 @@ def parse_academic_records_html(html: str) -> dict[str, Any]:
     pending_count = 0
     total_courses = 0
 
-    for tr in outer.find_all("tr", recursive=False):
+    for tr in _table_direct_rows(outer):
         inner = tr.select_one("table.inner")
         if inner is not None:
             sem_courses: list[dict[str, Any]] = []
@@ -55,9 +97,24 @@ def parse_academic_records_html(html: str) -> dict[str, Any]:
             sem_graded_credits = 0.0
             sem_gpa_sum = 0.0
 
-            for row in inner.find_all("tr"):
+            for row in _table_direct_rows(inner):
+                # Skip header rows (any <th> cells and no <td> data cells).
+                if row.find("th") is not None and row.find("td") is None:
+                    continue
                 cells = [" ".join(c.get_text(" ", strip=True).split()) for c in row.find_all(["th", "td"])]
-                if len(cells) < 6 or cells[0] == "科目代碼":
+                if len(cells) < 6:
+                    continue
+                code_lower = cells[0].strip().lower()
+                if code_lower in {
+                    "科目代碼",
+                    "科目代码",
+                    "課程代碼",
+                    "課程代码",
+                    "课程代码",
+                    "课程代碼",
+                    "course code",
+                    "course_code",
+                }:
                     continue
                 code, name, ctype, cr_raw, grade = cells[0], cells[1], cells[2], cells[3], cells[4]
                 gpa_raw = cells[5]
@@ -65,7 +122,14 @@ def parse_academic_records_html(html: str) -> dict[str, Any]:
 
                 cr = _to_float_or_none(cr_raw)
                 gpa = _to_float_or_none(gpa_raw)
-                is_pending = "尚無成績" in grade or "暂无成绩" in grade or gpa is None
+                grade_clean = grade.strip()
+                grade_lower = grade_clean.lower()
+                is_pending = (
+                    not grade_clean
+                    or grade_lower in {"--", "pending"}
+                    or "尚無成績" in grade_clean
+                    or "暂无成绩" in grade_clean
+                )
 
                 total_courses += 1
                 if cr is not None:
@@ -188,17 +252,27 @@ def parse_study_map_html(html: str) -> dict[str, Any]:
     content = soup.select_one("#content") or soup.body
     text = " ".join(content.get_text(" ", strip=True).split()) if content else ""
     label_el = content.find("label") if content else None
-    program_name = " ".join(label_el.get_text(" ", strip=True).split()) if label_el else ""
+    program_name = (
+        sanitize_student_text(" ".join(label_el.get_text(" ", strip=True).split()))
+        if label_el
+        else ""
+    )
 
     unpublished = "尚未發佈" in text or "尚未发布" in text
     tables_data: list[list[list[str]]] = []
     if not unpublished and content is not None:
         for tbl in content.find_all("table")[:10]:
-            rows_out: list[list[str]] = []
+            raw_rows: list[list[str]] = []
             for tr in tbl.find_all("tr"):
-                cells = [" ".join(c.get_text(" ", strip=True).split()) for c in tr.find_all(["th", "td"])]
+                cells = [
+                    " ".join(c.get_text(" ", strip=True).split())
+                    for c in tr.find_all(["th", "td"])
+                ]
                 if any(cells):
-                    rows_out.append(cells)
+                    raw_rows.append(cells)
+            if not raw_rows:
+                continue
+            rows_out = sanitize_table_rows(raw_rows)
             if rows_out:
                 tables_data.append(rows_out)
 
@@ -242,8 +316,8 @@ def parse_tuition_bills_html(html: str) -> dict[str, Any]:
                 uploads.append({"uploaded_date": cells[0], "filename": cells[1]})
 
     return {
-        "academic_year": str(year_opt["value"]) if year_opt else "",
-        "semester_code": str(sem_opt["value"]) if sem_opt else "",
+        "academic_year": option_value(year_opt),
+        "semester_code": option_value(sem_opt),
         "semester_label": sem_opt.get_text(" ", strip=True) if sem_opt else "",
         "bill_count": len(bills),
         "bills": bills,
@@ -310,15 +384,72 @@ class UrpRecordsMixin(UrpBaseClient):
         target_year = normalize_academic_year(academic_year)
         sem_norm = normalize_semester_code(semester)
         target_sem = "10" if sem_norm == "10:10" else ("20" if sem_norm == "10:20" else "")
+        target_sem_key = sem_norm
 
         with self._session_client() as client:
             resp = self._open_campus_app(client, ("繳費專區", "tuition"))
             soup = BeautifulSoup(resp.text, "html.parser")
             form_data = extract_aspnet_form_state(soup)
+            year_select = None
+            sem_select = None
+            for select in soup.find_all("select"):
+                hay = f"{select.get('id') or ''} {select.get('name') or ''}".lower()
+                if year_select is None and "ddlyear" in hay:
+                    year_select = select
+                if sem_select is None and "ddlseme" in hay:
+                    sem_select = select
+            year_field_name = (
+                str(year_select.get("name") or "ctl00$ContentPlaceHolder1$ddlYear$ddlYears")
+                if year_select is not None
+                else "ctl00$ContentPlaceHolder1$ddlYear$ddlYears"
+            )
+            sem_field_name = (
+                str(sem_select.get("name") or "ctl00$ContentPlaceHolder1$ddlSeme")
+                if sem_select is not None
+                else "ctl00$ContentPlaceHolder1$ddlSeme"
+            )
             if target_year:
-                form_data["ctl00$ContentPlaceHolder1$ddlYear$ddlYears"] = target_year
+                year_options = year_select.find_all("option") if year_select is not None else []
+                matched_year = ""
+                for opt in year_options:
+                    value = option_value(opt)
+                    if value == target_year:
+                        matched_year = value
+                        break
+                if not matched_year:
+                    for opt in year_options:
+                        value = option_value(opt)
+                        if _normalize_year_key(value) == target_year:
+                            matched_year = value
+                            break
+                if not matched_year:
+                    raise AppError(
+                        "semester_not_available",
+                        f"URP 繳費專區目前不提供學年 `{academic_year}`。",
+                        hint="請確認可查詢的學年後再試。",
+                    )
+                form_data[year_field_name] = matched_year
             if target_sem:
-                form_data["ctl00$ContentPlaceHolder1$ddlSeme"] = target_sem
+                sem_options = sem_select.find_all("option") if sem_select is not None else []
+                matched_sem = ""
+                for opt in sem_options:
+                    value = option_value(opt)
+                    if value == target_sem:
+                        matched_sem = value
+                        break
+                if not matched_sem:
+                    for opt in sem_options:
+                        value = option_value(opt)
+                        if _normalize_semester_key(value) == target_sem_key:
+                            matched_sem = value
+                            break
+                if not matched_sem:
+                    raise AppError(
+                        "semester_not_available",
+                        f"URP 繳費專區目前不提供學期 `{semester}`。",
+                        hint="請確認可查詢的學期後再試。",
+                    )
+                form_data[sem_field_name] = matched_sem
             form_data["ctl00$ContentPlaceHolder1$btnQry"] = "查詢"
             query_url = str(resp.url)
             self._ensure_allowed_host(query_url)
@@ -329,15 +460,29 @@ class UrpRecordsMixin(UrpBaseClient):
             if 300 <= post_resp.status_code < 400:
                 location = post_resp.headers.get("location", "")
                 if not location:
-                    raise AppError("urp_fetch_failed", "查詢繳費專區時收到缺少目標的重新導向。")
+                    raise AppError(
+                        "needs_browser_sso",
+                        "查詢繳費專區時收到登入重新導向，URP 會話可能已過期。",
+                        hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
+                    )
                 next_url = urljoin(query_url, location)
-                if self._looks_like_login_response(post_resp) or "/login" in urlparse(next_url).path.lower():
+                if (
+                    self._looks_like_login_response(post_resp)
+                    or is_login_redirect_url(next_url)
+                    or "/login" in urlparse(next_url).path.lower()
+                ):
                     raise AppError(
                         "needs_browser_sso",
                         "URP 繳費專區會話已過期。",
                         hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
                     )
                 post_resp = self._follow_urp_url(client, next_url)
+            if post_resp.status_code in (401, 403):
+                raise AppError(
+                    "needs_browser_sso",
+                    "URP 繳費專區會話已過期或無權存取。",
+                    hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
+                )
             if post_resp.status_code >= 400:
                 raise AppError("urp_fetch_failed", f"查詢繳費專區失敗（HTTP {post_resp.status_code}）。")
             if self._looks_like_login_response(post_resp):
@@ -348,6 +493,18 @@ class UrpRecordsMixin(UrpBaseClient):
                 )
 
         parsed = parse_tuition_bills_html(post_resp.text)
+        if target_year and _normalize_year_key(parsed.get("academic_year", "")) != target_year:
+            raise AppError(
+                "semester_not_available",
+                f"URP 繳費專區未能切換至指定學年 `{academic_year}`。",
+                hint="請確認該學年是否已開放查詢後再試。",
+            )
+        if target_sem_key and _normalize_semester_key(parsed.get("semester_code", "")) != target_sem_key:
+            raise AppError(
+                "semester_not_available",
+                f"URP 繳費專區未能切換至指定學期 `{semester}`。",
+                hint="請確認該學期是否已開放查詢後再試。",
+            )
         return {
             "ok": True,
             "source_url": f"https://{URP_HOST}{post_resp.url.path}",
@@ -366,12 +523,7 @@ class UrpRecordsMixin(UrpBaseClient):
                 )
             except httpx.HTTPError as exc:
                 raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
-        if resp.status_code in (401, 403):
-            raise AppError(
-                "needs_browser_sso",
-                "URP 選課資訊需要有效的 URP 會話。",
-                hint="請執行 `cityu-tronclass-mcp login-browser` 更新 URP 會話。",
-            )
+        self._ensure_urp_session_response(resp, context="URP 選課階段資訊")
         if resp.status_code >= 400:
             raise AppError("urp_fetch_failed", f"讀取選課階段資訊失敗（HTTP {resp.status_code}）。")
         try:
@@ -431,6 +583,7 @@ class UrpRecordsMixin(UrpBaseClient):
                 )
             except httpx.HTTPError as exc:
                 raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
+            self._ensure_urp_session_response(api_resp, context="URP 教師輔導時間")
             if api_resp.status_code >= 400:
                 raise AppError("urp_fetch_failed", f"查詢教師輔導時間失敗（HTTP {api_resp.status_code}）。")
             try:

@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import docx
 import httpx
 import pytest
-from pptx import Presentation
 
 from cityu_tronclass_mcp.config import resolve_paths
 from cityu_tronclass_mcp.errors import AppError
@@ -17,6 +15,9 @@ from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 
 def test_extract_pptx_docx_and_txt(tmp_path: Path) -> None:
+    docx = pytest.importorskip("docx")
+    pp = pytest.importorskip("pptx")
+    Presentation = pp.Presentation
     pptx_path = tmp_path / "lecture1.pptx"
     prs = Presentation()
     slide = prs.slides.add_slide(prs.slide_layouts[1])

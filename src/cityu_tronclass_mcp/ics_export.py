@@ -23,6 +23,7 @@ from .urp_timetable import TimetableSession
 
 MAX_COURSE_WEEKS = 30
 MAX_MEETINGS_INPUT = 100
+PURE_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def _parse_hhmm(value: str) -> time:
@@ -58,6 +59,12 @@ def _parse_iso_datetime(value: str, tz: ZoneInfo) -> datetime | None:
     text = value.strip()
     if not text:
         return None
+    if PURE_DATE_RE.fullmatch(text):
+        try:
+            parsed_date = date.fromisoformat(text)
+        except ValueError:
+            return None
+        return datetime.combine(parsed_date, time(23, 59), tzinfo=tz)
     if text.endswith("Z"):
         text = f"{text[:-1]}+00:00"
     try:
@@ -72,6 +79,18 @@ def _parse_iso_datetime(value: str, tz: ZoneInfo) -> datetime | None:
 def _single_line(value: str, *, max_chars: int = 500) -> str:
     cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or ""))
     return " ".join(cleaned.split())[:max_chars]
+
+
+def _description_text(lines: list[str], *, max_chars: int = 2000) -> str:
+    cleaned_lines = [_single_line(line, max_chars=500) for line in lines]
+    return "\n".join(line for line in cleaned_lines if line)[:max_chars]
+
+
+def _unique_uid_hash(base_seed: str, seen: dict[str, int]) -> str:
+    occurrence = seen.get(base_seed, 0)
+    seen[base_seed] = occurrence + 1
+    seed = base_seed if occurrence == 0 else f"{base_seed}|dup|{occurrence}"
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
 
 class CourseMeeting(BaseModel):
@@ -120,6 +139,8 @@ def _add_valarm(event: Event, reminder_minutes: int, description: str) -> None:
 
 
 def _render_ics_text(cal: Calendar) -> str:
+    if not any(component.name == "VEVENT" for component in cal.walk()):
+        raise AppError("empty_calendar_events", "沒有任何可匯出的日曆事件。")
     cal.add_missing_timezones()
     raw = cal.to_ical().decode("utf-8")
     normalized = raw.replace("\r\n", "\n").replace("\r", "").replace("\n", "\r\n")
@@ -162,6 +183,7 @@ def build_timetable_ics(
     skipped_holidays = 0
     skipped_before_start = 0
     now_utc = datetime.now(UTC)
+    uid_counts: dict[str, int] = {}
 
     for meeting in meetings:
         start_t = _parse_hhmm(meeting.start_time)
@@ -185,8 +207,12 @@ def build_timetable_ics(
             dt_start = datetime.combine(class_date, start_t, tzinfo=tz)
             dt_end = datetime.combine(class_date + timedelta(days=end_day_offset), end_t, tzinfo=tz)
 
-            uid_seed = f"{meeting.course_code or meeting.course_name}|{class_date.isoformat()}|{start_t.isoformat()}"
-            uid_hash = hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:16]
+            uid_seed = (
+                f"{meeting.course_code or meeting.course_name}|{class_date.isoformat()}|"
+                f"{start_t.isoformat()}|{end_t.isoformat()}|{end_day_offset}|"
+                f"{_single_line(meeting.location, max_chars=300)}"
+            )
+            uid_hash = _unique_uid_hash(uid_seed, uid_counts)
 
             event = Event()
             event.add("uid", f"cityu-class-{uid_hash}@cityu-tronclass-mcp")
@@ -211,12 +237,14 @@ def build_timetable_ics(
                 desc_lines.append(f"授課教師：{meeting.instructor}")
             if meeting.notes:
                 desc_lines.append(f"備註：{meeting.notes}")
-            event.add("description", "\n".join(desc_lines))
+            event.add("description", _description_text(desc_lines))
 
             _add_valarm(event, reminder_minutes, f"即將上課：{summary}")
             cal.add_component(event)
             created_events += 1
 
+    if created_events == 0:
+        raise AppError("empty_calendar_events", "沒有符合條件可匯出的課程事件，無法生成 .ics。")
     ics_text = _render_ics_text(cal)
     summary_info = {
         "calendar_name": calendar_name,
@@ -248,6 +276,7 @@ def build_todos_ics(
 
     created_events = 0
     skipped_without_due = 0
+    uid_counts: dict[str, int] = {}
 
     for item in todos:
         raw_due = str(item.get("end_time") or item.get("due_date") or "").strip()
@@ -268,8 +297,12 @@ def build_todos_ics(
         )
         start_dt = due_dt - timedelta(minutes=30)
 
-        uid_seed = f"todo|id|{item_id}" if item_id else f"todo|{course_id}|{title}"
-        uid_hash = hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:16]
+        uid_seed = (
+            f"todo|{todo_type}|{course_id}|id|{item_id}"
+            if item_id
+            else f"todo|{todo_type}|{course_id}|{title}"
+        )
+        uid_hash = _unique_uid_hash(uid_seed, uid_counts)
 
         event = Event()
         event.add("uid", f"cityu-ddl-{uid_hash}@cityu-tronclass-mcp")
@@ -282,12 +315,14 @@ def build_todos_ics(
         desc_lines = [f"類型：{todo_type}", f"截止時間：{due_dt.strftime('%Y-%m-%d %H:%M %Z')}"]
         if course_id:
             desc_lines.append(f"課程頁面：{BASE_URL}/course/{course_id}/content#/")
-        event.add("description", "\n".join(desc_lines))
+        event.add("description", _description_text(desc_lines))
 
         _add_valarm(event, reminder_minutes, f"作業即將截止：{summary}")
         cal.add_component(event)
         created_events += 1
 
+    if created_events == 0:
+        raise AppError("empty_calendar_events", "沒有任何可匯出的作業截止事件，無法生成 .ics。")
     ics_text = _render_ics_text(cal)
     summary_info = {
         "calendar_name": calendar_name,
@@ -319,6 +354,7 @@ def build_sessions_ics(
     created_events = 0
     skipped_cancelled = 0
     skipped_invalid_time = 0
+    uid_counts: dict[str, int] = {}
     for item in sessions:
         if item.is_cancelled and not include_cancelled:
             skipped_cancelled += 1
@@ -340,7 +376,7 @@ def build_sessions_ics(
             f"urp|{item.date}|{item.start_time}|{item.course_name}|"
             f"{item.session_tag}|{int(item.is_cancelled)}"
         )
-        uid_hash = hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:16]
+        uid_hash = _unique_uid_hash(uid_seed, uid_counts)
 
         summary_title = _single_line(
             f"[{item.session_tag}] {item.course_name}" if item.session_tag else item.course_name,
@@ -366,12 +402,14 @@ def build_sessions_ics(
         if item.holiday_note:
             desc_lines.append(f"當日備註：{item.holiday_note}")
         if desc_lines:
-            event.add("description", "\n".join(desc_lines))
+            event.add("description", _description_text(desc_lines))
 
         _add_valarm(event, reminder_minutes, f"即將上課：{summary_title}")
         cal.add_component(event)
         created_events += 1
 
+    if created_events == 0:
+        raise AppError("empty_calendar_events", "沒有任何可匯出的課程事件，無法生成 .ics。")
     ics_text = _render_ics_text(cal)
     summary_info = {
         "calendar_name": calendar_name,
@@ -388,6 +426,40 @@ def build_sessions_ics(
 def _is_fs_root(path: Path) -> bool:
     resolved = path.resolve()
     return bool(resolved.anchor) and resolved == Path(resolved.anchor)
+
+
+def _reject_symlink_components(path: Path) -> None:
+    """Reject a symlink at the target or any of its parent components (lexically, before resolve)."""
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    parts = absolute.parts
+    if not parts:
+        return
+    current = Path(parts[0])
+    for part in parts[1:]:
+        current = current / part
+        try:
+            if current.is_symlink():
+                raise AppError(
+                    "invalid_output_path",
+                    f"拒絕透過符號連結匯出：{current}",
+                )
+        except OSError as exc:
+            raise AppError(
+                "invalid_output_path",
+                f"無法安全檢查匯出路徑：{current}",
+            ) from exc
+
+
+def _resolve_allowed_roots(raw_roots: list[Path]) -> list[Path]:
+    roots: list[Path] = []
+    for root in raw_roots:
+        expanded = Path(root).expanduser()
+        if _is_fs_root(expanded):
+            continue
+        resolved = expanded.resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
 
 
 def get_allowed_export_roots(*, include_cwd: bool = False) -> list[Path]:
@@ -441,17 +513,13 @@ def resolve_safe_ics_output_path(
         )
 
     raw_roots = allowed_roots if allowed_roots is not None else get_allowed_export_roots(include_cwd=include_cwd)
-    roots = [r.resolve() for r in raw_roots if not _is_fs_root(r)]
+    roots = _resolve_allowed_roots(raw_roots)
     if not roots:
         raise AppError("disallowed_output_path", "找不到安全的 .ics 匯出目錄（已拒絕檔案系統根目錄）。")
 
     base = roots[0] if not candidate.is_absolute() else None
     target_candidate = (base / candidate) if base is not None else candidate
-    if target_candidate.is_symlink():
-        raise AppError(
-            "invalid_output_path",
-            f"拒絕透過符號連結匯出：{target_candidate}",
-        )
+    _reject_symlink_components(target_candidate)
     resolved = target_candidate.resolve()
     if resolved.suffix.lower() != ".ics":
         raise AppError(
@@ -485,18 +553,60 @@ def resolve_safe_ics_output_path(
     return resolved, matched_root
 
 
-def write_ics_file(ics_text: str, output_path: Path, *, overwrite: bool = True) -> Path:
+def _validate_ics_write_target(
+    output_path: Path,
+    *,
+    allowed_roots: list[Path] | None = None,
+) -> Path:
+    candidate = Path(output_path).expanduser()
+    if candidate.suffix.lower() != ".ics":
+        raise AppError(
+            "invalid_output_path",
+            "匯出檔案副檔名必須為 `.ics`。",
+            hint="請提供以 `.ics` 結尾的檔名或路徑。",
+        )
+    roots: list[Path] = []
+    if allowed_roots is not None:
+        roots = _resolve_allowed_roots(allowed_roots)
+        if not roots:
+            raise AppError("disallowed_output_path", "找不到安全的 .ics 匯出目錄（已拒絕檔案系統根目錄）。")
+        if not candidate.is_absolute():
+            candidate = roots[0] / candidate
+    _reject_symlink_components(candidate)
+    resolved = candidate.resolve()
+    if resolved.suffix.lower() != ".ics":
+        raise AppError(
+            "invalid_output_path",
+            "匯出檔案副檔名必須為 `.ics`（解析符號連結後亦須符合）。",
+        )
+    if allowed_roots is not None and not any(
+        resolved == root or resolved.is_relative_to(root) for root in roots
+    ):
+        raise AppError(
+            "disallowed_output_path",
+            f"拒絕寫入允許目錄以外的路徑：{resolved}",
+        )
+    return resolved
+
+
+def write_ics_file(
+    ics_text: str,
+    output_path: Path,
+    *,
+    overwrite: bool = True,
+    allowed_roots: list[Path] | None = None,
+) -> Path:
     """Atomically write .ics content preserving CRLF line endings."""
-    if output_path.is_symlink():
-        raise AppError("invalid_output_path", f"拒絕透過符號連結匯出：{output_path}")
-    resolved = output_path.expanduser().resolve()
+    resolved = _validate_ics_write_target(output_path, allowed_roots=allowed_roots)
     resolved.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".ics_", suffix=".tmp", dir=str(resolved.parent))
-    os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        with tmp_path.open("w", encoding="utf-8", newline="") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(ics_text)
+        # Re-validate immediately before the atomic replace/link to close TOCTOU
+        # races where a parent directory was swapped for a symlink after mkdir.
+        resolved = _validate_ics_write_target(resolved, allowed_roots=allowed_roots)
         if overwrite:
             os.replace(tmp_path, resolved)
         else:

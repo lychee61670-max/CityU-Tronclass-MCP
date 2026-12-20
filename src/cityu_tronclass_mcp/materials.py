@@ -25,6 +25,7 @@ from .config import ALLOWED_MEDIA_HOSTS, BASE_URL, AppPaths, resolve_paths
 from .errors import AppError
 from .http_client import (
     TronClassHttpClient,
+    _looks_like_login_html,
     ensure_allowed_url,
     is_login_redirect_url,
     stream_download_verified,
@@ -47,6 +48,7 @@ TEXT_EXTENSIONS = frozenset({".txt", ".md", ".csv", ".json", ".xml", ".html", ".
 CD_FILENAME_RE = re.compile(r"""filename\*?=(?:UTF-8''|"?)([^";]+)""", re.IGNORECASE)
 UPLOAD_ORPHAN_RE = re.compile(r"^\.?upload_(\d+)(?:_.*)?\.download$")
 UPLOAD_CACHE_META_RE = re.compile(r"^upload_(\d+)\.meta\.json$")
+UPLOAD_CACHE_FILE_RE = re.compile(r"^upload_(\d+)\..+$")
 
 _UPLOAD_LOCKS_GUARD = threading.Lock()
 _UPLOAD_LOCKS: dict[tuple[Path, int], threading.Lock] = {}
@@ -214,134 +216,158 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
     ext = Path(filename or file_path.name).suffix.lower()
 
     if ext == ".pdf":
-        reader = PdfReader(str(file_path))
-        total_pages = len(reader.pages)
-        if total_pages > MAX_PDF_PAGES:
+        try:
+            reader = PdfReader(str(file_path))
+            total_pages = len(reader.pages)
+            if total_pages > MAX_PDF_PAGES:
+                raise AppError(
+                    "document_too_complex",
+                    f"PDF 頁數超過 {MAX_PDF_PAGES} 頁安全上限，已拒絕解析。",
+                )
+            chunks: list[str] = []
+            non_ws = 0
+            total_chars = 0
+            truncated = False
+            for idx, page in enumerate(reader.pages, start=1):
+                text = (page.extract_text() or "").strip()
+                non_ws += len("".join(text.split()))
+                if text:
+                    block = f"--- Page {idx} ---\n{text}"
+                    if total_chars + len(block) > MAX_EXTRACTED_CHARS:
+                        remaining = MAX_EXTRACTED_CHARS - total_chars
+                        if remaining > 0:
+                            chunks.append(block[:remaining])
+                            total_chars += remaining
+                        truncated = True
+                        break
+                    chunks.append(block)
+                    total_chars += len(block)
+            full_text = "\n\n".join(chunks)
+            needs_visual = non_ws < 40
+            meta: dict[str, Any] = {
+                "supported_text": True,
+                "format": "pdf",
+                "total_pages": total_pages,
+                "needs_visual_review": needs_visual,
+                "truncated": truncated,
+            }
+            if needs_visual:
+                meta["note"] = "此 PDF 提取出的純文字極少，可能為掃描圖片或向量簡報。"
+            return full_text, meta
+        except AppError:
+            raise
+        except Exception as exc:
             raise AppError(
-                "document_too_complex",
-                f"PDF 頁數超過 {MAX_PDF_PAGES} 頁安全上限，已拒絕解析。",
-            )
-        chunks: list[str] = []
-        non_ws = 0
-        total_chars = 0
-        truncated = False
-        for idx, page in enumerate(reader.pages, start=1):
-            text = (page.extract_text() or "").strip()
-            non_ws += len("".join(text.split()))
-            if text:
-                block = f"--- Page {idx} ---\n{text}"
-                if total_chars + len(block) > MAX_EXTRACTED_CHARS:
-                    remaining = MAX_EXTRACTED_CHARS - total_chars
-                    if remaining > 0:
-                        chunks.append(block[:remaining])
-                        total_chars += remaining
-                    truncated = True
-                    break
-                chunks.append(block)
-                total_chars += len(block)
-        full_text = "\n\n".join(chunks)
-        needs_visual = non_ws < 40
-        meta: dict[str, Any] = {
-            "supported_text": True,
-            "format": "pdf",
-            "total_pages": total_pages,
-            "needs_visual_review": needs_visual,
-            "truncated": truncated,
-        }
-        if needs_visual:
-            meta["note"] = "此 PDF 提取出的純文字極少，可能為掃描圖片或向量簡報。"
-        return full_text, meta
+                "document_parse_failed",
+                f"PDF 文件解析失敗（可能已損壞或加密）：{type(exc).__name__}。",
+            ) from exc
 
     if ext == ".pptx":
         _validate_office_archive(file_path)
         presentation_cls = _load_pptx_presentation()
-        prs = presentation_cls(str(file_path))
-        total_slides = len(prs.slides)
-        if total_slides > MAX_PPTX_SLIDES:
+        try:
+            prs = presentation_cls(str(file_path))
+            total_slides = len(prs.slides)
+            if total_slides > MAX_PPTX_SLIDES:
+                raise AppError(
+                    "document_too_complex",
+                    f"簡報頁數超過 {MAX_PPTX_SLIDES} 頁安全上限，已拒絕解析。",
+                )
+            slides_text: list[str] = []
+            total_chars = 0
+            truncated = False
+            for idx, slide in enumerate(prs.slides, start=1):
+                lines: list[str] = []
+                for shape in slide.shapes:
+                    if getattr(shape, "has_text_frame", False):
+                        for para in shape.text_frame.paragraphs:
+                            txt = " ".join(para.text.split())
+                            if txt:
+                                lines.append(txt)
+                    if getattr(shape, "has_table", False):
+                        for row in shape.table.rows:
+                            cells = [" ".join(cell.text.split()) for cell in row.cells]
+                            if any(cells):
+                                lines.append(" | ".join(cells))
+                if getattr(slide, "has_notes_slide", False):
+                    notes_frame = getattr(slide.notes_slide, "notes_text_frame", None)
+                    if notes_frame and notes_frame.text.strip():
+                        lines.append(f"[講者備忘] {' '.join(notes_frame.text.split())}")
+                if lines:
+                    block = f"--- Slide {idx} ---\n" + "\n".join(lines)
+                    if total_chars + len(block) > MAX_EXTRACTED_CHARS:
+                        remaining = MAX_EXTRACTED_CHARS - total_chars
+                        if remaining > 0:
+                            slides_text.append(block[:remaining])
+                        truncated = True
+                        break
+                    slides_text.append(block)
+                    total_chars += len(block)
+            return "\n\n".join(slides_text), {
+                "supported_text": True,
+                "format": "pptx",
+                "total_slides": total_slides,
+                "truncated": truncated,
+            }
+        except AppError:
+            raise
+        except Exception as exc:
             raise AppError(
-                "document_too_complex",
-                f"簡報頁數超過 {MAX_PPTX_SLIDES} 頁安全上限，已拒絕解析。",
-            )
-        slides_text: list[str] = []
-        total_chars = 0
-        truncated = False
-        for idx, slide in enumerate(prs.slides, start=1):
-            lines: list[str] = []
-            for shape in slide.shapes:
-                if getattr(shape, "has_text_frame", False):
-                    for para in shape.text_frame.paragraphs:
-                        txt = " ".join(para.text.split())
-                        if txt:
-                            lines.append(txt)
-                if getattr(shape, "has_table", False):
-                    for row in shape.table.rows:
-                        cells = [" ".join(cell.text.split()) for cell in row.cells]
-                        if any(cells):
-                            lines.append(" | ".join(cells))
-            if getattr(slide, "has_notes_slide", False):
-                notes_frame = getattr(slide.notes_slide, "notes_text_frame", None)
-                if notes_frame and notes_frame.text.strip():
-                    lines.append(f"[講者備忘] {' '.join(notes_frame.text.split())}")
-            if lines:
-                block = f"--- Slide {idx} ---\n" + "\n".join(lines)
-                if total_chars + len(block) > MAX_EXTRACTED_CHARS:
-                    remaining = MAX_EXTRACTED_CHARS - total_chars
-                    if remaining > 0:
-                        slides_text.append(block[:remaining])
-                    truncated = True
-                    break
-                slides_text.append(block)
-                total_chars += len(block)
-        return "\n\n".join(slides_text), {
-            "supported_text": True,
-            "format": "pptx",
-            "total_slides": total_slides,
-            "truncated": truncated,
-        }
+                "document_parse_failed",
+                f"簡報文件解析失敗（可能已損壞或加密）：{type(exc).__name__}。",
+            ) from exc
 
     if ext == ".docx":
         _validate_office_archive(file_path)
         docx_mod = _load_docx_module()
-        document = docx_mod.Document(str(file_path))
-        parts: list[str] = []
-        total_chars = 0
-        truncated = False
-        for para in document.paragraphs:
-            txt = " ".join(para.text.split())
-            if txt:
-                parts.append(txt)
-                total_chars += len(txt) + 1
-                if total_chars >= MAX_EXTRACTED_CHARS:
-                    truncated = True
-                    break
-        if not truncated:
-            for table in document.tables:
-                for row in table.rows:
-                    cells = [" ".join(cell.text.split()) for cell in row.cells]
-                    if any(cells):
-                        line = " | ".join(cells)
-                        parts.append(line)
-                        total_chars += len(line) + 1
-                        if total_chars >= MAX_EXTRACTED_CHARS:
-                            truncated = True
+        try:
+            document = docx_mod.Document(str(file_path))
+            parts: list[str] = []
+            total_chars = 0
+            truncated = False
+            for para in document.paragraphs:
+                txt = " ".join(para.text.split())
+                if txt:
+                    parts.append(txt)
+                    total_chars += len(txt) + 1
+                    if total_chars >= MAX_EXTRACTED_CHARS:
+                        truncated = True
+                        break
+            if not truncated:
+                for table in document.tables:
+                    for row in table.rows:
+                        cells = [" ".join(cell.text.split()) for cell in row.cells]
+                        if any(cells):
+                            line = " | ".join(cells)
+                            parts.append(line)
+                            total_chars += len(line) + 1
+                            if total_chars >= MAX_EXTRACTED_CHARS:
+                                truncated = True
+                                break
+                        if truncated:
                             break
                     if truncated:
                         break
-                if truncated:
-                    break
-        text, cut_again = _truncate_text("\n".join(parts))
-        return text, {
-            "supported_text": True,
-            "format": "docx",
-            "paragraph_count": len(document.paragraphs),
-            "table_count": len(document.tables),
-            "truncated": truncated or cut_again,
-        }
+            text, cut_again = _truncate_text("\n".join(parts))
+            return text, {
+                "supported_text": True,
+                "format": "docx",
+                "paragraph_count": len(document.paragraphs),
+                "table_count": len(document.tables),
+                "truncated": truncated or cut_again,
+            }
+        except AppError:
+            raise
+        except Exception as exc:
+            raise AppError(
+                "document_parse_failed",
+                f"Word 文件解析失敗（可能已損壞或加密）：{type(exc).__name__}。",
+            ) from exc
 
     if ext in TEXT_EXTENSIONS:
         raw = file_path.read_bytes()
         decoded = ""
-        for enc in ("utf-8", "utf-8-sig", "gb18030", "latin-1"):
+        for enc in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
             try:
                 decoded = raw.decode(enc)
                 break
@@ -524,41 +550,54 @@ def purge_expired_material_cache(
         else:
             removed += _unlink_orphan_if_stale(orphan)
 
-    if cache_ttl_seconds <= 0:
-        return removed
-
-    for meta_path in list(target_dir.glob("upload_*.meta.json")):
-        match = UPLOAD_CACHE_META_RE.match(meta_path.name)
-        if match is None:
-            continue
-        with upload_lock(target_dir, int(match.group(1))):
-            expired = False
-            cached_name = ""
-            extracted_name = ""
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                cached_name = str(meta.get("cached_file") or "")
-                extracted_name = str(meta.get("extracted_file") or "")
-                cached_at = float(meta.get("cached_at") or 0)
-                if (time.time() - cached_at) >= cache_ttl_seconds:
-                    expired = True
-            except Exception:
-                expired = True
-
-            if not expired:
+    if cache_ttl_seconds > 0:
+        for meta_path in list(target_dir.glob("upload_*.meta.json")):
+            match = UPLOAD_CACHE_META_RE.match(meta_path.name)
+            if match is None:
                 continue
+            with upload_lock(target_dir, int(match.group(1))):
+                expired = False
+                cached_name = ""
+                extracted_name = ""
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    cached_name = str(meta.get("cached_file") or "")
+                    extracted_name = str(meta.get("extracted_file") or "")
+                    cached_at = float(meta.get("cached_at") or 0)
+                    if (time.time() - cached_at) >= cache_ttl_seconds:
+                        expired = True
+                except Exception:
+                    expired = True
 
-            for name in (cached_name, extracted_name):
-                if name:
-                    rel = target_dir / Path(name).name
-                    with contextlib.suppress(OSError):
-                        if rel.exists():
-                            rel.unlink()
-                            removed += 1
-            with contextlib.suppress(OSError):
-                if meta_path.exists():
-                    meta_path.unlink()
+                if not expired:
+                    continue
+
+                for name in (cached_name, extracted_name):
+                    if name:
+                        rel = target_dir / Path(name).name
+                        with contextlib.suppress(OSError):
+                            if rel.exists():
+                                rel.unlink()
+                                removed += 1
+                with contextlib.suppress(OSError):
+                    if meta_path.exists():
+                        meta_path.unlink()
+                        removed += 1
+
+    for cache_file in list(target_dir.glob("upload_*")):
+        match = UPLOAD_CACHE_FILE_RE.match(cache_file.name)
+        if match is None or cache_file.name.endswith(".meta.json") or not cache_file.is_file():
+            continue
+        upload_id = int(match.group(1))
+        with upload_lock(target_dir, upload_id):
+            if _meta_file_path(target_dir, upload_id).exists():
+                continue
+            try:
+                if cache_file.is_file():
+                    cache_file.unlink()
                     removed += 1
+            except OSError:
+                pass
 
     return removed
 
@@ -681,6 +720,7 @@ def _download_upload_to_staged_path(
     resolved_name = _safe_filename(filename_hint, "") if filename_hint.strip() else ""
     client = http_client or TronClassHttpClient(vault)
     signed_redirect_url: str | None = None
+    downloaded_head = b""
 
     with client.stream_first_hop(blob_path, accept="*/*", timeout=30.0) as (
         status_code,
@@ -714,6 +754,7 @@ def _download_upload_to_staged_path(
             if content_len.isdigit() and int(content_len) > MAX_MATERIAL_BYTES:
                 raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
             total = 0
+            head = bytearray()
             with staged_path.open("wb") as fh:
                 for chunk in iter_bytes_fn(chunk_size=65536):
                     if not chunk:
@@ -721,7 +762,30 @@ def _download_upload_to_staged_path(
                     total += len(chunk)
                     if total > MAX_MATERIAL_BYTES:
                         raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
+                    if len(head) < 8192:
+                        head.extend(chunk[: 8192 - len(head)])
                     fh.write(chunk)
+            downloaded_head = bytes(head)
+            content_type = headers_lower.get("content-type", "").lower()
+            if is_login_redirect_url(final_url) or _looks_like_login_html(downloaded_head):
+                raise AppError(
+                    "not_authenticated",
+                    "課件下載會話已失效：伺服器回傳登入頁面而非檔案。",
+                    hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                )
+            if (
+                resolved_name.lower().endswith(".pdf") or "application/pdf" in content_type
+            ) and not downloaded_head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-"):
+                if downloaded_head.lstrip().startswith(b"<"):
+                    raise AppError(
+                        "not_authenticated",
+                        "課件下載會話已失效：伺服器回傳 HTML 頁面而非 PDF。",
+                        hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+                    )
+                raise AppError(
+                    "download_failed",
+                    "下載內容不是有效的 PDF 檔案（缺少 %PDF- 標頭）。",
+                )
 
     if signed_redirect_url is not None:
         _, headers_lower, final_url = stream_download_verified(
@@ -735,6 +799,7 @@ def _download_upload_to_staged_path(
             host_error_code="disallowed_media_host",
             size_error_code="file_too_large",
             fetch_error_code="download_failed",
+            expect_pdf=(resolved_name.lower().endswith(".pdf") if resolved_name else None),
         )
 
     if not resolved_name:
@@ -745,6 +810,21 @@ def _download_upload_to_staged_path(
     if not resolved_name:
         url_name = Path(urlparse(final_url).path).name
         resolved_name = _safe_filename(unquote(url_name), f"upload_{upload_id}")
+    if (
+        signed_redirect_url is None
+        and resolved_name.lower().endswith(".pdf")
+        and not downloaded_head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-")
+    ):
+        if downloaded_head.lstrip().startswith(b"<"):
+            raise AppError(
+                "not_authenticated",
+                "課件下載會話已失效：伺服器回傳 HTML 頁面而非 PDF。",
+                hint="請在本機執行 `cityu-tronclass-mcp login-browser` 重新登入。",
+            )
+        raise AppError(
+            "download_failed",
+            "下載內容不是有效的 PDF 檔案（缺少 %PDF- 標頭）。",
+        )
     return resolved_name, headers_lower, final_url
 
 
@@ -828,12 +908,33 @@ def download_and_read_upload(
             )
         )
         from_cache = cached is not None
-
-        extracted_path_hit: Path | None = None
-        extract_meta_hit: dict[str, Any] | None = None
+        meta_path = _meta_file_path(target_dir, upload_id)
+        extracted_path = _extracted_text_path(target_dir, upload_id)
 
         if cached is not None:
             cached_path, resolved_name, extracted_path_hit, extract_meta_hit = cached
+            if extracted_path_hit is not None and extract_meta_hit is not None:
+                text = extracted_path_hit.read_text(encoding="utf-8")
+                meta = dict(extract_meta_hit)
+            else:
+                text, meta = extract_document_text(cached_path, filename=resolved_name)
+                _atomic_write_text(extracted_path, text)
+                _atomic_write_text(
+                    meta_path,
+                    json.dumps(
+                        {
+                            "upload_id": upload_id,
+                            "filename": resolved_name,
+                            "cached_file": cached_path.name,
+                            "extracted_file": extracted_path.name,
+                            "extract_meta": meta,
+                            "size_bytes": cached_path.stat().st_size,
+                            "cached_at": time.time(),
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n",
+                )
         else:
             fd, tmp_dl = tempfile.mkstemp(prefix=f".upload_{upload_id}_", suffix=".download", dir=str(target_dir))
             os.close(fd)
@@ -848,38 +949,47 @@ def download_and_read_upload(
                     http_client=client,
                     media_transport=media_transport,
                 )
-
                 ext = Path(resolved_name).suffix.lower() or ".bin"
                 cached_path = target_dir / f"upload_{upload_id}{ext}"
+
+                # Extract from the staged temp file first so a failed refresh never
+                # overwrites a previously coherent cache entry.
+                text, meta = extract_document_text(staged_path, filename=resolved_name)
+
+                old_cached_name = ""
+                try:
+                    old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    old_cached_name = str(old_meta.get("cached_file") or "")
+                except Exception:
+                    old_cached_name = ""
+
+                _atomic_write_text(extracted_path, text)
                 os.replace(staged_path, cached_path)
+                _atomic_write_text(
+                    meta_path,
+                    json.dumps(
+                        {
+                            "upload_id": upload_id,
+                            "filename": resolved_name,
+                            "cached_file": cached_path.name,
+                            "extracted_file": extracted_path.name,
+                            "extract_meta": meta,
+                            "size_bytes": cached_path.stat().st_size,
+                            "cached_at": time.time(),
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n",
+                )
+                if old_cached_name and old_cached_name != cached_path.name:
+                    old_cached_path = target_dir / Path(old_cached_name).name
+                    with contextlib.suppress(OSError):
+                        if old_cached_path.is_file():
+                            old_cached_path.unlink()
             finally:
                 if staged_path.exists():
                     with contextlib.suppress(OSError):
                         staged_path.unlink()
-
-        if extracted_path_hit is not None and extract_meta_hit is not None:
-            text = extracted_path_hit.read_text(encoding="utf-8")
-            meta = dict(extract_meta_hit)
-        else:
-            text, meta = extract_document_text(cached_path, filename=resolved_name)
-            extracted_path = _extracted_text_path(target_dir, upload_id)
-            _atomic_write_text(extracted_path, text)
-            _atomic_write_text(
-                _meta_file_path(target_dir, upload_id),
-                json.dumps(
-                    {
-                        "upload_id": upload_id,
-                        "filename": resolved_name,
-                        "cached_file": cached_path.name,
-                        "extracted_file": extracted_path.name,
-                        "extract_meta": meta,
-                        "size_bytes": cached_path.stat().st_size,
-                        "cached_at": time.time(),
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n",
-            )
         cached_size = cached_path.stat().st_size
     safe_offset = max(0, offset)
     safe_max = max(1, min(max_chars, 30000))

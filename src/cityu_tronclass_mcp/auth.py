@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 import time
 from http.cookiejar import Cookie
@@ -33,6 +34,70 @@ from .vault import (
 
 LOGIN_MAX_FAILURES = 5
 LOGIN_LOCKOUT_SECONDS = 60.0
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_ACCOUNT_ID_KEYS = (
+    "userno",
+    "username",
+    "userid",
+    "loginname",
+    "loginid",
+    "studentid",
+    "studentno",
+    "studentnumber",
+    "code",
+    "staffno",
+    "identifier",
+    "preferredusername",
+    "upn",
+)
+_PROFILE_CONTAINER_KEYS = frozenset(
+    {
+        "user",
+        "data",
+        "profile",
+        "account",
+        "result",
+        "me",
+        "student",
+        "patron",
+        "identity",
+        "info",
+        "attributes",
+        "claims",
+    }
+)
+
+
+def _explicit_normalize_key(key: str) -> str:
+    return "".join(ch for ch in str(key).strip().lower() if ch.isalnum())
+
+
+def _extract_account_identifier(payload: object) -> str:
+    """Extract a stable student/account identifier from TronClass profile payloads."""
+    found: dict[str, list[str]] = {}
+
+    def _collect(node: object, depth: int) -> None:
+        if depth > 5:
+            return
+        if isinstance(node, dict):
+            for key, value in node.items():
+                normalized = _explicit_normalize_key(str(key))
+                if normalized in _ACCOUNT_ID_KEYS and not isinstance(
+                    value, (bool, dict, list, tuple, set)
+                ):
+                    text = str(value).strip()
+                    if text:
+                        found.setdefault(normalized, []).append(text)
+                if isinstance(value, dict) and normalized in _PROFILE_CONTAINER_KEYS:
+                    _collect(value, depth + 1)
+
+    _collect(payload, 0)
+    for candidate in _ACCOUNT_ID_KEYS:
+        for value in found.get(candidate, []):
+            if len(value) <= 128 and not any(ch.isspace() for ch in value):
+                return value
+    return ""
 
 
 class LoginAttemptLimiter:
@@ -133,19 +198,32 @@ def parse_cookie_header(raw_header: str) -> list[StoredCookie]:
     text = raw_header.strip()
     if not text:
         raise AppError("invalid_cookie", "未提供任何 Cookie 內容。")
+    if _CONTROL_CHAR_RE.search(raw_header):
+        raise AppError(
+            "invalid_cookie",
+            "Cookie 內容包含非法的控制字元（如 CR/LF 或 Tab）。",
+        )
     if text.lower().startswith("cookie:"):
         text = text.split(":", 1)[1].strip()
+        if not text:
+            raise AppError("invalid_cookie", "未提供任何 Cookie 內容。")
 
     cookies: list[StoredCookie] = []
     seen: set[str] = set()
     for part in text.split(";"):
         piece = part.strip()
-        if not piece or "=" not in piece:
+        if not piece:
             continue
+        if "=" not in piece:
+            raise AppError("invalid_cookie", "Cookie 片段缺少 `name=value` 格式。")
         name, value = piece.split("=", 1)
         name = name.strip()
         value = value.strip()
-        if not name or not value or name in seen:
+        if not name or not _COOKIE_NAME_RE.fullmatch(name):
+            raise AppError("invalid_cookie", "Cookie 名稱含有非法字元。")
+        if _CONTROL_CHAR_RE.search(value):
+            raise AppError("invalid_cookie", "Cookie 數值含有非法控制字元。")
+        if not value or name in seen:
             continue
         seen.add(name)
         cookies.append(StoredCookie(name=name, value=value, domain=TRONCLASS_HOST, path="/"))
@@ -227,7 +305,8 @@ class KeycloakCasAuth:
         raise AppError("too_many_redirects", "登入重導向次數過多。")
 
     def _verify_session(self, client: httpx.Client) -> dict[str, Any]:
-        for path in ("/api/user", "/api/my-semesters"):
+        fallback_payload: dict[str, Any] | None = None
+        for path in ("/api/user", "/api/users/me", "/api/my-semesters"):
             try:
                 resp = client.get(f"{self.base_url}{path}", headers={"Accept": "application/json"})
             except httpx.HTTPError as exc:
@@ -236,10 +315,15 @@ class KeycloakCasAuth:
             if resp.status_code == 200:
                 try:
                     payload = resp.json()
-                    if isinstance(payload, dict):
-                        return payload
                 except ValueError:
                     continue
+                if isinstance(payload, dict):
+                    if _extract_account_identifier(payload):
+                        return payload
+                    if fallback_payload is None:
+                        fallback_payload = payload
+        if fallback_payload is not None:
+            return fallback_payload
         raise AppError(
             "auth_verify_failed",
             "登入後無法驗證 TronClass API 會話。",
@@ -321,15 +405,17 @@ class KeycloakCasAuth:
             if not cookies:
                 raise AppError("auth_no_cookies", "登入完成但未取得可用的 TronClass 會話 Cookie。")
 
-            raw_account = str(profile.get("user_no") or profile.get("username") or clean_user)
+            raw_account = _extract_account_identifier(profile) or clean_user
             account_hint = mask_account(raw_account)
+            lineage_id = new_login_lineage_id()
             return SessionRecord(
                 cookies=cookies,
                 auth_method="keycloak_cas",
                 account_hint=account_hint,
                 account_key=account_key_from_identifier(raw_account),
                 base_url=self.base_url,
-                login_lineage_id=new_login_lineage_id(),
+                login_lineage_id=lineage_id,
+                tronclass_lineage_id=lineage_id,
             )
 
     def import_cookie_header(self, cookie_header: str, *, verify: bool = True) -> SessionRecord:
@@ -343,17 +429,19 @@ class KeycloakCasAuth:
         if verify:
             with self._make_client(cookies=jar) as client:
                 profile = self._verify_session(client)
-                raw_account = str(profile.get("user_no") or profile.get("username") or "")
+                raw_account = _extract_account_identifier(profile)
                 account_hint = mask_account(raw_account)
                 extracted = _extract_cookies_from_client(client)
                 if extracted:
                     cookies = extracted
 
+        lineage_id = new_login_lineage_id()
         return SessionRecord(
             cookies=cookies,
             auth_method="cookie_import",
             account_hint=account_hint,
             account_key=account_key_from_identifier(raw_account),
             base_url=self.base_url,
-            login_lineage_id=new_login_lineage_id(),
+            login_lineage_id=lineage_id,
+            tronclass_lineage_id=lineage_id,
         )

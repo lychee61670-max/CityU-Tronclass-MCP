@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import html
 import re
 from typing import Any
 from urllib.parse import unquote
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment
 
 PERSONAL_OWNER_CONTAINERS = frozenset(
     {
@@ -37,7 +38,32 @@ PERSONAL_OWNER_CONTAINERS = frozenset(
         "applicant",
         "applicants",
         "profile",
-        "info",
+    }
+)
+NON_PERSONAL_CONTEXT_CONTAINERS = frozenset(
+    {
+        "department",
+        "departments",
+        "faculty",
+        "faculties",
+        "org",
+        "orgs",
+        "organization",
+        "organizations",
+        "institution",
+        "institutions",
+        "school",
+        "schools",
+        "college",
+        "colleges",
+        "role",
+        "roles",
+        "course",
+        "courses",
+        "instructor",
+        "instructors",
+        "teacher",
+        "teachers",
     }
 )
 PERSONAL_NAME_KEYS = frozenset(
@@ -52,8 +78,14 @@ PERSONAL_NAME_KEYS = frozenset(
         "chinese_name",
         "first_name",
         "last_name",
+        "student_name",
+        "applicant_name",
+        "name_en",
+        "name_zh",
+        "name_cn",
     }
 )
+PERSONAL_ID_KEYS = frozenset({"id", "code"})
 
 SENSITIVE_EXACT_KEYS = frozenset(
     {
@@ -64,16 +96,28 @@ SENSITIVE_EXACT_KEYS = frozenset(
         "cookie",
         "email",
         "email_address",
+        "e_mail",
+        "e_mail_address",
+        "emails",
         "login_name",
         "chinese_name",
         "first_name",
         "last_name",
+        "username",
+        "user_name",
+        "student_name",
+        "applicant_name",
         "phone",
         "phone_number",
         "phone_no",
+        "phones",
         "tel",
         "mobile",
         "mobile_phone",
+        "mobile_number",
+        "mobile_no",
+        "cell_phone",
+        "cellphone",
         "telephone",
         "office_telephone",
         "contact_telephone",
@@ -91,9 +135,15 @@ SENSITIVE_EXACT_KEYS = frozenset(
         "identity_no",
         "identity_number",
         "user_no",
+        "user_id",
+        "user_code",
+        "author_id",
+        "patron_id",
+        "by_id",
         "student_no",
         "student_number",
         "student_id",
+        "student_code",
         "id_number",
         "id_no",
         "card_no",
@@ -103,13 +153,17 @@ SENSITIVE_EXACT_KEYS = frozenset(
         "passport_number",
         "staff_id",
         "staff_no",
+        "staff_code",
         "employee_id",
         "employee_no",
         "teacher_id",
         "teacher_no",
+        "teacher_code",
         "sir_id",
         "sir_no",
         "bank_account",
+        "tokens",
+        "passwords",
         "avatar",
         "avatar_url",
         "avatar_big_url",
@@ -121,6 +175,7 @@ SENSITIVE_EXACT_KEYS = frozenset(
         "date_of_birth",
         "dob",
         "address",
+        "addresses",
         "home_address",
         "residential_address",
         "mailing_address",
@@ -135,16 +190,28 @@ _SENSITIVE_KEY_SUFFIXES = (
     "cookie",
     "email",
     "email_address",
+    "e_mail",
+    "e_mail_address",
+    "emails",
     "login_name",
     "chinese_name",
     "first_name",
     "last_name",
+    "username",
+    "user_name",
+    "student_name",
+    "applicant_name",
     "phone",
     "phone_number",
     "phone_no",
+    "phones",
     "tel",
     "mobile",
     "mobile_phone",
+    "mobile_number",
+    "mobile_no",
+    "cell_phone",
+    "cellphone",
     "telephone",
     "extension",
     "office_extension",
@@ -158,9 +225,15 @@ _SENSITIVE_KEY_SUFFIXES = (
     "identity_no",
     "identity_number",
     "user_no",
+    "user_id",
+    "user_code",
+    "author_id",
+    "patron_id",
+    "by_id",
     "student_no",
     "student_number",
     "student_id",
+    "student_code",
     "id_number",
     "id_no",
     "card_no",
@@ -170,13 +243,17 @@ _SENSITIVE_KEY_SUFFIXES = (
     "passport_number",
     "staff_id",
     "staff_no",
+    "staff_code",
     "employee_id",
     "employee_no",
     "teacher_id",
     "teacher_no",
+    "teacher_code",
     "sir_id",
     "sir_no",
     "bank_account",
+    "tokens",
+    "passwords",
     "avatar",
     "avatar_url",
     "avatar_big_url",
@@ -188,6 +265,7 @@ _SENSITIVE_KEY_SUFFIXES = (
     "date_of_birth",
     "dob",
     "address",
+    "addresses",
     "home_address",
     "residential_address",
     "mailing_address",
@@ -214,18 +292,25 @@ HTML_TAG_NAMES = frozenset(
         "br",
         "button",
         "caption",
+        "center",
+        "circle",
+        "clippath",
         "code",
         "col",
         "colgroup",
         "dd",
         "del",
+        "defs",
+        "desc",
         "details",
         "div",
         "dl",
         "dt",
+        "ellipse",
         "em",
         "figcaption",
         "figure",
+        "font",
         "footer",
         "form",
         "h1",
@@ -241,16 +326,28 @@ HTML_TAG_NAMES = frozenset(
         "i",
         "iframe",
         "img",
+        "ins",
         "input",
         "label",
+        "line",
+        "lineargradient",
         "li",
         "link",
         "main",
+        "mark",
+        "mask",
         "meta",
         "nav",
+        "noscript",
         "ol",
         "p",
+        "path",
+        "pattern",
+        "polygon",
+        "polyline",
         "pre",
+        "radialgradient",
+        "rect",
         "s",
         "script",
         "section",
@@ -262,26 +359,64 @@ HTML_TAG_NAMES = frozenset(
         "sub",
         "summary",
         "sup",
+        "svg",
+        "symbol",
         "table",
         "tbody",
         "td",
+        "template",
+        "text",
         "textarea",
         "tfoot",
         "th",
         "thead",
         "title",
         "tr",
+        "tspan",
         "u",
         "ul",
+        "use",
     }
 )
 HTML_TAG_RE = re.compile(
-    r"</?(?:" + "|".join(sorted(HTML_TAG_NAMES, key=len, reverse=True)) + r")(?:\s[^<>]*)?/?>",
+    r"</?(?:(?:o|w|v|m|x):[A-Za-z][\w.-]*|(?:"
+    + "|".join(sorted(HTML_TAG_NAMES, key=len, reverse=True))
+    + r"))(?:\s(?:[^<>\"']|\"[^\"]*\"|'[^']*')*)?/?>",
     re.IGNORECASE,
 )
-STUDENT_UID_TOKEN_RE = re.compile(r"\b[A-Za-z]{0,3}\d{6,}\b")
+STUDENT_UID_TOKEN_RE = re.compile(r"\b(?:[A-Za-z]{1,3}\d{5,}|\d{6,})\b")
+FIVE_DIGIT_UID_SEGMENT_RE = re.compile(r"(?<=/)(\d{5})(?=/|;|$)")
+PROTECTED_ID_RESOURCE_SEGMENTS = frozenset(
+    {
+        "activities",
+        "alert",
+        "assignments",
+        "bulletin",
+        "bulletins",
+        "categories",
+        "classroom-list",
+        "classrooms",
+        "course",
+        "courses",
+        "exam-list",
+        "exam-scores",
+        "exams",
+        "files",
+        "forum",
+        "homework-activities",
+        "materials",
+        "messages",
+        "modules",
+        "org-bulletin",
+        "org-bulletins",
+        "rollcalls",
+        "semesters",
+        "topics",
+        "uploads",
+    }
+)
 USER_PATH_SEGMENT_RE = re.compile(
-    r"/(StudentClassList|students|users)/[^/?#]+",
+    r"/(StudentClassList|students?|users?|members?|profiles?)/[^/?#;]+",
     re.IGNORECASE,
 )
 
@@ -345,11 +480,18 @@ def normalize_key_name(key: str) -> str:
 def is_sensitive_key(key: str) -> bool:
     """Return True for credential/PII keys in the data-response pipeline."""
     lowered = normalize_key_name(key)
-    return (
-        lowered in SENSITIVE_EXACT_KEYS
-        or bool(SENSITIVE_KEY_RE.match(lowered))
-        or bool(SENSITIVE_EMAIL_DIGIT_RE.match(lowered))
-        or bool(SENSITIVE_MEDIA_URL_RE.match(lowered))
+    candidates = {lowered}
+    if "e_mail" in lowered:
+        candidates.add(lowered.replace("e_mail", "email"))
+    for candidate in list(candidates):
+        if len(candidate) > 1 and candidate.endswith("s"):
+            candidates.add(candidate[:-1])
+    return any(
+        candidate in SENSITIVE_EXACT_KEYS
+        or bool(SENSITIVE_KEY_RE.match(candidate))
+        or bool(SENSITIVE_EMAIL_DIGIT_RE.match(candidate))
+        or bool(SENSITIVE_MEDIA_URL_RE.match(candidate))
+        for candidate in candidates
     )
 
 
@@ -362,28 +504,41 @@ def is_probe_sensitive_key(key: str) -> bool:
 def sanitize_path_identifiers(path: str) -> str:
     """Mask student/user identifiers embedded in URL paths without changing structure."""
     cleaned = path or "/"
-    for _ in range(3):
+    for _ in range(16):
         decoded = unquote(cleaned)
         if decoded == cleaned:
             break
         cleaned = decoded
+    cleaned = cleaned.split("?", 1)[0].split("#", 1)[0]
     cleaned = USER_PATH_SEGMENT_RE.sub(r"/\1/{uid}", cleaned)
-    return STUDENT_UID_TOKEN_RE.sub("{uid}", cleaned)
+    cleaned = STUDENT_UID_TOKEN_RE.sub("{uid}", cleaned)
+    path_text = cleaned
+
+    def _mask_five_digit_segment(match: re.Match[str]) -> str:
+        prefix = path_text[: match.start()].rstrip("/")
+        previous = prefix.rsplit("/", 1)[-1].lower()
+        if previous in PROTECTED_ID_RESOURCE_SEGMENTS:
+            return match.group(1)
+        return "{uid}"
+
+    return FIVE_DIGIT_UID_SEGMENT_RE.sub(_mask_five_digit_segment, cleaned)
 
 
 def html_to_plain_text(value: str, *, max_chars: int = 8000) -> str:
     """Convert rich HTML fragments into normalized plain text bounded by `max_chars`."""
     if not value:
         return ""
-    if "<" in value and ">" in value and HTML_TAG_RE.search(value):
+    text = re.sub(r"<!--[\s\S]*?-->", "", value)
+    text = re.sub(r"<!--[\s\S]*$", "", text)
+    if "<" in text and ">" in text and HTML_TAG_RE.search(text):
         protected: list[str] = []
         cursor = 0
-        for match in HTML_TAG_RE.finditer(value):
-            between = value[cursor : match.start()]
+        for match in HTML_TAG_RE.finditer(text):
+            between = text[cursor : match.start()]
             protected.append(between.replace("<", "&lt;").replace(">", "&gt;"))
             protected.append(match.group(0))
             cursor = match.end()
-        tail = value[cursor:].replace("<", "&lt;").replace(">", "&gt;")
+        tail = text[cursor:].replace("<", "&lt;").replace(">", "&gt;")
         prepared = "".join(protected) + tail
         soup = BeautifulSoup(prepared, "html.parser")
         for br in soup.find_all("br"):
@@ -394,7 +549,8 @@ def html_to_plain_text(value: str, *, max_chars: int = 8000) -> str:
         raw_lines = [" ".join(line.split()) for line in soup.get_text(" ").splitlines()]
         cleaned = "\n".join(line for line in raw_lines if line)
     else:
-        cleaned = "\n".join(" ".join(line.split()) for line in value.splitlines()).strip()
+        unescaped = html.unescape(text)
+        cleaned = "\n".join(" ".join(line.split()) for line in unescaped.splitlines()).strip()
     if max_chars > 0 and len(cleaned) > max_chars:
         return cleaned[: max_chars - 3].rstrip() + "..."
     return cleaned
@@ -405,12 +561,17 @@ def strip_hidden_html(html: str) -> str:
     if not html or "<" not in html:
         return html or ""
     soup = BeautifulSoup(html, "html.parser")
+    for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
+        comment.extract()
     for tag in soup(["script", "style", "noscript", "template"]):
         tag.decompose()
     for node in list(soup.find_all(True)):
         if getattr(node, "decomposed", False) or node.attrs is None:
             continue
-        style = str(node.get("style") or "").lower().replace(" ", "")
+        if node.name == "input" and str(node.get("type") or "").strip().lower() == "hidden":
+            node.decompose()
+            continue
+        style = re.sub(r"\s+", "", str(node.get("style") or "").lower())
         if node.has_attr("hidden") or "display:none" in style or "visibility:hidden" in style:
             node.decompose()
     return str(soup)
@@ -426,8 +587,12 @@ def scrub_sensitive_fields(
 ) -> Any:
     """Redact credential/PII keys (including personal-container names), strip HTML, and bound depth."""
     if depth <= 0:
-        return "<truncated>" if isinstance(obj, (dict, list)) else obj
-    if isinstance(obj, list):
+        return (
+            "<truncated>"
+            if isinstance(obj, (dict, list, tuple, set, frozenset))
+            else obj
+        )
+    if isinstance(obj, (list, tuple, set, frozenset)):
         return [
             scrub_sensitive_fields(
                 item,
@@ -439,15 +604,30 @@ def scrub_sensitive_fields(
             for item in obj
         ]
     if isinstance(obj, dict):
+        own_key = normalize_key_name(parent_key)
+        if own_key in NON_PERSONAL_CONTEXT_CONTAINERS:
+            personal_here = False
+        elif own_key in PERSONAL_OWNER_CONTAINERS:
+            personal_here = True
+        elif own_key == "info":
+            personal_here = _personal_context
+        else:
+            personal_here = _personal_context
         cleaned: dict[str, Any] = {}
-        in_personal_container = (
-            _personal_context or normalize_key_name(parent_key) in PERSONAL_OWNER_CONTAINERS
-        )
         for k, v in obj.items():
             key_str = str(k)
             normalized = normalize_key_name(key_str)
-            if is_sensitive_key(key_str) or (in_personal_container and normalized in PERSONAL_NAME_KEYS):
+            if is_sensitive_key(key_str) or (
+                personal_here
+                and (normalized in PERSONAL_NAME_KEYS or normalized in PERSONAL_ID_KEYS)
+            ):
                 cleaned[key_str] = "<redacted>" if v not in (None, "") else v
+            elif (
+                normalized in PERSONAL_OWNER_CONTAINERS
+                and isinstance(v, str)
+                and v.strip()
+            ):
+                cleaned[key_str] = "<redacted>"
             elif strip_html_fields and normalized in RICH_TEXT_KEYS and isinstance(v, str):
                 cleaned[key_str] = html_to_plain_text(v)
             else:
@@ -456,9 +636,7 @@ def scrub_sensitive_fields(
                     depth=depth - 1,
                     parent_key=key_str,
                     strip_html_fields=strip_html_fields,
-                    _personal_context=(
-                        in_personal_container or normalized in PERSONAL_OWNER_CONTAINERS
-                    ),
+                    _personal_context=personal_here,
                 )
         return cleaned
     return obj

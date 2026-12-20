@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/logo-2026.png" alt="CityU-Tronclass-MCP" width="600" />
+<img src="https://raw.githubusercontent.com/lychee61670-max/CityU-Tronclass-MCP/main/assets/logo-2026.png" alt="CityU-Tronclass-MCP" width="600" />
 
 <h3>澳門城市大學校園教務與學習系統 MCP Server</h3>
 
@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2.3-7C3AED?style=flat" alt="MCP 2.3" />
   <img src="https://img.shields.io/badge/Tools-60-16A34A?style=flat" alt="60 Tools" />
-  <a href="LICENSE">
+  <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-6B7280?style=flat" alt="MIT License" />
   </a>
 </p>
@@ -152,7 +152,7 @@ pip install cityu_tronclass_mcp-*-py3-none-any.whl
 ```bash
 git clone https://github.com/lychee61670-max/CityU-Tronclass-MCP.git
 cd CityU-Tronclass-MCP
-uv sync
+uv sync --extra dev
 ```
 
 或使用標準 `venv`：
@@ -193,7 +193,7 @@ cityu-tronclass-mcp export-session \
       cityu-tronclass-mcp cityu-tronclass-mcp import-session --in -
 ```
 
-> 口令僅透過環境變數傳遞，請勿寫入命令參數或 shell history；匯入完成後可執行 `unset CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE`。容器預設停用 OS Keyring；若未設定 `CITYU_TRONCLASS_MCP_VAULT_KEY`，金鑰會以明文 `.vault.key` 與 `session.enc` 一起存放在資料卷中，建議透過環境變數或 Docker secret 注入金鑰。Compose 預設把下載入口設為 `http://127.0.0.1:8765`；若 Agent 從其他位址存取，請以 `CITYU_TRONCLASS_MCP_PUBLIC_URL` 覆寫為可達的 HTTPS 位址。容器預設只綁定 loopback；對外部署請設定 TLS 或受信任的 HTTPS 反向代理，詳見 [SECURITY.md](SECURITY.md)。
+> 口令僅透過環境變數傳遞，請勿寫入命令參數或 shell history；匯入完成後可執行 `unset CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE`。容器預設停用 OS Keyring；若未設定 `CITYU_TRONCLASS_MCP_VAULT_KEY`，金鑰會以明文 `.vault.key` 與 `session.enc` 一起存放在資料卷中，建議透過環境變數或 Docker secret 注入金鑰。Compose 預設把下載入口設為 `http://127.0.0.1:8765`；若 Agent 從其他位址存取，請以 `CITYU_TRONCLASS_MCP_PUBLIC_URL` 覆寫為可達的 HTTPS 位址。容器預設只綁定 loopback；對外部署請設定 TLS 或受信任的 HTTPS 反向代理，詳見 [SECURITY.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md)。
 
 ### 首次登入
 
@@ -232,6 +232,7 @@ export CITYU_TRONCLASS_MCP_VAULT_KEY="$(python3 -c 'import secrets; print(secret
 
 ```bash
 cityu-tronclass-mcp connect claude-desktop --apply
+cityu-tronclass-mcp connect claude-code --apply
 cityu-tronclass-mcp connect cursor --apply
 cityu-tronclass-mcp connect codex --apply
 ```
@@ -261,7 +262,7 @@ cityu-tronclass-mcp serve \
   --allowed-hosts "mcp.example.com"
 ```
 
-非本機部署必須同時具備高熵 Token 與 TLS（或已驗證的 HTTPS 反向代理）；綁定 `0.0.0.0`／`::` 或啟用 `--trust-proxy` 時**必須**設定 `--public-url` 或 `--allowed-hosts` 白名單；未設定 HTTPS `--public-url` 時，為避免簽發不安全的下載連結，Agent 課件下載功能會停用。完整邊界見 [SECURITY.md](SECURITY.md)。
+非本機部署必須同時具備高熵 Token 與 TLS（或已驗證的 HTTPS 反向代理）；綁定 `0.0.0.0`／`::` 或啟用 `--trust-proxy` 時**必須**設定 `--public-url` 或 `--allowed-hosts` 白名單；未設定 HTTPS `--public-url` 時，為避免簽發不安全的下載連結，Agent 課件下載功能會停用。完整邊界見 [SECURITY.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md)。
 
 ---
 
@@ -568,7 +569,7 @@ export CITYU_TRONCLASS_MCP_DISABLE_TOOLS="get_academic_records,get_tuition_bills
 cityu-tronclass-mcp serve --profile minimal
 ```
 
-被停用的工具不會出現在 `tools/list`，直接呼叫時回傳 `tool_disabled`。完整資料流與威脅模型見 [SECURITY.md](SECURITY.md)。
+被停用的工具不會出現在 `tools/list`，直接呼叫時回傳 `tool_disabled`。完整資料流與威脅模型見 [SECURITY.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md)。
 
 ---
 
@@ -586,7 +587,7 @@ cityu-tronclass-mcp serve --profile minimal
 
 ### 3. 密碼、Cookie 與學務資料如何保護？
 
-密碼不保存；Cookie 經 Fernet 加密存於本機，金鑰優先存於 OS Keyring；工具不接受也不回傳 Cookie 或 Session Token。工具查詢結果會傳送給所選用的 AI 客戶端與模型服務商，請僅連接可信任的服務。詳見 [SECURITY.md](SECURITY.md)。
+密碼不保存；Cookie 經 Fernet 加密存於本機，金鑰優先存於 OS Keyring；工具不接受也不回傳 Cookie 或 Session Token。工具查詢結果會傳送給所選用的 AI 客戶端與模型服務商，請僅連接可信任的服務。詳見 [SECURITY.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md)。
 
 ### 4. 為什麼課件下載連結會失效？
 
@@ -608,7 +609,7 @@ cityu-tronclass-mcp serve --profile minimal
 
 ### 8. 支援哪些 MCP 客戶端？
 
-任何支援 stdio 或 Streamable HTTP 的 MCP 客戶端均可使用。`connect` 子命令內建 `claude-desktop`、`cursor`、`codex`、`cherry-studio`、`generic` 設定生成；亦可搭配 [skills/cityu-tronclass/SKILL.md](skills/cityu-tronclass/SKILL.md) 使用。
+任何支援 stdio 或 Streamable HTTP 的 MCP 客戶端均可使用。`connect` 子命令內建 `claude-desktop`、`claude-code`、`cursor`、`codex`、`cherry-studio`、`generic` 設定生成；亦可搭配 [skills/cityu-tronclass/SKILL.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/skills/cityu-tronclass/SKILL.md) 使用。
 
 ### 9. 為什麼圖書館個人帳戶工具提示尚未登入？
 
@@ -656,11 +657,11 @@ python scripts/build_release.py --verify-checksums --verify-install
 
 相關文件：
 
-- [SECURITY.md](SECURITY.md) — 憑據儲存、脫敏、下載邊界與 HTTP 安全模型
-- [CONTRIBUTING.md](CONTRIBUTING.md) — 貢獻流程與測試要求
-- [CHANGELOG.md](CHANGELOG.md) — 版本變更紀錄
-- [skills/cityu-tronclass/SKILL.md](skills/cityu-tronclass/SKILL.md) — 給 Agent 的操作指引
+- [SECURITY.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md) — 憑據儲存、脫敏、下載邊界與 HTTP 安全模型
+- [CONTRIBUTING.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/CONTRIBUTING.md) — 貢獻流程與測試要求
+- [CHANGELOG.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/CHANGELOG.md) — 版本變更紀錄
+- [skills/cityu-tronclass/SKILL.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/skills/cityu-tronclass/SKILL.md) — 給 Agent 的操作指引
 
 > **免責聲明**：本專案為個人開源工具，與澳門城市大學官方及 TronClass 廠商無隸屬關係。請僅用於個人合法學習與日程整理，遵守學校使用規範。
 
-本專案採用 [MIT License](LICENSE) 開源。
+本專案採用 [MIT License](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/LICENSE) 開源。

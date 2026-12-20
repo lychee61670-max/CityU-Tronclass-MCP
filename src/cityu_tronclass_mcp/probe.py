@@ -24,7 +24,8 @@ URP_API_RE = re.compile(r"""["']((?:/|[a-zA-Z0-9_.-]+/)[a-zA-Z0-9_./-]+\.(?:aspx
 PROBE_UID_TEXT_RE = re.compile(r"[A-Za-z]{0,3}\d{6,}")
 PROBE_COLON_VALUE_RE = re.compile(r"([:：]\s*)(.+)$")
 PROBE_IDENTITY_LABEL_RE = re.compile(
-    r"(姓名|學號|学号|學生|学生|證件|证件|電話|电话|電郵|邮箱|student\s*(?:name|id|no)|full\s*name|user\s*(?:name|id|no))",
+    r"(學生姓名|学生姓名|學生編號|学生编号|姓名|學號|学号|學生|学生|證件|证件|電話|电话|電郵|邮箱|"
+    r"student\s*(?:name|id|no)|full\s*name|user\s*(?:name|id|no))",
     re.IGNORECASE,
 )
 
@@ -42,10 +43,14 @@ def _sanitize_probe_text(text: str, *, max_chars: int = 40) -> str:
     if not cleaned:
         return ""
     cleaned = PROBE_UID_TEXT_RE.sub("<redacted>", cleaned)
+    identity_match = PROBE_IDENTITY_LABEL_RE.search(cleaned)
+    if identity_match:
+        remainder = cleaned[: identity_match.start()] + cleaned[identity_match.end() :]
+        if remainder.strip():
+            label = " ".join(identity_match.group(0).split())
+            return f"{label}: <redacted>"[:max_chars]
     if PROBE_COLON_VALUE_RE.search(cleaned):
         cleaned = PROBE_COLON_VALUE_RE.sub(r"\1<redacted>", cleaned)
-    elif PROBE_IDENTITY_LABEL_RE.search(cleaned) and len(cleaned) > 6:
-        cleaned = "<redacted>"
     return cleaned[:max_chars]
 
 

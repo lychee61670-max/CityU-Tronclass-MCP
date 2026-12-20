@@ -6,13 +6,18 @@ import json
 import re
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 
 from .config import URP_HOST
 from .errors import AppError
-from .privacy import html_to_plain_text, scrub_sensitive_fields, strip_hidden_html
+from .privacy import (
+    html_to_plain_text,
+    sanitize_path_identifiers,
+    scrub_sensitive_fields,
+    strip_hidden_html,
+)
 from .urp_base import UrpBaseClient
 
 WORKFLOW_LIST_URL = f"https://{URP_HOST}/urp/ican/workflow"
@@ -122,7 +127,7 @@ def parse_my_workflow_applications(html: str) -> list[dict[str, Any]]:
             if link is None:
                 continue
             href = str(link.get("href") or "")
-            path = urlparse(href).path
+            path = sanitize_path_identifiers(urlparse(href).path)
             raw_title = " ".join(cells[0].get_text(" ", strip=True).split())
             parts = [part.strip() for part in raw_title.split(" - ")]
             application_no = parts[0] if parts and parts[0].isdigit() else ""
@@ -193,8 +198,13 @@ def parse_workflow_template_fields(html: str) -> list[dict[str, Any]]:
         if safe_options:
             field_out["options"] = safe_options
         link = str(item.get("link") or "").strip()
-        if link and urlparse(link).scheme == "https":
-            field_out["link"] = link
+        if link:
+            parsed = urlparse(link)
+            if parsed.scheme == "https":
+                safe_path = sanitize_path_identifiers(parsed.path)
+                field_out["link"] = urlunparse(
+                    (parsed.scheme, parsed.netloc, safe_path, parsed.params, "", "")
+                )
         fields.append(scrub_sensitive_fields(field_out))
     return fields
 

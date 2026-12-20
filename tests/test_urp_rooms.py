@@ -302,14 +302,21 @@ class RoomMockServer:
                 self.post_paths.append(path)
                 if self.workflow_post_exc is not None:
                     raise self.workflow_post_exc
-                self.booking_forms.append(parse_qs(request.content.decode("utf-8")))
+                submitted_form = parse_qs(request.content.decode("utf-8"))
+                self.booking_forms.append(submitted_form)
                 if (
                     self.record_successful_booking
                     and 200 <= self.workflow_post_status < 300
                 ):
                     app_no = str(9000 + len(self.my_applications) + 1)
+                    template_id = submitted_form.get("metadataId", [""])[0]
+                    form_name = (
+                        "研究生圖書資訊服務中心（金龍校區）研討室借用申請"
+                        if template_id == "4089"
+                        else "圖書館（氹仔校區）研討室借用申請"
+                    )
                     self.my_applications.append(
-                        (app_no, "圖書館（氹仔校區）研討室借用申請")
+                        (app_no, form_name)
                     )
                 if self.workflow_post_raw_text is not None:
                     return httpx.Response(

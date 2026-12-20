@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ from . import __version__
 from . import library_public as _library
 from . import registry_public as _registry
 from .calendar_public import fetch_calendar_index, read_calendar_pdf
-from .config import DEFAULT_TIMEZONE, AppPaths, resolve_paths
+from .config import DEFAULT_TIMEZONE, PRIMO_HOST, AppPaths, resolve_paths
 from .confirmation import ConfirmationStore
 from .download_links import DownloadLinkBroker, register_download_broker
 from .errors import AppError
@@ -72,6 +73,7 @@ MINIMAL_PROFILE_DISABLED_TOOLS = frozenset(
         "get_graduation_document_download_link",
         "get_teaching_evaluations",
         "get_course_learning_analytics",
+        "get_course_attendance",
         "get_library_account",
         "preview_library_renewal",
         "renew_library_loans",
@@ -80,7 +82,20 @@ MINIMAL_PROFILE_DISABLED_TOOLS = frozenset(
         "book_seminar_room",
     }
 )
-DEBUG_SECRET_RE = re.compile(r"(?i)(cookie|authorization|token|signature|sig|secret|password)([=:]\s*)([^\s,;]+)")
+_DEBUG_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+[^\s,;'\"}\]]+")
+_DEBUG_QUOTED_RE = re.compile(
+    r"""(?ix)
+    (['"])(cookie|set-cookie|authorization|token|signature|sig|secret|password)\1
+    (\s*:\s*)
+    (['"])(.*?)\4
+    """
+)
+_DEBUG_COOKIE_RE = re.compile(r"(?im)(\bcookie\s*[=:]\s*)(?:'[^']*'|\"[^\"]*\"|[^\r\n}]+)")
+_DEBUG_KEY_VALUE_RE = re.compile(
+    r"(?i)(\b(?:set-cookie|authorization|token|signature|sig|secret|password)\b\s*[=:]\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;'\"}]+)"
+)
+_DEBUG_DOWNLOAD_PATH_RE = re.compile(r"(?i)(/downloads/)[^/\s?#'\"]+")
 
 SERVER_INSTRUCTIONS = (
     "澳門城市大學（CityU Macau）TronClass、URP、圖書館、教務處與校曆 MCP 工具。"
@@ -98,7 +113,12 @@ SERVER_INSTRUCTIONS = (
 
 
 def _scrub_debug_text(text: str) -> str:
-    return DEBUG_SECRET_RE.sub(r"\1\2<redacted>", text)
+    cleaned = _DEBUG_SCHEME_RE.sub(r"\1 <redacted>", text)
+    cleaned = _DEBUG_QUOTED_RE.sub(r"\1\2\1\3\4<redacted>\4", cleaned)
+    cleaned = _DEBUG_COOKIE_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _DEBUG_KEY_VALUE_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _DEBUG_DOWNLOAD_PATH_RE.sub(r"\1<redacted>", cleaned)
+    return cleaned
 
 
 def _debug_enabled() -> bool:
@@ -169,6 +189,7 @@ def build_server(
     lib_acct = library_account or LibraryAccountClient(session_vault)
     confirmations = ConfirmationStore()
     renewal_lock = threading.Lock()
+    booking_lock = threading.Lock()
 
     def _session_identity_digest(*domains: str) -> str:
         try:
@@ -177,16 +198,30 @@ def build_server(
             record = None
         if record is None:
             return "anonymous"
-        lineage = (record.login_lineage_id or "").strip()
+        normalized_domains = sorted({d.lower() for d in domains if d})
+        is_library = bool(normalized_domains) and all(
+            d == PRIMO_HOST.lower() or "primo" in d or "exlibrisgroup" in d
+            for d in normalized_domains
+        )
+        specific_lineage = (
+            (record.library_lineage_id or "").strip()
+            if is_library
+            else (record.tronclass_lineage_id or "").strip()
+        )
+        lineage = specific_lineage or (record.login_lineage_id or "").strip()
         if lineage:
             return f"lineage:{lineage}"
+        account_key = (
+            record.library_account_key if is_library else record.account_key
+        )
         raw = json.dumps(
             {
                 "account_hint": record.account_hint,
+                "account_key": (account_key or "").strip(),
                 "auth_method": record.auth_method,
                 "saved_at": record.saved_at,
                 "base_url": record.base_url,
-                "domains": sorted({d.lower() for d in domains if d}),
+                "domains": normalized_domains,
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -251,6 +286,38 @@ def build_server(
             ensure_ascii=False,
             sort_keys=True,
         )
+
+    def _renew_all_target_ids(preview: dict[str, Any]) -> list[str]:
+        if preview.get("has_more"):
+            raise AppError(
+                "renewal_preview_incomplete",
+                "可續借館藏尚未完整載入，無法確認全部續借範圍。",
+                hint="請先重新查詢完整借閱清單，確認所有可續借項目後再預覽續借。",
+            )
+        loans = preview.get("loans")
+        if not isinstance(loans, list) or not loans:
+            raise AppError(
+                "renewal_preview_incomplete",
+                "續借預覽未包含可續借項目，無法建立可靠的確認範圍。",
+                hint="請重新呼叫 preview_library_renewal 取得完整預覽。",
+            )
+        target_ids: list[str] = []
+        for item in loans:
+            if not isinstance(item, dict):
+                raise AppError(
+                    "renewal_preview_incomplete",
+                    "續借預覽項目格式不完整，無法建立可靠的確認範圍。",
+                )
+            loan_id = str(item.get("loan_id") or "").strip()
+            if not loan_id:
+                raise AppError(
+                    "renewal_preview_incomplete",
+                    "續借預覽中有項目缺少 loan_id，無法綁定將續借的館藏。",
+                    hint="請重新查詢借閱清單；若問題持續，請先手動到圖書館帳戶確認。",
+                )
+            if loan_id not in target_ids:
+                target_ids.append(loan_id)
+        return sorted(target_ids)
 
     download_broker = DownloadLinkBroker(
         session_vault,
@@ -648,11 +715,7 @@ def build_server(
     ) -> dict[str, Any]:
         """預覽續借一筆（loan_id）或全部可續借館藏（renew_all=true）的內容並取得一次性確認令牌；不會提交續借。"""
         preview = lib_acct.renew_loans(loan_id=loan_id, renew_all=renew_all, submit=False)
-        target_ids = [
-            str(item.get("loan_id") or "")
-            for item in (preview.get("loans") or [])
-            if isinstance(item, dict)
-        ]
+        target_ids = _renew_all_target_ids(preview) if renew_all else []
         token_info = confirmations.issue(
             "renew_library_loans",
             _renewal_fingerprint(loan_id, renew_all, target_ids),
@@ -679,11 +742,7 @@ def build_server(
             target_ids: list[str] | None = None
             if renew_all:
                 current_preview = lib_acct.renew_loans(loan_id=loan_id, renew_all=True, submit=False)
-                target_ids = [
-                    str(item.get("loan_id") or "")
-                    for item in (current_preview.get("loans") or [])
-                    if isinstance(item, dict)
-                ]
+                target_ids = _renew_all_target_ids(current_preview)
             confirmations.consume(
                 confirmation_token,
                 "renew_library_loans",
@@ -793,7 +852,14 @@ def build_server(
             timezone_name=DEFAULT_TIMEZONE,
         )
         saved_path = (
-            str(write_ics_file(ics_text, resolved_target, overwrite=overwrite))
+            str(
+                write_ics_file(
+                    ics_text,
+                    resolved_target,
+                    overwrite=overwrite,
+                    allowed_roots=[matched_root] if matched_root is not None else None,
+                )
+            )
             if resolved_target
             else None
         )
@@ -992,20 +1058,54 @@ def build_server(
         ] = "",
     ) -> dict[str, Any]:
         """向 URP 服務申請提交指定校區研討室預約（taipa 氹仔／golden_dragon 金龍；purpose：自習／會議／其他）。必須先呼叫 preview_seminar_room_booking 並取得 confirmation_token；僅在用戶明確要求時提交；提交後仍需學校審批。"""
-        confirmations.ensure_present(confirmation_token, "book_seminar_room")
-        confirmations.consume(
-            confirmation_token,
-            "book_seminar_room",
-            _booking_fingerprint(campus, date, start_time, end_time, room_id, purpose),
-        )
-        return urp_svc.book_seminar_room(
-            campus=campus,
-            date=date,
-            start_time=start_time,
-            end_time=end_time,
-            room_id=room_id,
-            purpose=purpose,
-        )
+        with booking_lock:
+            fingerprint = _booking_fingerprint(
+                campus,
+                date,
+                start_time,
+                end_time,
+                room_id,
+                purpose,
+            )
+            confirmations.ensure_present(confirmation_token, "book_seminar_room")
+            consumed = threading.Event()
+
+            def _consume_before_submit() -> None:
+                confirmations.consume(
+                    confirmation_token,
+                    "book_seminar_room",
+                    fingerprint,
+                )
+                consumed.set()
+
+            try:
+                signature = inspect.signature(urp_svc.book_seminar_room)
+            except (TypeError, ValueError):
+                supports_hook = True
+            else:
+                supports_hook = "on_before_submit" in signature.parameters or any(
+                    parameter.kind == inspect.Parameter.VAR_KEYWORD
+                    for parameter in signature.parameters.values()
+                )
+            call_kwargs: dict[str, Any] = {
+                "campus": campus,
+                "date": date,
+                "start_time": start_time,
+                "end_time": end_time,
+                "room_id": room_id,
+                "purpose": purpose,
+            }
+            if supports_hook:
+                call_kwargs["on_before_submit"] = _consume_before_submit
+            result = urp_svc.book_seminar_room(**call_kwargs)
+            if not consumed.is_set():
+                # Compatibility fallback for duck-typed services without the hook.
+                confirmations.consume(
+                    confirmation_token,
+                    "book_seminar_room",
+                    fingerprint,
+                )
+            return result
 
     @tool(read=True, world=True)
     def list_service_application_templates() -> dict[str, Any]:
@@ -1051,7 +1151,14 @@ def build_server(
             calendar_name=calendar_name,
         )
         saved_path = (
-            str(write_ics_file(ics_text, resolved_target, overwrite=overwrite))
+            str(
+                write_ics_file(
+                    ics_text,
+                    resolved_target,
+                    overwrite=overwrite,
+                    allowed_roots=[matched_root] if matched_root is not None else None,
+                )
+            )
             if resolved_target
             else None
         )
@@ -1071,7 +1178,7 @@ def build_server(
     def export_timetable_to_ics(
         meetings: Annotated[
             list[CourseMeeting],
-            Field(description="結構化課程上課時段清單（最多 100 筆）"),
+            Field(min_length=1, max_length=100, description="結構化課程上課時段清單（1–100 筆）"),
         ],
         semester_start_date: Annotated[
             str,
@@ -1079,7 +1186,7 @@ def build_server(
         ],
         exclude_dates: Annotated[
             list[str] | None,
-            Field(description="需跳過的公眾假期或停課日期清單（YYYY-MM-DD）"),
+            Field(max_length=366, description="需跳過的公眾假期或停課日期清單（YYYY-MM-DD，最多 366 筆）"),
         ] = None,
         reminder_minutes: Annotated[int, Field(ge=0, le=10080, description="課前提醒分鐘數（0 代表不加提醒）")] = 15,
         calendar_name: Annotated[str, Field(description="行事曆顯示名稱")] = "CityU Macau 課表",
@@ -1108,7 +1215,14 @@ def build_server(
             timezone_name=DEFAULT_TIMEZONE,
         )
         saved_path = (
-            str(write_ics_file(ics_text, resolved_target, overwrite=overwrite))
+            str(
+                write_ics_file(
+                    ics_text,
+                    resolved_target,
+                    overwrite=overwrite,
+                    allowed_roots=[matched_root] if matched_root is not None else None,
+                )
+            )
             if resolved_target
             else None
         )

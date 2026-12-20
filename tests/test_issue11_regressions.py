@@ -455,7 +455,9 @@ def test_p0_6_and_p0_7_library_login_timeout_expired_cookie_and_status_split(
     assert st["library_session"] is True
     assert st["urp_warning"] == ""
     assert cli.main(["status", "--verify"]) == 1
-    out_err = json.loads(capsys.readouterr().out)
+    captured_status = capsys.readouterr()
+    assert captured_status.out == ""
+    out_err = json.loads(captured_status.err)
     assert out_err["ok"] is False
     assert out_err["error"]["code"] == "not_authenticated"
 
@@ -577,19 +579,17 @@ def test_p1_2_setup_fragment_cookie_handshake_and_import_session_preserves_libra
         with opener.open(base + "/", timeout=5.0) as page_resp:
             html = page_resp.read().decode("utf-8")
         assert srv.setup_token not in html
-        import re
-
-        csrf = re.search(r'const CSRF = "([^"]+)";', html).group(1)  # type: ignore[union-attr]
         auth_req = urllib.request.Request(
             base + "/api/session-auth",
-            data=urllib.parse.urlencode({"csrf_token": csrf, "setup_token": srv.setup_token}).encode(),
-            headers={"Origin": base, "Content-Type": "application/x-www-form-urlencoded"},
+            data=b"",
+            headers={"Origin": base, "X-Setup-Token": srv.setup_token},
             method="POST",
         )
         with opener.open(auth_req, timeout=5.0) as auth_resp:
-            set_cookie = auth_resp.headers.get("Set-Cookie", "")
-            assert "HttpOnly" in set_cookie
-            assert "SameSite=Strict" in set_cookie
+            assert auth_resp.headers.get("Set-Cookie") is None
+            auth_payload = json.loads(auth_resp.read().decode("utf-8"))
+        assert auth_payload["ok"] is True
+        assert auth_payload.get("csrf_token")
     finally:
         srv.shutdown()
         srv.server_close()
@@ -614,6 +614,7 @@ def test_p1_2_setup_fragment_cookie_handshake_and_import_session_preserves_libra
             auth_method="browser_sso",
             account_hint="B22****01",
             account_key=account_key_from_identifier("B22000001"),
+            library_account_key=account_key_from_identifier("B22000001"),
         )
     )
     monkeypatch.setenv("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "strong-passphrase-123")

@@ -61,5 +61,5 @@ def test_run_probe_sanitized_output(isolated_env) -> None:
     assert "B22090001" not in serialized
     assert "Private Course" not in serialized
     assert "secret=1" not in serialized
-    assert "/api/user/apps" in report["user_index_discovered_paths"]
+    assert "/api/user/{uid}" in report["user_index_discovered_paths"]
     assert any(item["path"] == "/api/courses/{course_id}" for item in report["sample_course_endpoints"])

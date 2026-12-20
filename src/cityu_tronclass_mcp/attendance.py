@@ -78,9 +78,12 @@ def _as_nonnegative_int(value: Any) -> int:
         return max(0, int(value))
     if isinstance(value, str):
         try:
-            return max(0, int(float(value.strip())))
-        except ValueError:
+            parsed = float(value.strip())
+        except (ValueError, OverflowError):
             return 0
+        if not math.isfinite(parsed):
+            return 0
+        return max(0, int(parsed))
     return 0
 
 
@@ -222,8 +225,27 @@ def build_course_attendance(
             by_student_status[key] = int(value)
 
     absent_count = int(group_counts.get("absent", status_counts.get("absent", 0)))
-    on_call_count = int(group_counts.get("on_call", 0))
-    on_leave_count = int(group_counts.get("on_leave", 0))
+    on_call_count = (
+        int(group_counts["on_call"])
+        if "on_call" in group_counts
+        else sum(
+            int(count)
+            for status, count in status_counts.items()
+            if status.startswith("on_call")
+        )
+    )
+    on_leave_count = (
+        int(group_counts["on_leave"])
+        if "on_leave" in group_counts
+        else sum(
+            int(count)
+            for status, count in status_counts.items()
+            if status.startswith("on_") and not status.startswith("on_call")
+        )
+    )
+    by_student_status["on_call"] = on_call_count
+    by_student_status["on_leave"] = on_leave_count
+    by_student_status["absent"] = absent_count
     absent_bonus = _absent_bonus(status_counts, setting_dict)
 
     rollcall_count = _as_nonnegative_int(score_dict.get("rollcall_count"))
@@ -231,7 +253,7 @@ def build_course_attendance(
         denominator = rollcall_count
         denominator_source = "rollcall_score.rollcall_count"
     else:
-        denominator = on_call_count + on_leave_count + absent_count
+        denominator = len(scored_records)
         denominator_source = "scored_records"
 
     effective_absent_count = absent_count + absent_bonus

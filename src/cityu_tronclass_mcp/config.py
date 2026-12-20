@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import ssl
@@ -91,6 +92,12 @@ def configured_rpm(env_name: str, default: int) -> int:
     return max(1, min(parsed, 600))
 
 
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o700)
+
+
 def resolve_paths() -> AppPaths:
     """Return local application directories, honoring CITYU_TRONCLASS_MCP_HOME."""
     override = os.environ.get("CITYU_TRONCLASS_MCP_HOME", "").strip()
@@ -102,8 +109,8 @@ def resolve_paths() -> AppPaths:
         data_dir = Path(user_data_dir(APP_NAME, appauthor=False))
         cache_dir = Path(user_cache_dir(APP_NAME, appauthor=False))
 
-    data_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(data_dir)
+    _ensure_private_dir(cache_dir)
     return AppPaths(data_dir=data_dir, cache_dir=cache_dir)
 
 

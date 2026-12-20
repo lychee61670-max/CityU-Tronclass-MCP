@@ -31,7 +31,7 @@ from .http_client import (
     stream_download_verified,
 )
 
-YEAR_PATTERN = re.compile(r"(20\d{2})\s*[-–/]\s*(20\d{2})")
+YEAR_PATTERN = re.compile(r"(20\d{2})\s*[-–—－/／]\s*((?:20)?\d{2})(?!\d)")
 MAX_PDF_BYTES = 15 * 1024 * 1024
 DEFAULT_CALENDAR_CACHE_TTL_SECONDS = 7 * 86400
 
@@ -58,7 +58,12 @@ def _extract_year(title: str) -> str:
     match = YEAR_PATTERN.search(title)
     if not match:
         return ""
-    return f"{match.group(1)}-{match.group(2)}"
+    start_year = int(match.group(1))
+    end_raw = match.group(2)
+    end_year = int(end_raw) if len(end_raw) == 4 else 2000 + int(end_raw)
+    if end_year <= start_year:
+        return ""
+    return f"{start_year}-{end_year}"
 
 
 def parse_calendar_index_html(
@@ -171,8 +176,17 @@ def _select_calendar(
 
     candidates = calendars
     if academic_year.strip():
-        normalized = _extract_year(academic_year) or academic_year.strip()
-        year_matches = [c for c in candidates if c.academic_year == normalized]
+        raw_year = academic_year.strip()
+        normalized = _extract_year(raw_year) or raw_year
+        if re.fullmatch(r"20\d{2}", normalized):
+            year_matches = [
+                c
+                for c in candidates
+                if c.academic_year == normalized
+                or c.academic_year.startswith(f"{normalized}-")
+            ]
+        else:
+            year_matches = [c for c in candidates if c.academic_year == normalized]
         if not year_matches:
             raise AppError(
                 "calendar_not_found",
@@ -182,9 +196,17 @@ def _select_calendar(
         candidates = year_matches
 
     if track.strip():
-        track_matches = [c for c in candidates if c.track == track.strip()]
-        if track_matches:
-            return track_matches[0]
+        track_name = track.strip()
+        track_matches = [c for c in candidates if c.track == track_name]
+        if not track_matches:
+            raise AppError(
+                "calendar_not_found",
+                f"找不到校曆類別 `{track_name}` 的校曆。",
+                details={
+                    "available_tracks": sorted({c.track for c in candidates if c.track})
+                },
+            )
+        return track_matches[0]
 
     return candidates[0]
 
@@ -195,10 +217,19 @@ def _purge_expired_calendar_cache(cache_dir: Path, cache_ttl_seconds: int) -> No
     now = time.time()
     for path in cache_dir.glob("*.pdf"):
         try:
-            if (now - path.stat().st_mtime) >= cache_ttl_seconds:
+            if (now - path.stat().st_mtime) >= cache_ttl_seconds or not _is_pdf_file(path):
                 path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _is_pdf_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(16)
+        return head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-")
+    except OSError:
+        return False
 
 
 def read_calendar_pdf(
@@ -223,44 +254,73 @@ def read_calendar_pdf(
     digest = hashlib.sha256(selected.pdf_url.encode("utf-8")).hexdigest()[:16]
     pdf_path = target_cache_dir / f"{digest}.pdf"
 
+    cached_valid_pdf = (
+        pdf_path.exists() and pdf_path.stat().st_size > 0 and _is_pdf_file(pdf_path)
+    )
+    if pdf_path.exists() and not cached_valid_pdf:
+        pdf_path.unlink(missing_ok=True)
     is_fresh = (
         not refresh
-        and pdf_path.exists()
-        and pdf_path.stat().st_size > 0
+        and cached_valid_pdf
         and (time.time() - pdf_path.stat().st_mtime) < max(0, cache_ttl_seconds)
     )
     from_cache = is_fresh
     if not is_fresh:
-        stream_download_verified(
-            selected.pdf_url,
-            pdf_path,
-            allowed_hosts=ALLOWED_CALENDAR_HOSTS,
-            max_bytes=MAX_PDF_BYTES,
-            timeout=25.0,
-            transport=transport,
-            host_error_code="disallowed_calendar_host",
-            size_error_code="calendar_pdf_too_large",
-            fetch_error_code="calendar_pdf_fetch_failed",
-        )
+        try:
+            stream_download_verified(
+                selected.pdf_url,
+                pdf_path,
+                allowed_hosts=ALLOWED_CALENDAR_HOSTS,
+                max_bytes=MAX_PDF_BYTES,
+                timeout=25.0,
+                transport=transport,
+                host_error_code="disallowed_calendar_host",
+                size_error_code="calendar_pdf_too_large",
+                fetch_error_code="calendar_pdf_fetch_failed",
+            )
+        except AppError as exc:
+            if pdf_path.exists() and not _is_pdf_file(pdf_path):
+                pdf_path.unlink(missing_ok=True)
+            if exc.code == "not_authenticated" or (
+                exc.code == "calendar_pdf_fetch_failed"
+                and any(
+                    token in (exc.message or "")
+                    for token in ("PDF", "HTML", "登入")
+                )
+            ):
+                raise AppError(
+                    "calendar_pdf_parse_failed",
+                    "官方校曆回應不是有效 PDF（可能被校園網登入頁或 WAF 攔截）。",
+                ) from exc
+            raise
+        if not _is_pdf_file(pdf_path):
+            pdf_path.unlink(missing_ok=True)
+            raise AppError(
+                "calendar_pdf_parse_failed",
+                "官方校曆回應不是有效 PDF（可能被校園網登入頁或 WAF 攔截）。",
+            )
 
     try:
         reader = PdfReader(str(pdf_path))
+        total_pages = len(reader.pages)
+        if total_pages == 0:
+            raise AppError("calendar_pdf_empty", "官方校曆 PDF 沒有任何頁面，無法擷取文字。")
+        limit = max(1, min(max_pages, total_pages))
+        pages: list[dict[str, Any]] = []
+        non_ws_chars = 0
+        for idx in range(limit):
+            text = (reader.pages[idx].extract_text() or "").strip()
+            non_ws_chars += len("".join(text.split()))
+            pages.append({"page": idx + 1, "text": text})
+    except AppError:
+        pdf_path.unlink(missing_ok=True)
+        raise
     except Exception as exc:
+        pdf_path.unlink(missing_ok=True)
         raise AppError(
             "calendar_pdf_parse_failed",
             f"無法解析校曆 PDF：{type(exc).__name__}",
         ) from exc
-
-    total_pages = len(reader.pages)
-    if total_pages == 0:
-        raise AppError("calendar_pdf_empty", "官方校曆 PDF 沒有任何頁面，無法擷取文字。")
-    limit = max(1, min(max_pages, total_pages))
-    pages: list[dict[str, Any]] = []
-    non_ws_chars = 0
-    for idx in range(limit):
-        text = (reader.pages[idx].extract_text() or "").strip()
-        non_ws_chars += len("".join(text.split()))
-        pages.append({"page": idx + 1, "text": text})
 
     needs_visual_review = non_ws_chars < 40
     note = (

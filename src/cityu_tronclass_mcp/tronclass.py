@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -11,17 +12,21 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .attendance import build_course_attendance
-from .config import APPS_PANEL_BASE_URL
+from .config import APPS_PANEL_BASE_URL, TRONCLASS_HOST
 from .errors import AppError
 from .http_client import TronClassHttpClient
-from .privacy import html_to_plain_text, sanitize_path_identifiers
+from .privacy import html_to_plain_text, normalize_key_name, sanitize_path_identifiers
 from .privacy import scrub_sensitive_fields as _scrub_sensitive_fields
 
 LOAD_APPS_UID_RE = re.compile(r"loadApps\([^,]+,\s*[^,]+,\s*['\"]([^'\"]+)['\"]")
 INTERNAL_USER_ID_RE = re.compile(
-    r"globalData\s*=\s*\{.*?\buser\s*:\s*\{[^{}]*?\bid\s*:\s*['\"]?(\d+)",
-    re.DOTALL,
+    r"<script\b[^>]*>(?:(?!</script\s*>).)*?\bglobalData\s*=\s*\{"
+    r"(?:(?!</script\s*>).)*?(?:\"user\"|'user'|\buser\b)\s*:\s*\{"
+    r"(?:(?!</script\s*>).)*?(?:\"id\"|'id'|\bid\b)\s*:\s*['\"]?(\d+)",
+    re.DOTALL | re.IGNORECASE,
 )
+SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>(.*?)</script\s*>", re.DOTALL | re.IGNORECASE)
+GLOBAL_DATA_ASSIGN_RE = re.compile(r"(?:window\s*\.\s*)?globalData\s*=\s*\{")
 ROLLCALL_SAFE_FIELDS = (
     "rollcall_id",
     "id",
@@ -41,6 +46,32 @@ ROLLCALL_SAFE_FIELDS = (
     "ended_at",
     "created_at",
     "updated_at",
+)
+USER_PROFILE_SAFE_FIELDS = frozenset(
+    {
+        "college",
+        "created_at",
+        "department",
+        "departments",
+        "faculty",
+        "institution",
+        "is_active",
+        "is_student",
+        "is_teacher",
+        "language",
+        "last_login_at",
+        "locale",
+        "org",
+        "organization",
+        "role",
+        "roles",
+        "school",
+        "status",
+        "theme",
+        "time_zone",
+        "timezone",
+        "updated_at",
+    }
 )
 ROLLCALL_SAFE_COURSE_FIELDS = ("id", "course_id", "name", "course_name", "code", "course_code")
 DEFAULT_APP_CACHE_TTL_SECONDS = 1800
@@ -218,6 +249,151 @@ def _select_learning_metrics(raw: Any) -> dict[str, Any]:
     }
 
 
+def _extract_group_list(data: Any) -> list[Any]:
+    """Return the first list-valued groups field, tolerating explicit ``null`` values."""
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict):
+        return []
+    for key in ("application_groups", "groups"):
+        candidate = data.get(key)
+        if isinstance(candidate, list):
+            return candidate
+    for candidate in data.values():
+        if isinstance(candidate, list):
+            return candidate
+    return []
+
+
+def _skip_js_string(source: str, start: int) -> int:
+    quote = source[start]
+    index = start + 1
+    length = len(source)
+    while index < length:
+        char = source[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == quote:
+            return index + 1
+        index += 1
+    return length
+
+
+def _skip_js_value(source: str, start: int) -> int:
+    length = len(source)
+    if start >= length:
+        return start
+    opening = source[start]
+    if opening in "\"'`":
+        return _skip_js_string(source, start)
+    pairs = {"{": "}", "[": "]", "(": ")"}
+    if opening in pairs:
+        stack = [pairs[opening]]
+        index = start + 1
+        while index < length and stack:
+            char = source[index]
+            if char in "\"'`":
+                index = _skip_js_string(source, index)
+                continue
+            if char in pairs:
+                stack.append(pairs[char])
+            elif char == stack[-1]:
+                stack.pop()
+            index += 1
+        return index
+    index = start
+    while index < length and source[index] not in ",}":
+        if source[index] in "\"'`":
+            index = _skip_js_string(source, index)
+            continue
+        index += 1
+    return index
+
+
+def _extract_balanced_js_object(source: str, open_index: int) -> str | None:
+    if open_index >= len(source) or source[open_index] != "{":
+        return None
+    depth = 0
+    index = open_index
+    length = len(source)
+    while index < length:
+        char = source[index]
+        if char in "\"'`":
+            index = _skip_js_string(source, index)
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[open_index + 1 : index]
+        index += 1
+    return None
+
+
+def _iter_js_object_members(body: str) -> list[tuple[str, str]]:
+    members: list[tuple[str, str]] = []
+    index = 0
+    length = len(body)
+    while index < length:
+        while index < length and body[index] in " \t\r\n,":
+            index += 1
+        if index >= length:
+            break
+        key: str | None = None
+        if body[index] in "\"'`":
+            end = _skip_js_string(body, index)
+            key = body[index + 1 : end - 1]
+            index = end
+        else:
+            match = re.match(r"[A-Za-z_$][\w$]*", body[index:])
+            if not match:
+                index = _skip_js_value(body, index) + 1
+                continue
+            key = match.group(0)
+            index += len(key)
+        while index < length and body[index].isspace():
+            index += 1
+        if index >= length or body[index] != ":":
+            index = _skip_js_value(body, index)
+            continue
+        index += 1
+        while index < length and body[index].isspace():
+            index += 1
+        value_end = _skip_js_value(body, index)
+        members.append((key, body[index:value_end].strip()))
+        index = max(value_end, index + 1)
+    return members
+
+
+def _extract_global_user_id(html_text: str) -> tuple[bool, str | None]:
+    """Return ``(globalData.user present, numeric id)`` from a single script block."""
+    for block_match in SCRIPT_BLOCK_RE.finditer(html_text or ""):
+        script = block_match.group(1)
+        for assignment in GLOBAL_DATA_ASSIGN_RE.finditer(script):
+            global_body = _extract_balanced_js_object(script, assignment.end() - 1)
+            if global_body is None:
+                continue
+            for key, value in _iter_js_object_members(global_body):
+                if key != "user":
+                    continue
+                if not value.startswith("{"):
+                    return True, None
+                user_body = _extract_balanced_js_object(value, 0)
+                if user_body is None:
+                    return True, None
+                for user_key, user_value in _iter_js_object_members(user_body):
+                    if user_key != "id":
+                        continue
+                    raw_id = user_value.strip().strip("\"'`")
+                    if raw_id.isdigit() and int(raw_id) > 0:
+                        return True, raw_id
+                    return True, None
+                return True, None
+    return False, None
+
+
 class TronClassClient:
     """High-level read-only wrapper over CityU TronClass REST endpoints."""
 
@@ -244,7 +420,31 @@ class TronClassClient:
             return None
         if record is None:
             return None
-        return (record.saved_at, record.auth_method, record.account_hint)
+        cookie_parts: list[str] = []
+        for cookie in getattr(record, "cookies", None) or []:
+            domain = str(getattr(cookie, "domain", "") or "").lstrip(".").lower()
+            if domain == TRONCLASS_HOST or domain.endswith("." + TRONCLASS_HOST):
+                cookie_parts.append(
+                    "|".join(
+                        (
+                            str(getattr(cookie, "name", "") or ""),
+                            domain,
+                            str(getattr(cookie, "path", "/") or "/"),
+                            str(getattr(cookie, "value", "") or ""),
+                        )
+                    )
+                )
+        cookie_parts.sort()
+        cookie_digest = hashlib.sha256("\x1f".join(cookie_parts).encode("utf-8")).hexdigest()
+        return (
+            getattr(record, "saved_at", ""),
+            getattr(record, "auth_method", ""),
+            getattr(record, "account_hint", ""),
+            getattr(record, "tronclass_lineage_id", "")
+            or getattr(record, "login_lineage_id", ""),
+            getattr(record, "account_key", ""),
+            cookie_digest,
+        )
 
     def invalidate_cache(self) -> None:
         """Clear cached student UIDs and Application Center permissions."""
@@ -257,11 +457,18 @@ class TronClassClient:
         for path in ("/api/user", "/api/users/me"):
             try:
                 data, source_url = self.http.get_json(path)
+                selected: dict[str, Any] = {}
+                if isinstance(data, dict):
+                    selected = {
+                        str(key): value
+                        for key, value in data.items()
+                        if normalize_key_name(str(key)) in USER_PROFILE_SAFE_FIELDS
+                    }
                 return {
                     "ok": True,
                     "source_url": source_url,
                     "fetched_at": _now_iso(),
-                    "user": _scrub_sensitive_fields(data, parent_key="user"),
+                    "user": _scrub_sensitive_fields(selected, parent_key="user"),
                 }
             except AppError as exc:
                 if exc.code == "not_found":
@@ -443,19 +650,38 @@ class TronClassClient:
         bulletins = payload.get("bulletins")
         if not isinstance(bulletins, list):
             raise AppError("unexpected_upstream_schema", "TronClass 公告列表缺少 bulletins 陣列。")
+        if course_id > 0:
+            start = (safe_page - 1) * safe_size
+            page_bulletins = bulletins[start : start + safe_size]
+            has_more = start + len(page_bulletins) < len(bulletins)
+        else:
+            page_bulletins = bulletins
+            total = payload.get("total")
+            if isinstance(total, int) and total >= 0:
+                has_more = safe_page * safe_size < total
+            else:
+                has_more = len(bulletins) >= safe_size
         return {
             "ok": True,
             "trust": "external",
             "source_url": source_url,
             "fetched_at": _now_iso(),
-            "count": len(bulletins),
-            "bulletins": _scrub_sensitive_fields(bulletins, strip_html_fields=True),
+            "page": safe_page,
+            "page_size": safe_size,
+            "count": len(page_bulletins),
+            "has_more": has_more,
+            "bulletins": _scrub_sensitive_fields(page_bulletins, strip_html_fields=True),
         }
 
     def list_notifications(self) -> dict[str, Any]:
         data, source_url = self.http.get_json("/api/alert/messages")
         payload = _ensure_dict(data, "系統通知")
-        messages = payload.get("data", payload.get("messages"))
+        messages: Any = None
+        for key in ("data", "messages"):
+            candidate = payload.get(key)
+            if isinstance(candidate, list):
+                messages = candidate
+                break
         if not isinstance(messages, list):
             raise AppError("unexpected_upstream_schema", "TronClass 系統通知缺少通知陣列。")
         return {
@@ -471,7 +697,7 @@ class TronClassClient:
         """Extract the student's TronClass alphanumeric UID from `/user/index` (with TTL cache)."""
         now = time.monotonic()
         session_key = self._session_cache_key()
-        if not refresh and self._app_cache_ttl > 0:
+        if not refresh and self._app_cache_ttl > 0 and session_key is not None:
             with self._cache_lock:
                 if (
                     self._cached_uid is not None
@@ -492,7 +718,7 @@ class TronClassClient:
         if not match:
             raise AppError("uid_not_found", "無法從 /user/index 解析應用中心 UID。")
         uid = match.group(1).strip()
-        if self._app_cache_ttl > 0:
+        if self._app_cache_ttl > 0 and session_key is not None:
             with self._cache_lock:
                 self._cached_uid = (uid, time.monotonic(), session_key)
         return uid
@@ -501,7 +727,7 @@ class TronClassClient:
         """Extract the numeric TronClass user ID from homepage `globalData` (never returned)."""
         now = time.monotonic()
         session_key = self._session_cache_key()
-        if not refresh and self._app_cache_ttl > 0:
+        if not refresh and self._app_cache_ttl > 0 and session_key is not None:
             with self._cache_lock:
                 if (
                     self._cached_internal_uid is not None
@@ -521,14 +747,20 @@ class TronClassClient:
                 "internal_user_id_not_found",
                 f"無法讀取 TronClass 首頁（HTTP {resp.status_code}）。",
             )
-        match = INTERNAL_USER_ID_RE.search(resp.text)
-        if not match:
+        user_found, internal_uid = _extract_global_user_id(resp.text)
+        if internal_uid is None:
+            if user_found:
+                self.invalidate_cache()
+                raise AppError(
+                    "not_authenticated",
+                    "TronClass 會話未登入，首頁未包含有效的使用者識別碼。",
+                    hint="請重新登入 TronClass（login-browser）後再試。",
+                )
             raise AppError(
                 "internal_user_id_not_found",
                 "無法從 TronClass 首頁解析出席紀錄所需的內部帳號識別碼。",
             )
-        internal_uid = match.group(1)
-        if self._app_cache_ttl > 0:
+        if self._app_cache_ttl > 0 and session_key is not None:
             with self._cache_lock:
                 self._cached_internal_uid = (internal_uid, time.monotonic(), session_key)
         return internal_uid
@@ -536,7 +768,7 @@ class TronClassClient:
     def _fetch_raw_permissions(self, *, refresh: bool = False) -> tuple[Any, str]:
         now = time.monotonic()
         session_key = self._session_cache_key()
-        if not refresh and self._app_cache_ttl > 0:
+        if not refresh and self._app_cache_ttl > 0 and session_key is not None:
             with self._cache_lock:
                 if (
                     self._cached_permissions is not None
@@ -552,7 +784,7 @@ class TronClassClient:
             if exc.code == "not_authenticated":
                 self.invalidate_cache()
             raise
-        if self._app_cache_ttl > 0:
+        if self._app_cache_ttl > 0 and session_key is not None:
             with self._cache_lock:
                 self._cached_permissions = (data, source_url, time.monotonic(), session_key)
         return data, source_url
@@ -584,22 +816,18 @@ class TronClassClient:
     def list_campus_apps(self) -> dict[str, Any]:
         """List CityU Macau Application Center entries without exposing sensitive URL tokens."""
         data, source_url = self._fetch_raw_permissions()
-        if isinstance(data, list):
-            raw_groups = data
-        elif isinstance(data, dict):
-            raw_groups = data.get(
-                "application_groups",
-                data.get("groups", next((v for v in data.values() if isinstance(v, list)), [])),
-            )
-        else:
-            raw_groups = []
+        raw_groups = _extract_group_list(data)
 
         groups: list[dict[str, Any]] = []
         total_apps = 0
         for grp in raw_groups:
             if not isinstance(grp, dict):
                 continue
-            raw_apps = grp.get("applications") or grp.get("apps") or []
+            raw_apps = grp.get("applications")
+            if not isinstance(raw_apps, list):
+                raw_apps = grp.get("apps")
+            if not isinstance(raw_apps, list):
+                raw_apps = []
             apps = [self._sanitize_app_entry(item) for item in raw_apps if isinstance(item, dict)]
             if not apps:
                 continue
@@ -624,21 +852,20 @@ class TronClassClient:
     def find_campus_app_url(self, keywords: tuple[str, ...]) -> str | None:
         """Internal helper to resolve the raw launch URL for an Application Center item."""
         data, _ = self._fetch_raw_permissions()
-        if isinstance(data, list):
-            raw_groups = data
-        elif isinstance(data, dict):
-            raw_groups = data.get(
-                "application_groups",
-                data.get("groups", next((v for v in data.values() if isinstance(v, list)), [])),
-            )
-        else:
+        raw_groups = _extract_group_list(data)
+        if not raw_groups:
             return None
 
         lowered = tuple(k.lower() for k in keywords)
         for grp in raw_groups:
             if not isinstance(grp, dict):
                 continue
-            for item in grp.get("applications") or grp.get("apps") or []:
+            raw_apps = grp.get("applications")
+            if not isinstance(raw_apps, list):
+                raw_apps = grp.get("apps")
+            if not isinstance(raw_apps, list):
+                continue
+            for item in raw_apps:
                 if not isinstance(item, dict):
                     continue
                 labels = " ".join(
@@ -796,12 +1023,19 @@ class TronClassClient:
         if course_id <= 0:
             raise AppError("invalid_course_id", "課程 ID 必須為正整數。")
         internal_uid = self._get_internal_user_id()
-        data, _ = self.http.get_json(f"/api/stat/students/{internal_uid}/courses/{course_id}")
+        try:
+            data, _ = self.http.get_json(f"/api/stat/students/{internal_uid}/courses/{course_id}")
+        except AppError as exc:
+            if exc.code == "not_authenticated":
+                self.invalidate_cache()
+            raise
         payload = _ensure_dict(data, "學習分析")
         video_visits: list[Any] = []
         try:
             video_payload, _ = self.http.get_json(f"/api/stat/courses/{course_id}/video-visit")
         except AppError as exc:
+            if exc.code == "not_authenticated":
+                self.invalidate_cache()
             if exc.code not in {"not_found", "forbidden"}:
                 raise
         else:
@@ -809,10 +1043,12 @@ class TronClassClient:
                 for item in video_payload[:100]:
                     if isinstance(item, dict):
                         filtered = {
-                            key: value
+                            normalize_key_name(str(key)): value
                             for key, value in item.items()
-                            if key in VIDEO_VISIT_SAFE_FIELDS
+                            if normalize_key_name(str(key)) in VIDEO_VISIT_SAFE_FIELDS
                         }
+                        if not filtered:
+                            continue
                         video_visits.append(_scrub_sensitive_fields(filtered))
         return {
             "ok": True,

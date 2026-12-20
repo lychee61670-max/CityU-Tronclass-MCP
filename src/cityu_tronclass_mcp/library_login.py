@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import subprocess
 import sys
+import threading
 import time
 from urllib.parse import urlparse
 
@@ -42,21 +44,204 @@ from .http_client import (
     get_shared_rate_limiter,
     request_get_with_retry,
 )
-from .vault import SessionRecord, SessionVault, StoredCookie, new_login_lineage_id
+from .vault import (
+    SessionRecord,
+    SessionVault,
+    StoredCookie,
+    account_key_from_identifier,
+    new_login_lineage_id,
+)
 
 PRIMO_ACCOUNT_URL = (
     f"https://{PRIMO_HOST}/discovery/account?vid={PRIMO_VID}&lang=zh_TW"
 )
+PRIMO_PERSONAL_SETTINGS_URL = (
+    f"https://{PRIMO_HOST}/primaws/rest/priv/myaccount/personal_settings"
+)
 LIBRARY_COOKIE_HOSTS = frozenset({PRIMO_HOST, LIBRARY_CAS_HOST})
 PERSISTED_LIBRARY_HOSTS = frozenset({PRIMO_HOST})
 LIBRARY_VERIFY_RETRY_SECONDS = 5.0
+_PRIMO_IDENTITY_KEYS = (
+    "studentno",
+    "studentid",
+    "studentnumber",
+    "studentcode",
+    "userno",
+    "username",
+    "usercode",
+    "loginname",
+    "loginid",
+    "login",
+    "patronid",
+    "patroncode",
+    "patronno",
+    "patron",
+    "readerid",
+    "readerno",
+    "readercode",
+    "reader",
+    "borrowerid",
+    "borrowerno",
+    "borrower",
+    "cardno",
+    "cardnumber",
+    "barcode",
+    "preferredusername",
+    "upn",
+    "nameid",
+    "userid",
+    "code",
+    "identifier",
+    "account",
+    "accountid",
+    "accountno",
+    "id",
+    "sub",
+)
+_PRIMO_IDENTITY_CACHE: dict[tuple[tuple[str, str, str, str], ...], str] = {}
+_PRIMO_IDENTITY_LOCK = threading.Lock()
+
+
+def _normalized_identity_key(key: str) -> str:
+    return "".join(ch for ch in str(key).strip().lower() if ch.isalnum())
+
+
+def _extract_primo_reader_id(payload: object) -> str:
+    """Extract a Primo VE reader/patron identifier from nested API payloads conservatively."""
+    found: dict[str, list[str]] = {}
+
+    def _collect(node: object, depth: int) -> None:
+        if depth > 5:
+            return
+        if isinstance(node, dict):
+            for key, value in node.items():
+                normalized = _normalized_identity_key(str(key))
+                if normalized in _PRIMO_IDENTITY_KEYS and not isinstance(
+                    value, (bool, dict, list, tuple, set)
+                ):
+                    text = str(value).strip()
+                    if text:
+                        found.setdefault(normalized, []).append(text)
+                if isinstance(value, (dict, list)):
+                    _collect(value, depth + 1)
+        elif isinstance(node, list):
+            for item in node[:100]:
+                if isinstance(item, (dict, list)):
+                    _collect(item, depth + 1)
+
+    _collect(payload, 0)
+    ordered_values: list[str] = []
+    for candidate in _PRIMO_IDENTITY_KEYS:
+        for value in found.get(candidate, []):
+            if len(value) <= 128 and not any(ch.isspace() for ch in value):
+                ordered_values.append(value)
+    # Prefer student-like identifiers (mixing letters and digits, e.g. B22xxxxxx)
+    # over internal numeric patron/user ids when both are present.
+    for value in ordered_values:
+        if any(ch.isalpha() for ch in value):
+            return value
+    if ordered_values:
+        return ordered_values[0]
+    return ""
+
+
+def _extract_reader_id_from_jwt_cookies(cookies: list[StoredCookie]) -> str:
+    """Best-effort identity hint from JWT-shaped Primo cookies when settings API is unavailable."""
+    for cookie in cookies:
+        raw = str(cookie.value or "").strip()
+        parts = raw.split(".")
+        if len(parts) != 3 or not parts[1]:
+            continue
+        payload_part = parts[1]
+        padding = "=" * (-len(payload_part) % 4)
+        try:
+            decoded = base64.urlsafe_b64decode(payload_part + padding)
+            payload = json.loads(decoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError):
+            continue
+        if isinstance(payload, dict):
+            reader_id = _extract_primo_reader_id(payload)
+            if reader_id:
+                return reader_id
+    return ""
+
+
+def _primo_cookie_fingerprint(
+    cookies: list[StoredCookie],
+) -> tuple[tuple[str, str, str, str], ...]:
+    return tuple(
+        sorted(
+            (
+                (c.domain or "").lstrip(".").lower(),
+                c.name,
+                c.value,
+                c.path or "/",
+            )
+            for c in cookies
+        )
+    )
+
+
+def _remember_primo_identity(cookies: list[StoredCookie], reader_id: str) -> None:
+    key = account_key_from_identifier(reader_id) if reader_id else ""
+    fingerprint = _primo_cookie_fingerprint(cookies)
+    with _PRIMO_IDENTITY_LOCK:
+        if len(_PRIMO_IDENTITY_CACHE) > 64:
+            _PRIMO_IDENTITY_CACHE.clear()
+        _PRIMO_IDENTITY_CACHE[fingerprint] = key
+
+
+def _cached_primo_identity(cookies: list[StoredCookie]) -> str:
+    fingerprint = _primo_cookie_fingerprint(cookies)
+    with _PRIMO_IDENTITY_LOCK:
+        return _PRIMO_IDENTITY_CACHE.get(fingerprint, "")
+
+
+def _fetch_primo_reader_id(
+    client: httpx.Client,
+    *,
+    rate_limiter: object | None = None,
+    circuit_breaker: object | None = None,
+) -> str:
+    """Read the Primo VE personal settings endpoint; failures conservatively yield ``""``."""
+    try:
+        resp = request_get_with_retry(
+            client,
+            PRIMO_PERSONAL_SETTINGS_URL,
+            params={"vid": PRIMO_VID, "lang": "zh_TW"},
+            rate_limiter=rate_limiter,  # type: ignore[arg-type]
+            circuit_breaker=circuit_breaker,  # type: ignore[arg-type]
+            record_403=False,
+            max_retries=0,
+        )
+    except (httpx.HTTPError, AppError):
+        return ""
+    if resp.status_code != 200:
+        return ""
+    try:
+        payload = resp.json()
+    except (ValueError, json.JSONDecodeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    status_value = ""
+    for key, value in payload.items():
+        if _normalized_identity_key(str(key)) == "status":
+            status_value = str(value or "").strip().lower()
+            break
+    if status_value in {"failed", "error", "fail"}:
+        return ""
+    return _extract_primo_reader_id(payload)
 
 
 def merge_library_cookies(
     existing: SessionRecord | None,
     new_cookies: list[StoredCookie],
+    *,
+    library_account_key: str = "",
 ) -> SessionRecord:
     """Merge newly captured Primo VE cookies into the existing encrypted session record."""
+    normalized_library_key = (library_account_key or "").strip()
     merged: dict[tuple[str, str, str], StoredCookie] = {}
     if existing is not None:
         for cookie in existing.cookies:
@@ -81,9 +266,45 @@ def merge_library_cookies(
             auth_method="browser_sso",
             account_hint="",
             base_url=BASE_URL,
+            library_account_key=normalized_library_key,
             login_lineage_id=new_login_lineage_id(),
         )
-    return existing.model_copy(update={"cookies": list(merged.values())})
+    existing_account_key = (existing.account_key or "").strip()
+    has_non_library_cookies = any(
+        (cookie.domain or "").lstrip(".").lower() not in LIBRARY_COOKIE_HOSTS
+        for cookie in existing.cookies
+    )
+    identity_proven = bool(
+        existing_account_key
+        and normalized_library_key
+        and existing_account_key == normalized_library_key
+    )
+    if (existing_account_key or has_non_library_cookies) and not identity_proven:
+        # The previous TronClass/URP account could not be proven to own the new
+        # Primo cookies. Drop stale TronClass cookies instead of pinning another
+        # student's library session under the old account key.
+        library_only_cookies = [
+            cookie
+            for cookie in merged.values()
+            if (cookie.domain or "").lstrip(".").lower() in PERSISTED_LIBRARY_HOSTS
+        ]
+        return existing.model_copy(
+            update={
+                "cookies": library_only_cookies,
+                "account_key": "",
+                "account_hint": "",
+                "tronclass_lineage_id": "",
+                "library_lineage_id": "",
+                "urp_warning": "",
+                "library_account_key": normalized_library_key,
+            }
+        )
+    return existing.model_copy(
+        update={
+            "cookies": list(merged.values()),
+            "library_account_key": normalized_library_key,
+        }
+    )
 
 
 def _sanitize_session_cookies(record: SessionRecord) -> SessionRecord:
@@ -127,6 +348,27 @@ def _merge_preserving_existing_library(
     )
     if incoming_has_primo:
         # A new import/login already carries newer Primo cookies; old local ones must not win.
+        incoming_account = (incoming.account_key or "").strip()
+        incoming_library_key = (incoming.library_account_key or "").strip()
+        if incoming_account and incoming_library_key != incoming_account:
+            # Unverified/conflicting library identity on a TronClass-bound import:
+            # drop the Primo cookies rather than risk cross-account contamination.
+            safe_cookies = [
+                cookie
+                for cookie in incoming.cookies
+                if (cookie.domain or "").lstrip(".").lower() != PRIMO_HOST
+            ]
+            if not safe_cookies:
+                raise AppError(
+                    "invalid_session_bundle",
+                    "會話包中的圖書館身分與 TronClass 帳號不一致，已拒絕匯入。",
+                )
+            return incoming.model_copy(
+                update={
+                    "cookies": safe_cookies,
+                    "library_account_key": "",
+                }
+            )
         return incoming
     library_cookies = [
         cookie
@@ -137,16 +379,33 @@ def _merge_preserving_existing_library(
         and (cookie.expires is None or cookie.expires > now)
     ]
     if not library_cookies:
-        return incoming
-    existing_key = (existing.account_key or "").strip()
+        return incoming.model_copy(update={"library_account_key": ""})
+    existing_key = (existing.library_account_key or "").strip()
     incoming_key = (incoming.account_key or "").strip()
     # Only inherit library cookies when exact hashed account identity is proven.
     # Masked hints collide and identity-less legacy records cannot be trusted.
     same_account = bool(existing_key and incoming_key and existing_key == incoming_key)
     if not same_account:
         # Never carry another student's library session into a different account.
-        return incoming
-    return merge_library_cookies(incoming, library_cookies)
+        return incoming.model_copy(update={"library_account_key": ""})
+    merged = merge_library_cookies(
+        incoming,
+        library_cookies,
+        library_account_key=existing_key,
+    )
+    carry_updates: dict[str, object] = {}
+    if not (merged.library_lineage_id or "").strip() and (existing.library_lineage_id or "").strip():
+        carry_updates["library_lineage_id"] = existing.library_lineage_id
+    elif not (merged.library_lineage_id or "").strip() and (existing.login_lineage_id or "").strip():
+        carry_updates["library_lineage_id"] = existing.login_lineage_id
+    if (
+        not (merged.tronclass_lineage_id or "").strip()
+        and (incoming.login_lineage_id or "").strip()
+    ):
+        carry_updates["tronclass_lineage_id"] = incoming.login_lineage_id
+    if carry_updates:
+        merged = merged.model_copy(update=carry_updates)
+    return merged
 
 
 def attach_existing_library_cookies(
@@ -209,21 +468,52 @@ def _verify_primo_cookies(cookies: list[StoredCookie]) -> bool:
                 params={"vid": PRIMO_VID, "lang": "zh_TW"},
                 rate_limiter=rate_limiter,
                 circuit_breaker=circuit_breaker,
+                record_403=False,
                 max_retries=0,
             )
+            if resp.status_code != 200:
+                return False
+            try:
+                payload = resp.json()
+            except (ValueError, json.JSONDecodeError):
+                return False
+            if not isinstance(payload, dict):
+                return False
+            normalized_payload = {
+                _normalized_identity_key(str(key)): value
+                for key, value in payload.items()
+            }
+            status_value = normalized_payload.get("status")
+            if str(status_value or "").strip().lower() in {"failed", "error", "fail"}:
+                return False
+            ok_value = normalized_payload.get("ok")
+            if ok_value is False or (
+                isinstance(ok_value, str) and ok_value.strip().lower() in {"false", "0", "no"}
+            ):
+                return False
+            errors_value = normalized_payload.get("errors")
+            if errors_value not in (None, "", [], {}):
+                return False
+            data_value = normalized_payload.get("data")
+            if not isinstance(data_value, dict) and not _primo_like_truthy(ok_value):
+                return False
+            reader_id = _fetch_primo_reader_id(
+                client,
+                rate_limiter=rate_limiter,
+                circuit_breaker=circuit_breaker,
+            )
+            if not reader_id:
+                reader_id = _extract_reader_id_from_jwt_cookies(primo_cookies)
+            _remember_primo_identity(cookies, reader_id)
+            return True
     except (httpx.HTTPError, AppError):
         return False
-    if resp.status_code != 200:
+
+
+def _primo_like_truthy(value: object) -> bool:
+    if value is None or isinstance(value, (dict, list)):
         return False
-    try:
-        payload = resp.json()
-    except (ValueError, json.JSONDecodeError):
-        return False
-    if not isinstance(payload, dict):
-        return False
-    if str(payload.get("status") or "").lower() == "failed":
-        return False
-    return "data" in payload or bool(payload.get("ok"))
+    return value is True or str(value).strip().lower() in {"y", "yes", "true", "1"}
 
 
 def _select_library_page_ws(pages: list[dict[str, object]]) -> tuple[str, bool]:
@@ -258,7 +548,7 @@ def login_library_via_browser(
     vault: SessionVault | None = None,
 ) -> SessionRecord:
     """Open a local browser for interactive Primo VE login and store encrypted cookies."""
-    resolved_paths = paths or resolve_paths()
+    resolved_paths = paths or (vault.paths if vault is not None else resolve_paths())
     session_vault = vault or SessionVault(resolved_paths)
     browser = find_system_browser(browser_path)
     port = _pick_free_port()
@@ -297,6 +587,7 @@ def login_library_via_browser(
 
             deadline = time.monotonic() + max(30, timeout_seconds)
             verified_cookies: list[StoredCookie] = []
+            verified_library_key = ""
             last_primo_cookies: list[StoredCookie] = []
             last_attempt_fp: tuple[tuple[str, str, str], ...] | None = None
             last_attempt_at = 0.0
@@ -356,6 +647,7 @@ def login_library_via_browser(
                         last_attempt_at = now_mono
                         if _verify_primo_cookies(candidate_cookies):
                             verified_cookies = candidate_cookies
+                            verified_library_key = _cached_primo_identity(candidate_cookies)
                             verified = True
                             break
                 time.sleep(1.0)
@@ -374,8 +666,26 @@ def login_library_via_browser(
                 )
 
             def _merge_login(existing: SessionRecord | None) -> SessionRecord:
-                merged = merge_library_cookies(existing, verified_cookies)
-                return merged.model_copy(update={"login_lineage_id": new_login_lineage_id()})
+                merged = merge_library_cookies(
+                    existing,
+                    verified_cookies,
+                    library_account_key=verified_library_key,
+                )
+                updates: dict[str, object] = {
+                    "login_lineage_id": new_login_lineage_id(),
+                    "library_lineage_id": new_login_lineage_id(),
+                }
+                if not (merged.tronclass_lineage_id or "").strip():
+                    has_tronclass_cookies = any(
+                        (cookie.domain or "").lstrip(".").lower() != PRIMO_HOST
+                        and (cookie.domain or "").lstrip(".").lower() != LIBRARY_CAS_HOST
+                        for cookie in merged.cookies
+                    )
+                    if has_tronclass_cookies and (merged.login_lineage_id or "").strip():
+                        updates["tronclass_lineage_id"] = merged.login_lineage_id
+                return merged.model_copy(
+                    update=updates
+                )
 
             return session_vault.merge_and_save(_merge_login)
         finally:

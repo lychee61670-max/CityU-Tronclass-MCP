@@ -81,7 +81,7 @@ def test_p0_1_docker_compose_supplies_download_public_url_and_vault_key(
     assert "CITYU_TRONCLASS_MCP_PUBLIC_URL" in compose
     assert "http://127.0.0.1:8765" in compose
     assert "CITYU_TRONCLASS_MCP_VAULT_KEY" in compose
-    assert "image: cityu-tronclass-mcp:0.9.1" in compose
+    assert "image: cityu-tronclass-mcp:0.9.2" in compose
 
     monkeypatch.setenv("CITYU_TRONCLASS_MCP_PUBLIC_URL", "http://127.0.0.1:8765")
     token = "http-security-strong-token-987654"
@@ -920,6 +920,7 @@ def test_p0_7_library_cookie_merge_prefers_new_import_and_isolates_accounts(
             auth_method="browser_sso",
             account_hint="B21****11",
             account_key=account_key_from_identifier("B21000011"),
+            library_account_key=account_key_from_identifier("B21000011"),
         )
     )
     merged_same = save_preserving_library(
@@ -1235,9 +1236,12 @@ def test_p0_9_app_path_privacy_nested_names_html_and_video_visits(isolated_env: 
             "tel": "87654321",
             "email1": "student@example.test",
             "email_1": "student2@example.test",
-            "user": {"profile": {"name": "Nested Name"}},
+            "user": {
+                "profile": {"name": "Nested Name"},
+                "info": {"name": "Nested Info"},
+            },
             "profile": {"name": "Direct Profile"},
-            "info": {"name": "Direct Info"},
+            "info": {"name": "Course Syllabus", "instructor": {"name": "Prof. Chan"}},
         }
     )
     dumped = json.dumps(scrubbed, ensure_ascii=False)
@@ -1253,12 +1257,14 @@ def test_p0_9_app_path_privacy_nested_names_html_and_video_visits(isolated_env: 
         "student2@example.test",
         "Nested Name",
         "Direct Profile",
-        "Direct Info",
+        "Nested Info",
     ):
         assert secret not in dumped
     assert scrubbed["user"]["profile"]["name"] == "<redacted>"
     assert scrubbed["profile"]["name"] == "<redacted>"
-    assert scrubbed["info"]["name"] == "<redacted>"
+    assert scrubbed["user"]["info"]["name"] == "<redacted>"
+    assert scrubbed["info"]["name"] == "Course Syllabus"
+    assert scrubbed["info"]["instructor"]["name"] == "Prof. Chan"
 
     assert privacy.html_to_plain_text("Use std::vector<int> here") == "Use std::vector<int> here"
     assert privacy.html_to_plain_text("<p>Hello <b>world</b></p>") == "Hello world"

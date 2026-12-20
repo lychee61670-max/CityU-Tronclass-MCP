@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import weakref
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
-from .config import URP_HOST
+from .config import IDENTITY_HOST, URP_HOST
 from .errors import AppError
 from .urp_academic import (
     EDURP_APP_CENTER_URL,
@@ -35,28 +36,161 @@ from .urp_base import UrpBaseClient
 class UrpEdurpMixin(UrpBaseClient):
     """Student status, thesis plan/base, graduation documents, and teaching evaluations."""
 
+    _EDURP_CANDIDATE_KEYWORD_GROUPS: tuple[tuple[str, ...], ...] = (
+        ("畢業文件下載", "Graduation file download"),
+        ("教學評價", "教学评价", "Teaching Evaluation", "Teaching evaluation"),
+        ("選課", "选课", "Course Selection"),
+        ("Edurp", "outerLogin"),
+        ("選科",),
+        ("應用中心", "System Application Center"),
+    )
+    _EDURP_CANDIDATE_ERROR_CODES = frozenset(
+        {
+            "campus_app_not_found",
+            "urp_app_not_found",
+            "not_found",
+            "urp_fetch_failed",
+            "too_many_redirects",
+        }
+    )
+
+    @staticmethod
+    def _edurp_other_from_url(url: str) -> str:
+        parsed = urlparse(url)
+        values = parse_qs(parsed.query).get("other", [])
+        if values and values[0].strip():
+            return values[0].strip()
+        for service in parse_qs(parsed.query).get("service", []):
+            inner = urlparse(service)
+            inner_values = parse_qs(inner.query).get("other", [])
+            if inner_values and inner_values[0].strip():
+                return inner_values[0].strip()
+        return ""
+
+    @staticmethod
+    def _looks_like_edurp_other_url(url: str, other: str) -> bool:
+        if not other:
+            return False
+        lowered = str(url or "").lower()
+        return "edurp" in lowered or "outerlogin" in lowered
+
+    def _open_edurp_candidate_url(self, client: httpx.Client, app_url: str) -> httpx.Response:
+        parsed = urlparse(app_url)
+        service_values = parse_qs(parsed.query).get("service", [])
+        if (parsed.hostname or "").lower() == IDENTITY_HOST and service_values:
+            service_url = service_values[0]
+            self._ensure_allowed_host(service_url)
+            return self._follow_urp_url(client, service_url)
+        self._ensure_allowed_host(app_url)
+        return self._follow_urp_url(client, app_url)
+
+    def _iter_edurp_campus_app_urls(self) -> list[str]:
+        """Enumerate raw Application Center URLs when the TronClass client exposes them."""
+        tc = self._get_tronclass()
+        fetcher = getattr(tc, "_fetch_raw_permissions", None)
+        if not callable(fetcher):
+            return []
+        try:
+            data, _ = fetcher()
+        except Exception:
+            return []
+        if isinstance(data, list):
+            raw_groups = data
+        elif isinstance(data, dict):
+            raw_groups = data.get(
+                "application_groups",
+                data.get("groups", next((v for v in data.values() if isinstance(v, list)), [])),
+            )
+        else:
+            raw_groups = []
+        priority_keywords = (
+            "畢業文件",
+            "graduation",
+            "教學評價",
+            "教学评价",
+            "teaching evaluation",
+            "選課",
+            "选课",
+            "course selection",
+            "edurp",
+            "outerlogin",
+            "選科",
+            "應用中心",
+            "system application",
+        )
+        scored: list[tuple[int, str]] = []
+        seen: set[str] = set()
+        for grp in raw_groups:
+            if not isinstance(grp, dict):
+                continue
+            for item in grp.get("applications") or grp.get("apps") or []:
+                if not isinstance(item, dict):
+                    continue
+                raw_url = str(item.get("url") or item.get("href") or "").strip()
+                if not raw_url or raw_url in seen:
+                    continue
+                labels = " ".join(
+                    str(item.get(key) or "")
+                    for key in ("traditional_name", "name", "english_name", "code")
+                ).lower()
+                hay = f"{labels} {raw_url.lower()}"
+                score = 100
+                for index, keyword in enumerate(priority_keywords):
+                    if keyword in hay:
+                        score = min(score, index)
+                if score >= 100:
+                    continue
+                if "選科小表" in labels or "classselect" in raw_url.lower():
+                    score = max(score, 50)
+                seen.add(raw_url)
+                scored.append((score, raw_url))
+        scored.sort(key=lambda item: item[0])
+        return [url for _, url in scored]
+
     def _bootstrap_edurp(self, client: httpx.Client) -> None:
         """Login to the Edurp.Web portal using a fresh token from any available Edurp Student Center tile."""
-        candidate_groups: tuple[tuple[str, ...], ...] = (
-            ("畢業文件下載", "Graduation file download"),
-            ("教學評價", "教学评价", "Teaching Evaluation", "Teaching evaluation"),
-            ("選課", "选课", "Course Selection", "選科"),
-            ("應用中心", "System Application Center", "Edurp"),
-        )
         resp: httpx.Response | None = None
         other = ""
-        for keywords in candidate_groups:
+        for app_url in self._iter_edurp_campus_app_urls():
             try:
-                candidate_resp = self._open_campus_app(client, keywords)
+                candidate_resp = self._open_edurp_candidate_url(client, app_url)
             except AppError as exc:
-                if exc.code in {"campus_app_not_found", "urp_app_not_found", "not_found"}:
+                if exc.code in self._EDURP_CANDIDATE_ERROR_CODES:
                     continue
                 raise
-            candidate_other = parse_qs(urlparse(str(candidate_resp.url)).query).get("other", [""])[0]
-            if candidate_other:
-                resp = candidate_resp
-                other = candidate_other
+            for candidate_url in (app_url, str(candidate_resp.url)):
+                candidate_other = self._edurp_other_from_url(candidate_url)
+                if self._looks_like_edurp_other_url(
+                    candidate_url, candidate_other
+                ) or self._looks_like_edurp_other_url(app_url, candidate_other):
+                    resp = candidate_resp
+                    other = candidate_other
+                    break
+            if other:
                 break
+        if not other:
+            tc = self._get_tronclass()
+            for keywords in self._EDURP_CANDIDATE_KEYWORD_GROUPS:
+                app_url = ""
+                try:
+                    app_url = tc.find_campus_app_url(keywords) or ""
+                    if not app_url:
+                        continue
+                    candidate_resp = self._open_edurp_candidate_url(client, app_url)
+                except AppError as exc:
+                    if exc.code in self._EDURP_CANDIDATE_ERROR_CODES:
+                        continue
+                    raise
+                for candidate_url in (app_url, str(candidate_resp.url)):
+                    candidate_other = self._edurp_other_from_url(candidate_url)
+                    if self._looks_like_edurp_other_url(
+                        candidate_url, candidate_other
+                    ):
+                        resp = candidate_resp
+                        other = candidate_other
+                        break
+                if other:
+                    break
         if not other or resp is None:
             raise AppError(
                 "urp_edurp_login_failed",
@@ -73,6 +207,7 @@ class UrpEdurpMixin(UrpBaseClient):
                 "Referer": str(resp.url),
             },
         )
+        self._ensure_urp_session_response(login_resp, context="URP Edurp 登入")
         if login_resp.status_code >= 400:
             raise AppError(
                 "urp_edurp_login_failed",
@@ -95,12 +230,7 @@ class UrpEdurpMixin(UrpBaseClient):
             resp = self._request_get(client, url, params=params, headers=merged_headers)
         except httpx.HTTPError as exc:
             raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
-        if resp.status_code in (401, 403):
-            raise AppError(
-                "needs_browser_sso",
-                "URP 子系統會話已過期或無權存取。",
-                hint="請執行 `cityu-tronclass-mcp login-browser` 更新 URP 會話。",
-            )
+        self._ensure_urp_session_response(resp, context="URP 子系統")
         if resp.status_code >= 400:
             raise AppError("urp_fetch_failed", f"讀取 URP 資料失敗（HTTP {resp.status_code}）。")
         try:
@@ -143,6 +273,45 @@ class UrpEdurpMixin(UrpBaseClient):
             raise AppError("urp_app_not_found", "URP 未回傳子系統入口網址。")
         self._ensure_allowed_host(url)
         return url
+
+    def _get_default_download_broker(self) -> Any:
+        with self._default_download_broker_lock:
+            existing = self._default_download_broker
+            if existing is not None:
+                return existing
+            broker_cls = globals().get("DownloadLinkBroker")
+            if broker_cls is None:
+                from .download_links import DownloadLinkBroker as broker_cls
+            from .http_client import TronClassHttpClient
+            from .tronclass import TronClassClient
+
+            http_cli = TronClassHttpClient(self.vault, transport=self._transport)
+            broker = broker_cls(
+                self.vault,
+                http_client=http_cli,
+                tronclass=self._tronclass or TronClassClient(http_cli),
+                cache_dir=self.vault.paths.cache_dir,
+                allow_local_server=True,
+            )
+            broker.media_transport = self._transport
+            self._default_download_broker = broker
+            close_fn = getattr(broker, "close", None)
+            if callable(close_fn):
+                self._default_download_broker_finalizer = weakref.finalize(self, close_fn)
+            return broker
+
+    def close(self) -> None:
+        """Release the lazily-created fallback broker and its local HTTP server."""
+        broker = self._default_download_broker
+        self._default_download_broker = None
+        finalizer = getattr(self, "_default_download_broker_finalizer", None)
+        if finalizer is not None:
+            finalizer.detach()
+            self._default_download_broker_finalizer = None
+        if broker is not None:
+            close_fn = getattr(broker, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def get_graduation_documents(self) -> dict[str, Any]:
         """Read graduation-file download eligibility and available document types."""
@@ -225,26 +394,16 @@ class UrpEdurpMixin(UrpBaseClient):
 
         broker = download_broker
         if broker is None:
-            from .config import resolve_paths
-            from .download_links import DownloadLinkBroker
-            from .http_client import TronClassHttpClient
-            from .tronclass import TronClassClient
-
-            http_cli = TronClassHttpClient(self.vault, transport=self._transport)
-            broker = DownloadLinkBroker(
-                self.vault,
-                http_client=http_cli,
-                tronclass=self._tronclass or TronClassClient(http_cli),
-                cache_dir=resolve_paths().cache_dir,
-                allow_local_server=True,
-            )
-            broker.media_transport = self._transport
+            broker = self._get_default_download_broker()
+            if self._transport is not None:
+                broker.media_transport = self._transport
 
         ticket_info = broker.issue_external_url(
             external_url=upstream_url,
             filename=f"{target['document_id']}.pdf",
             allowed_hosts={URP_HOST},
             use_auth_cookies=True,
+            resource_key=f"graduation_document:{target['document_id']}",
         )
         return {
             "ok": True,
@@ -353,6 +512,7 @@ class UrpEdurpMixin(UrpBaseClient):
                         "Referer": str(easy.url),
                     },
                 )
+                self._ensure_urp_session_response(resp, context="URP 論文庫查詢")
                 if resp.status_code >= 400:
                     raise AppError("urp_fetch_failed", f"論文庫查詢失敗（HTTP {resp.status_code}）。")
                 filter_echo: dict[str, Any] = {"query": term}
@@ -360,7 +520,27 @@ class UrpEdurpMixin(UrpBaseClient):
                 categories = parse_thesis_categories_html(easy.text)["categories"]
                 wanted = subject_value or faculty_value
                 preferred_type = "AcademicSubjectGroup" if subject_value else "Sdept"
-                candidates = [cat for cat in categories if wanted in cat["label"] or cat["label"] in wanted]
+                valid_categories = [
+                    cat for cat in categories if str(cat.get("label") or "").strip()
+                ]
+                wanted_fold = wanted.casefold()
+                candidates = [
+                    cat
+                    for cat in valid_categories
+                    if str(cat["label"]).strip().casefold() == wanted_fold
+                ]
+                if not candidates:
+                    candidates = [
+                        cat
+                        for cat in valid_categories
+                        if wanted_fold in str(cat["label"]).casefold()
+                    ]
+                if not candidates:
+                    candidates = [
+                        cat
+                        for cat in valid_categories
+                        if str(cat["label"]).strip().casefold() in wanted_fold
+                    ]
                 if not candidates:
                     raise AppError(
                         "thesis_category_not_found",
@@ -436,6 +616,7 @@ class UrpEdurpMixin(UrpBaseClient):
                 params={"other": other},
                 headers={"Accept": "application/json"},
             )
+            self._ensure_urp_session_response(verify, context="URP 教學評價驗證")
             if verify.status_code >= 400:
                 raise AppError(
                     "urp_evaluation_auth_failed",
@@ -461,6 +642,7 @@ class UrpEdurpMixin(UrpBaseClient):
                 f"{SURVEY_MANAGEMENT_API_URL}/seme/type/me",
                 headers=bearer,
             )
+            self._ensure_urp_session_response(seme_type_resp, context="URP 教學評價學期")
             seme_type = ""
             if seme_type_resp.status_code == 200:
                 try:
@@ -473,6 +655,7 @@ class UrpEdurpMixin(UrpBaseClient):
                 params={"userId": user_id, "planStatus": "InProgress"},
                 headers=bearer,
             )
+            self._ensure_urp_session_response(pending_resp, context="URP 教學評價問卷")
             if pending_resp.status_code >= 400:
                 raise AppError(
                     "urp_evaluation_fetch_failed",
@@ -492,6 +675,7 @@ class UrpEdurpMixin(UrpBaseClient):
                 params={"userId": user_id},
                 headers=bearer,
             )
+            self._ensure_urp_session_response(history_resp, context="URP 教學評價歷史")
             if history_resp.status_code == 200:
                 try:
                     all_plans = parse_survey_plans(history_resp.json())

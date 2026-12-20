@@ -243,6 +243,8 @@ def test_library_cookie_merge_and_filter() -> None:
             StoredCookie(name="JSESSIONID", value="old", domain=PRIMO_HOST),
         ],
         auth_method="browser_sso",
+        account_key="same-account",
+        library_account_key="same-account",
     )
     merged = merge_library_cookies(
         existing,
@@ -250,6 +252,7 @@ def test_library_cookie_merge_and_filter() -> None:
             StoredCookie(name="JSESSIONID", value="new", domain=PRIMO_HOST),
             StoredCookie(name="CAS", value="cas-cookie", domain=LIBRARY_CAS_HOST),
         ],
+        library_account_key="same-account",
     )
     by_domain = {c.domain: c.value for c in merged.cookies}
     assert by_domain["tronclass.cityu.edu.mo"] == "tc"
@@ -280,6 +283,7 @@ def test_login_browser_refresh_preserves_existing_library_cookies(isolated_env: 
             update={
                 "account_hint": "B22****01",
                 "account_key": account_key_from_identifier("B22000001"),
+                "library_account_key": account_key_from_identifier("B22000001"),
             }
         )
     )
