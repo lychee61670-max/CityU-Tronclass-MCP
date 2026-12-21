@@ -40,9 +40,14 @@ def is_loopback_host(host: str) -> bool:
     if normalized == "localhost":
         return True
     try:
-        return ipaddress.ip_address(normalized).is_loopback
+        address = ipaddress.ip_address(normalized)
     except ValueError:
         return False
+    # Older CPython 3.11 patch releases report is_loopback=False for
+    # IPv4-mapped IPv6 addresses, so unwrap the mapped IPv4 address explicitly.
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped.is_loopback
+    return address.is_loopback
 
 
 def _validate_http_token(token: str) -> None:
@@ -149,9 +154,12 @@ def _is_unspecified_host(raw_host: str) -> bool:
     if cleaned in {"", "*", "0.0.0.0", "::"}:
         return True
     try:
-        return ipaddress.ip_address(cleaned).is_unspecified
+        address = ipaddress.ip_address(cleaned)
     except ValueError:
         return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped.is_unspecified
+    return address.is_unspecified
 
 
 def _parse_port_text(port_text: str) -> int | None:

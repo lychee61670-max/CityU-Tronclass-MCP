@@ -4,6 +4,11 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.9.4.4] - 2026-12-21
+
+### CI compatibility fix
+- Fixed `is_loopback_host()` to recognize IPv4-mapped IPv6 loopback addresses (such as `::ffff:127.0.0.1`) consistently on older Python patch releases used by the Windows 3.11 CI runner, while continuing to reject non-loopback mapped addresses. Added regression tests for mapped and regular loopback/non-loopback literals.
+
 ## [0.9.4.3] - 2026-12-21
 
 ### CI & dependency maintenance
