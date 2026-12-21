@@ -1093,7 +1093,7 @@ class SessionVault:
             return "0"
 
     def status(self, *, include_local_path: bool = False) -> dict[str, Any]:
-        from .http_client import get_circuit_breaker_status
+        from .http_client import get_circuit_breaker_status, is_valid_ascii_cookie
 
         meta_error: dict[str, Any] | None = None
         try:
@@ -1133,20 +1133,25 @@ class SessionVault:
         if record is None:
             return base
         now = time.time()
-        tronclass_ready = any(
-            c.domain.lstrip(".").lower() == TRONCLASS_HOST and (c.expires is None or c.expires > now)
+        valid_cookies = [
+            c
             for c in record.cookies
-            if c.name and c.value
+            if c.name and c.value and is_valid_ascii_cookie(c.name, c.value)
+        ]
+        tronclass_ready = any(
+            (c.domain or "").lstrip(".").lower() == TRONCLASS_HOST
+            and (c.expires is None or c.expires > now)
+            for c in valid_cookies
         )
         urp_ready = any(
-            c.domain.lstrip(".").lower() == URP_HOST and (c.expires is None or c.expires > now)
-            for c in record.cookies
-            if c.name and c.value
+            (c.domain or "").lstrip(".").lower() == URP_HOST
+            and (c.expires is None or c.expires > now)
+            for c in valid_cookies
         )
         library_ready = any(
-            c.domain.lstrip(".").lower() == PRIMO_HOST and (c.expires is None or c.expires > now)
-            for c in record.cookies
-            if c.name and c.value
+            (c.domain or "").lstrip(".").lower() == PRIMO_HOST
+            and (c.expires is None or c.expires > now)
+            for c in valid_cookies
         )
         urp_warning = record.urp_warning
         if tronclass_ready and not urp_ready and not urp_warning:
@@ -1158,7 +1163,7 @@ class SessionVault:
             "auth_method": record.auth_method,
             "account_hint": record.account_hint,
             "saved_at": record.saved_at,
-            "cookie_count": len(record.cookies),
+            "cookie_count": len(valid_cookies),
             "urp_session": urp_ready,
             "urp_warning": urp_warning,
             "library_session": library_ready,
@@ -1166,16 +1171,23 @@ class SessionVault:
 
 
 def _valid_session_cookies(cookies: list[StoredCookie]) -> list[StoredCookie]:
+    from .http_client import is_valid_ascii_cookie
+
     now = time.time()
     valid: list[StoredCookie] = []
     for cookie in cookies:
         name = str(cookie.name or "").strip()
         value = str(cookie.value or "")
-        domain = (cookie.domain or "").lstrip(".").lower()
-        if not name or not value or domain not in ALLOWED_SESSION_COOKIE_HOSTS:
+        raw_domain = str(cookie.domain or "").strip()
+        domain_scoped = raw_domain.startswith(".")
+        host = raw_domain.lstrip(".").lower()
+        if not name or not value or host not in ALLOWED_SESSION_COOKIE_HOSTS:
+            continue
+        if not is_valid_ascii_cookie(name, value):
             continue
         if cookie.expires is not None and cookie.expires <= now:
             continue
+        domain = f".{host}" if domain_scoped else host
         valid.append(cookie.model_copy(update={"name": name, "domain": domain}))
     return valid
 

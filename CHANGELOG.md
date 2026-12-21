@@ -4,6 +4,15 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.9.4.2] - 2026-12-21
+
+### Issue #15 audit hardening (21 fixes: 11 P1, 10 P2)
+- **Room booking**: Neutral success wording in `errmsg`/`errMsg`/`error_message` (`ok`, `success`, `no error`, etc.) no longer causes a false `urp_booking_failed` or skips `/workflow/my` confirmation; real error messages and failure codes still fail immediately with redaction preserved.
+- **URP academic & timetable**: Corrected mixed-tag vertical table orientation so name/email columns remain redacted, restored `userid`-after-student-ID identity priority for Primo, detected header-only thesis-plan placeholders, relaxed over-broad graduation-status ProblemDetails checks, handled empty/negated Primo status tokens and `2xx` reason phrases, stripped dates from weekday holiday notes, and parsed `renewStatus` values such as `RENEWED`/`SUCCESS` with a renewal-specific check.
+- **Library Primo & public hours**: Recognized HTTP-200 errors nested in `data` without scanning normal loan records, restored detail fields when extracting single-object loans/fines, kept domain-scoped cookies (`Domain=...`) across vault status, merge, save, export/import and CLI `import-session`, and fixed nested-list or parenthesized library branch headings.
+- **Version, diagnostics & privacy**: Supported 3+ numeric release segments so `0.9.4.1` compares and updates correctly; hardened HTML tag matching for multi-letter tags while preserving `data-*`/`aria-*` attributes and C++ template text; guarded malformed IPv6 URLs in login/CDP predicates.
+- **TronClass, materials, attendance & ICS**: Fixed school-wide announcement short-page and multi-page `has_more` handling, added missing known file extensions, derived the leave-as-absence rule from the actual threshold settings, and accepted lowercase RFC 3339 `z` deadlines in ICS exports.
+
 ## [0.9.4.1] - 2026-12-21
 
 ### Issue #14 audit hardening (43 fixes: 3 P0, 22 P1, 18 P2)

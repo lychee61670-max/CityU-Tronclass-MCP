@@ -288,7 +288,15 @@ def build_course_attendance(
         for field in ATTENDANCE_RULE_FIELDS
         if field in setting_dict
     }
-    rules["leave_considered_as_absence"] = False
+    personal_leave_threshold = _positive_threshold(
+        setting_dict.get("on_personal_leave_as_absence")
+    )
+    sick_leave_threshold = _positive_threshold(
+        setting_dict.get("on_sick_leave_as_absence")
+    )
+    rules["leave_considered_as_absence"] = (
+        personal_leave_threshold is not None or sick_leave_threshold is not None
+    )
     rules["denominator_source"] = denominator_source
 
     score_summary = {

@@ -170,6 +170,18 @@ def _parse_ddmmyyyy(text: str) -> str:
         return ""
 
 
+_HOLIDAY_NOTE_SEPARATORS = " ,，、:：;；"
+
+
+def _clean_holiday_note(tail_text: str) -> str:
+    """Remove DD/MM/YYYY date text from a weekday tail and normalize its separators."""
+    without_dates = DDMMYYYY_RE.sub(" ", tail_text)
+    note = " ".join(without_dates.split())
+    note = re.sub(r"\s+([,，、:：;；])", r"\1", note)
+    note = re.sub(r"([,，、:：;；])(?:\s*[,，、:：;；])+", r"\1", note)
+    return note.strip(_HOLIDAY_NOTE_SEPARATORS)
+
+
 def parse_week_list(soup: BeautifulSoup) -> list[UrpWeekInfo]:
     """Parse teaching weeks from `#ContentPlaceHolder1_gvWeeks`."""
     gv = soup.select_one("#ContentPlaceHolder1_gvWeeks")
@@ -307,9 +319,9 @@ def parse_weekly_schedule_table(
         weekday = date.fromisoformat(iso_d).isoweekday() if iso_d else 0
         holiday_note = ""
         tail = WEEKDAY_TAIL_RE.search(htext)
-        if tail and tail.group(1).strip():
-            holiday_note = tail.group(1).strip()
-            if iso_d:
+        if tail:
+            holiday_note = _clean_holiday_note(tail.group(1))
+            if holiday_note and iso_d:
                 holidays.append({"date": iso_d, "label": holiday_note})
         day_cols.append({"date": iso_d, "weekday": weekday, "holiday_note": holiday_note})
 

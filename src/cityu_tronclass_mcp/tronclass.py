@@ -826,6 +826,7 @@ class TronClassClient:
         self._cached_uid: tuple[str, float, Any] | None = None
         self._cached_internal_uid: tuple[str, float, Any] | None = None
         self._cached_permissions: tuple[Any, str, float, Any] | None = None
+        self._announcement_page_sizes: dict[tuple[Any, int], int] = {}
 
     def _session_cache_key(self) -> Any:
         vault = getattr(self.http, "vault", None)
@@ -869,6 +870,7 @@ class TronClassClient:
             self._cached_uid = None
             self._cached_internal_uid = None
             self._cached_permissions = None
+            self._announcement_page_sizes.clear()
 
     def get_user_profile(self) -> dict[str, Any]:
         for path in ("/api/user", "/api/users/me"):
@@ -1140,15 +1142,41 @@ class TronClassClient:
             if raw_pages is not None:
                 has_more = safe_page < _declared_page_count(payload)
             else:
-                total = _optional_nonnegative_int(payload.get("total"))
-                effective_page_size = _effective_page_size(
-                    payload,
-                    requested_page_size=safe_size,
-                    page_records=bulletins,
-                )
-                if total is not None:
+                valid_total = _optional_nonnegative_int(payload.get("total"))
+                declared_page_size = None
+                for key in ("page_size", "pageSize"):
+                    declared = _optional_nonnegative_int(payload.get(key))
+                    if declared is not None and declared > 0:
+                        declared_page_size = declared
+                        break
+                cache_key: tuple[Any, int] = (self._session_cache_key(), safe_size)
+                if declared_page_size is not None:
+                    effective_page_size = declared_page_size
+                else:
+                    with self._cache_lock:
+                        cached_page_size = self._announcement_page_sizes.get(cache_key)
+                    if (
+                        safe_page == 1
+                        and valid_total is not None
+                        and valid_total > len(bulletins)
+                        and 0 < len(bulletins) <= safe_size
+                    ):
+                        effective_page_size = (
+                            len(bulletins) if len(bulletins) < safe_size else safe_size
+                        )
+                        with self._cache_lock:
+                            self._announcement_page_sizes[cache_key] = effective_page_size
+                    elif cached_page_size is not None:
+                        effective_page_size = min(cached_page_size, safe_size)
+                    else:
+                        effective_page_size = _effective_page_size(
+                            payload,
+                            requested_page_size=safe_size,
+                            page_records=None,
+                        )
+                if valid_total is not None:
                     consumed = (safe_page - 1) * effective_page_size + len(bulletins)
-                    has_more = consumed < total
+                    has_more = consumed < valid_total
                 else:
                     has_more = len(bulletins) >= effective_page_size
         return {

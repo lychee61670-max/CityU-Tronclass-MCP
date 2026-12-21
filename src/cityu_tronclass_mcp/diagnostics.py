@@ -27,6 +27,7 @@ from .vault import SessionVault
 
 SEMVER_RE = re.compile(
     r"\A[vV]?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
+    r"(?P<extra_segments>(?:\.\d+)*)"
     r"(?:"
     r"(?:[-_.]?(?P<pep_label>alpha|beta|preview|pre|rc|post|dev|a|b|c)[-_.]?(?P<pep_n>\d*))"
     r"|-(?P<pre_text>[0-9A-Za-z.-]+)"
@@ -47,12 +48,25 @@ _PRERELEASE_LABEL_KEY = {
 }
 
 
-def parse_semver(version: str) -> tuple[int, int, int]:
-    """Parse a semantic version string such as `v0.4.0` or `0.4.0` into a 3-tuple."""
+def _semver_release_segments(match: re.Match[str]) -> tuple[int, ...]:
+    """Return all numeric release segments from a successful SEMVER_RE match."""
+    segments = [
+        int(match.group("major")),
+        int(match.group("minor")),
+        int(match.group("patch")),
+    ]
+    extra = match.group("extra_segments")
+    if extra:
+        segments.extend(int(segment) for segment in extra[1:].split("."))
+    return tuple(segments)
+
+
+def parse_semver(version: str) -> tuple[int, ...]:
+    """Parse a version such as `v0.4.0` or `0.9.4.1` into its numeric release segments."""
     match = SEMVER_RE.fullmatch(version.strip())
     if not match:
         return (0, 0, 0)
-    return (int(match.group("major")), int(match.group("minor")), int(match.group("patch")))
+    return _semver_release_segments(match)
 
 
 def _prerelease_identifier_key(token: str) -> tuple[int, int | str]:
@@ -65,14 +79,19 @@ def _prerelease_identifier_key(token: str) -> tuple[int, int | str]:
     return (1, token)
 
 
-def _semver_sort_key(version: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
+def _semver_sort_key(
+    version: str,
+) -> tuple[int, int, int, tuple[int, ...], int, tuple[tuple[int, int | str], ...]]:
     """Return a SemVer 2.0 comparison key where final releases sort above pre-releases."""
     match = SEMVER_RE.fullmatch(version.strip())
     if not match:
-        return (0, 0, 0, 0, ())
-    major = int(match.group("major"))
-    minor = int(match.group("minor"))
-    patch = int(match.group("patch"))
+        return (0, 0, 0, (), 0, ())
+    release = _semver_release_segments(match)
+    major, minor, patch = release[:3]
+    extra_segments = list(release[3:])
+    while extra_segments and extra_segments[-1] == 0:
+        extra_segments.pop()
+    extra = tuple(extra_segments)
     pep_label = (match.group("pep_label") or "").lower()
     if pep_label:
         pep_number = match.group("pep_n") or ""
@@ -80,16 +99,16 @@ def _semver_sort_key(version: str) -> tuple[int, int, int, int, tuple[tuple[int,
             parts: list[tuple[int, int | str]] = [(2, "post")]
             if pep_number:
                 parts.append((0, int(pep_number)))
-            return (major, minor, patch, 1, tuple(parts))
+            return (major, minor, patch, extra, 1, tuple(parts))
         parts = [_prerelease_identifier_key(pep_label)]
         if pep_number:
             parts.append((0, int(pep_number)))
-        return (major, minor, patch, 0, tuple(parts))
+        return (major, minor, patch, extra, 0, tuple(parts))
     prerelease = match.group("pre_text")
     if not prerelease:
-        return (major, minor, patch, 1, ())
+        return (major, minor, patch, extra, 1, ())
     parts = [_prerelease_identifier_key(token) for token in prerelease.split(".")]
-    return (major, minor, patch, 0, tuple(parts))
+    return (major, minor, patch, extra, 0, tuple(parts))
 
 
 def run_doctor(vault: SessionVault | None = None) -> dict[str, Any]:

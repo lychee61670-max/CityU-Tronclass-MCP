@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from .config import (
     ALLOWED_LIBRARY_HOSTS,
@@ -77,20 +77,98 @@ HOURS_SCHEDULE_MARKER_RE = re.compile(
     r"\d{1,2}\s*[:：]\s*\d{2})"
 )
 BRANCH_BLOCK_CHILD_TAGS = ("p", "h3", "h4", "li", "table")
+PARENTHETICAL_TEXT_RE = re.compile(r"[（(][^）)]*[）)]")
+HOURS_LI_DIRECT_TEXT_SKIP_TAGS = frozenset(
+    {
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "dd",
+        "details",
+        "dialog",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hgroup",
+        "hr",
+        "li",
+        "main",
+        "nav",
+        "noscript",
+        "ol",
+        "p",
+        "pre",
+        "script",
+        "section",
+        "style",
+        "table",
+        "tbody",
+        "td",
+        "template",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+        "ul",
+    }
+)
+
+
+def _direct_li_text(node: Tag) -> str:
+    """Extract text directly owned by an <li>, skipping nested block elements."""
+    parts: list[str] = []
+
+    def _collect(element: Tag) -> None:
+        for child in element.children:
+            if isinstance(child, Comment):
+                continue
+            if isinstance(child, NavigableString):
+                parts.append(str(child))
+                continue
+            if not isinstance(child, Tag):
+                continue
+            tag_name = (child.name or "").lower()
+            if tag_name == "br":
+                parts.append(" ")
+                continue
+            if tag_name in HOURS_LI_DIRECT_TEXT_SKIP_TAGS:
+                continue
+            _collect(child)
+
+    _collect(node)
+    return " ".join("".join(parts).split())
 
 
 def _has_schedule_content(text: str) -> bool:
     return bool(SCHEDULE_PREFIX_RE.match(text) or HOURS_SCHEDULE_MARKER_RE.search(text))
 
 
+def _branch_core_text(text: str) -> str:
+    """Return branch text with parenthetical annotations and label separators removed."""
+    return PARENTHETICAL_TEXT_RE.sub("", text).strip(" \t\r\n:：-—–·")
+
+
 def _is_branch_name(name: str) -> bool:
     stripped = name.strip(" \t\r\n:：-—–")
-    if not stripped or _has_schedule_content(stripped):
+    if not stripped:
         return False
     if not any(marker in stripped for marker in BRANCH_KEYWORDS):
         return False
-    core = re.sub(r"[（(][^）)]*[）)]", "", stripped).strip(" \t\r\n:：-—–·")
-    return bool(core)
+    core = _branch_core_text(stripped)
+    return bool(core) and not _has_schedule_content(core)
 
 
 def _clean_str(value: Any) -> str:
@@ -321,9 +399,12 @@ def parse_library_hours_html(html: str) -> dict[str, Any]:
             line_sources.append(source)
 
     for node in container.find_all(["p", "li", "h3", "h4", "tr"]):
-        if node.name == "li" and node.find(list(BRANCH_BLOCK_CHILD_TAGS)) is not None:
-            continue
         if node.name != "tr" and node.find_parent("table") is not None:
+            continue
+        if node.name == "li" and node.find(list(BRANCH_BLOCK_CHILD_TAGS)) is not None:
+            direct_text = _direct_li_text(node)
+            if direct_text:
+                _append_line(direct_text, "text")
             continue
         if node.name == "tr":
             cells = node.find_all(["th", "td"], recursive=False)
@@ -403,7 +484,7 @@ def parse_library_hours_html(html: str) -> dict[str, Any]:
                 if start_match:
                     name = line[: start_match.start()].strip()
                     hours = line[start_match.end() :].strip()
-                elif not _has_schedule_content(line):
+                elif not _has_schedule_content(_branch_core_text(line)):
                     name = line.strip()
 
             if _is_branch_name(name):

@@ -556,7 +556,20 @@ def _is_vertical_table(rows: list[list[TableCell]]) -> bool:
     first = effective_rows[0]
     first_texts = [str(text).strip() for text, _ in first if str(text).strip()]
 
-    # Structural checks come first so empty-value `<th>/<td>` key/value rows
+    # A row made entirely of `<th>` cells is normally a horizontal header
+    # whenever a later row uses non-`<th>` cells. Keep this guard ahead of the
+    # empty-value pair heuristic: even-column horizontal headers can contain
+    # empty operation `<th>` cells, which would otherwise look like an empty
+    # key/value row and bypass column-level redaction. Legacy all-`<th>`
+    # vertical tables still fall through because every row uses `<th>`.
+    if (
+        first
+        and all(is_th for _, is_th in first)
+        and not all(all(is_th for _, is_th in row) for row in effective_rows)
+    ):
+        return _looks_like_vertical_pair_table(effective_rows)
+
+    # Structural checks come next so empty-value `<th>/<td>` key/value rows
     # (or legacy `['備註', '']` rows) are not mistaken for horizontal headers
     # merely because the remaining non-empty cell looks like a label.
     if _row_has_label_value_tags(first) and (
@@ -584,14 +597,6 @@ def _is_vertical_table(rows: list[list[TableCell]]) -> bool:
         )
         if header_hits * 2 > len(first_texts):
             return False
-    # A row made entirely of `<th>` cells is normally a horizontal header.
-    # Only legacy tables that use `<th>` for every row can still be vertical.
-    if (
-        first
-        and all(is_th for _, is_th in first)
-        and not all(all(is_th for _, is_th in row) for row in effective_rows)
-    ):
-        return False
     # Content fallback for legacy tables without th/td semantics, including
     # keyword-valued key/value rows and tables with leading banner rows.
     return _looks_like_vertical_pair_table(effective_rows)
@@ -810,17 +815,27 @@ def parse_thesis_plan_html(html: str) -> dict[str, Any]:
     no_plan_markers = ("目前暫無計畫", "暫無計畫", "暫無計劃", "暫无计划", "尚無計畫", "尚无计划")
 
     def _is_no_plan_placeholder_table(
-        headers: list[str], rows: list[list[TableCell]]
+        headers: list[TableCell], rows: list[list[TableCell]]
     ) -> bool:
-        texts = [text.strip() for text in headers if text and text.strip()]
-        texts.extend(
-            text.strip()
+        body_texts = [
+            str(text).strip()
             for row in rows
-            for text in row
-            if text and text.strip()
-        )
-        return bool(texts) and all(
-            any(marker in text for marker in no_plan_markers) for text in texts
+            for text, _ in row
+            if text and str(text).strip()
+        ]
+        if body_texts:
+            return all(
+                any(marker in text for marker in no_plan_markers)
+                for text in body_texts
+            )
+        header_texts = [
+            str(text).strip()
+            for text, _ in headers
+            if text and str(text).strip()
+        ]
+        return bool(header_texts) and all(
+            any(marker in text for marker in no_plan_markers)
+            for text in header_texts
         )
 
     for table in content.find_all("table")[:10]:
@@ -847,9 +862,9 @@ def parse_thesis_plan_html(html: str) -> dict[str, Any]:
                 raw_rows.append(cells)
         if not any(text for text, _ in raw_headers) and not raw_rows:
             continue
-        headers, body_rows = sanitize_table_with_header_cells(raw_headers, raw_rows)
-        if _is_no_plan_placeholder_table(headers, body_rows):
+        if _is_no_plan_placeholder_table(raw_headers, raw_rows):
             continue
+        headers, body_rows = sanitize_table_with_header_cells(raw_headers, raw_rows)
         if any(headers) or body_rows:
             tables.append({"headers": headers, "rows": body_rows})
 
@@ -1195,6 +1210,23 @@ def _ensure_graduation_status_not_error_envelope(payload: dict[str, Any]) -> Non
         "unauthorized",
         "forbidden",
     }
+    uri_scheme_re = re.compile(r"^[a-z][a-z0-9+.-]*:", re.IGNORECASE)
+
+    def _is_problem_type_value(value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        token = value.strip()
+        if not token:
+            return False
+        if token.startswith(("/", "./", "../")) or uri_scheme_re.match(token):
+            return True
+        normalized_type = re.sub(r"[^a-z0-9]", "", token.casefold())
+        return normalized_type in {
+            "problem",
+            "problemdetail",
+            "problemdetails",
+            "rfc7807",
+        }
 
     for key, value in entries:
         if key in {"success", "ok", "issuccess"}:
@@ -1232,13 +1264,17 @@ def _ensure_graduation_status_not_error_envelope(payload: dict[str, Any]) -> Non
 
     if (
         any(
-            key in {"problemdetails", "problem"} and value not in (None, False, "", [], {})
+            key in {"problemdetails", "problem", "rfc7807"}
+            and value not in (None, False, "", [], {})
             for key, value in entries
         )
         or (
-            "type" in normalized_keys
-            and normalized_keys
-            & {"title", "detail", "status", "instance", "traceid"}
+            any(
+                _is_problem_type_value(value)
+                for key, value in entries
+                if key == "type"
+            )
+            and normalized_keys & {"title", "detail", "instance", "traceid"}
         )
     ):
         raise AppError("urp_parse_error", error_message)

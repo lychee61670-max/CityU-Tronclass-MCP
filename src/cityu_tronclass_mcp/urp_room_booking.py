@@ -124,6 +124,42 @@ _BOOKING_FALSE_STRINGS = frozenset(
 _BOOKING_NONNUMERIC_TRUE_STRINGS = frozenset(
     {"true", "yes", "y", "ok", "success", "submitted", "succeed", "succeeded"}
 )
+_BOOKING_NEUTRAL_TEXT_STRINGS = frozenset(
+    {
+        "0",
+        "0000",
+        "false",
+        "none",
+        "null",
+        "ok",
+        "okay",
+        "succeed",
+        "succeeded",
+        "success",
+        "successful",
+        "successfully",
+        "no error",
+        "no errors",
+        "no_error",
+        "no_errors",
+        "no-error",
+        "no-errors",
+        "error-free",
+        "error free",
+    }
+)
+
+
+def _booking_normalize_text(value: str) -> str:
+    return " ".join(value.strip().lower().split())
+
+
+def _booking_is_neutral_text(value: str) -> bool:
+    """Return True for empty or neutral/success wording (case/space normalized)."""
+    normalized = _booking_normalize_text(value)
+    if not normalized:
+        return True
+    return normalized.rstrip(".!。！") in _BOOKING_NEUTRAL_TEXT_STRINGS
 
 
 def _is_numeric_text(value: str) -> bool:
@@ -210,8 +246,7 @@ def _booking_code_result(kind: str, value: Any) -> tuple[bool | None, bool]:
         if numeric is not None:
             return (None, False) if numeric == 0 else (False, False)
         if isinstance(value, str):
-            cleaned = value.strip().lower()
-            if cleaned in {"", "0", "0000", "false", "none", "null", "ok", "success"}:
+            if _booking_is_neutral_text(value):
                 return None, False
             return False, False
         return (False, False) if value else (None, False)
@@ -257,6 +292,8 @@ def _booking_code_result(kind: str, value: Any) -> tuple[bool | None, bool]:
             return True, False
         if cleaned in _BOOKING_FALSE_STRINGS:
             return False, False
+        if _booking_is_neutral_text(value):
+            return None, False
         return False, False
     return None, True
 
@@ -269,8 +306,7 @@ def _booking_error_field_present(value: Any) -> bool:
     if isinstance(value, (int, float)):
         return value != 0
     if isinstance(value, str):
-        cleaned = value.strip().lower()
-        return bool(cleaned) and cleaned not in {"false", "0", "none", "null"}
+        return not _booking_is_neutral_text(value)
     if isinstance(value, (list, tuple, set, dict)):
         return bool(value)
     return bool(value)
@@ -291,7 +327,7 @@ def _extract_booking_error_text(
         fields,
         redact_values=redact_values,
     )
-    if message:
+    if message and not _booking_is_neutral_text(message):
         return message
     try:
         payload = json.loads(response_text)
@@ -303,11 +339,13 @@ def _extract_booking_error_text(
         value = payload.get(key)
         if not _booking_error_field_present(value):
             continue
-        return extract_booking_error_message(
+        extracted = extract_booking_error_message(
             json.dumps({"message": value}, ensure_ascii=False),
             fields,
             redact_values=redact_values,
         )
+        if extracted and not _booking_is_neutral_text(extracted):
+            return extracted
     return ""
 
 

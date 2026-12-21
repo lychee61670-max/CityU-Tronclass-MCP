@@ -344,10 +344,13 @@ def _list_cdp_pages(port: int) -> list[dict[str, Any]]:
 
 
 def _is_expected_auth_or_app_page(url: str) -> bool:
-    parsed = urlparse(url)
-    if parsed.scheme.lower() != "https":
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme.lower() != "https":
+            return False
+        host = (parsed.hostname or "").lower()
+    except ValueError:
         return False
-    host = (parsed.hostname or "").lower()
     return (
         host in ALLOWED_AUTH_HOSTS
         or host.endswith(".microsoftonline.com")
@@ -362,12 +365,15 @@ def _is_login_complete_tronclass_url(url: str) -> bool:
     cleaned = url.strip()
     if not cleaned:
         return False
-    parsed = urlparse(cleaned)
-    if parsed.scheme.lower() != "https":
+    try:
+        parsed = urlparse(cleaned)
+        if parsed.scheme.lower() != "https":
+            return False
+        if parsed.netloc.lower() != TRONCLASS_HOST:
+            return False
+        path = parsed.path.lower()
+    except ValueError:
         return False
-    if parsed.netloc.lower() != TRONCLASS_HOST:
-        return False
-    path = parsed.path.lower()
     if not path.startswith("/user/"):
         return False
     normalized_path = path.rstrip("/")
@@ -382,23 +388,26 @@ def _is_allowed_cdp_tab_url(url: str) -> bool:
     cleaned = url.strip()
     if not cleaned:
         return True
-    parsed = urlparse(cleaned)
-    scheme = parsed.scheme.lower()
-    if scheme in {
-        "about",
-        "edge",
-        "chrome",
-        "brave",
-        "devtools",
-        "chrome-extension",
-        "extension",
-        "chrome-search",
-        "chrome-untrusted",
-    }:
-        return True
-    if scheme != "https":
+    try:
+        parsed = urlparse(cleaned)
+        scheme = parsed.scheme.lower()
+        if scheme in {
+            "about",
+            "edge",
+            "chrome",
+            "brave",
+            "devtools",
+            "chrome-extension",
+            "extension",
+            "chrome-search",
+            "chrome-untrusted",
+        }:
+            return True
+        if scheme != "https":
+            return False
+        host = (parsed.hostname or "").lower()
+    except ValueError:
         return False
-    host = (parsed.hostname or "").lower()
     if host in {PRIMO_HOST, LIBRARY_CAS_HOST}:
         return True
     if host == "cityu.edu.mo" or host.endswith(".cityu.edu.mo"):
@@ -411,7 +420,10 @@ def _validate_cdp_pages(pages: list[dict[str, Any]]) -> None:
     for page in pages:
         url = str(page.get("url") or "")
         if not _is_allowed_cdp_tab_url(url):
-            host = urlparse(url).hostname or url
+            try:
+                host = urlparse(url).hostname or url
+            except ValueError:
+                host = url
             raise AppError(
                 "unexpected_browser_target",
                 f"偵測到登入瀏覽器開啟非預期頁面（{host}），為保護會話已中止。",

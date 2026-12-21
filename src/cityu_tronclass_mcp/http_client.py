@@ -373,7 +373,10 @@ TRANSIENT_RETRY_STATUSES = frozenset({429, 502, 503, 504})
 
 def is_logout_redirect_url(url: str) -> bool:
     """Return True when a URL points to a logout/sign-out endpoint rather than login."""
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
     return bool(_LOGOUT_PATH_RE.search(parsed.path or ""))
 
 
@@ -383,10 +386,13 @@ _EXTERNAL_SSO_SUFFIXES = (".microsoftonline.com", ".msauth.net", ".msftauth.net"
 
 def is_login_redirect_url(url: str) -> bool:
     """Return True only when a URL points to an authentication host or login endpoint."""
-    parsed = urlparse(url)
-    if is_logout_redirect_url(url):
+    try:
+        parsed = urlparse(url)
+        if is_logout_redirect_url(url):
+            return False
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
         return False
-    host = (parsed.hostname or "").lower().rstrip(".")
     if (
         host in {IDENTITY_HOST, LIBRARY_CAS_HOST}
         or host in _EXTERNAL_SSO_EXACT_HOSTS

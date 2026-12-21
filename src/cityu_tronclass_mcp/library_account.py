@@ -142,9 +142,21 @@ _PRIMO_SINGLE_RECORD_KEYS = frozenset(
         "fineId",
         "recordId",
         "mmsId",
-        # Titles
+        # Titles and bibliographic details
         "title",
         "titleShort",
+        "author",
+        "year",
+        "publicationDate",
+        "callNumber",
+        # Dates
+        "dueDate",
+        "dueTime",
+        "loanDate",
+        "returnDate",
+        "requestDate",
+        "expiryDate",
+        "fineDate",
         # Record types
         "type",
         "fineType",
@@ -157,6 +169,21 @@ _PRIMO_SINGLE_RECORD_KEYS = frozenset(
         "blocksMessages",
         "renewMessage",
         "fineComment",
+        # Location, renewal, and hold details
+        "location",
+        "library",
+        "libraryName",
+        "mainLocation",
+        "subLocation",
+        "renew",
+        "renewed",
+        "renewStatus",
+        "canRenew",
+        "pickupLocation",
+        "placeInQueue",
+        "queuePosition",
+        "canCancel",
+        "holdStatus",
     )
 )
 _PRIMO_AUTH_ERROR_CODES = frozenset({"401", "403", "0002", "0003", "0004"})
@@ -319,6 +346,95 @@ _PRIMO_AUTH_MESSAGE_TOKENS = (
     "not_authorized",
     "not_authorised",
 )
+_PRIMO_NEGATION_WORDS = frozenset(
+    {"no", "none", "non", "not", "without", "zero", "never"}
+)
+_PRIMO_WORD_BOUNDARY_RE = re.compile(
+    r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
+)
+_PRIMO_ALNUM_WORD_RE = re.compile(r"[a-z0-9]+")
+
+# Normalized (lowercase, underscore-free) keys that identify a successful
+# Primo account payload rather than an error envelope.
+_PRIMO_DATA_RESOURCE_KEYS = frozenset(
+    {
+        "loan",
+        "loans",
+        "fine",
+        "fines",
+        "request",
+        "requests",
+        "block",
+        "blocks",
+        "blockmessage",
+        "blocksmessage",
+        "blockmessages",
+        "blocksmessages",
+        "messages",
+        "counter",
+        "counters",
+        "item",
+        "items",
+        "result",
+        "results",
+        "record",
+        "records",
+        "personalsettings",
+        "personalinfo",
+        "userinfo",
+        "user",
+        "users",
+        "member",
+        "members",
+        "username",
+        "patronid",
+        "readerid",
+        "studentid",
+        "account",
+        "accountid",
+    }
+)
+# Keys that can legitimately appear in an envelope-only ``data`` object.
+# Numeric status/code values are only trusted when every key in ``data`` is
+# part of this set (or the object is empty).
+_PRIMO_DATA_ERROR_ENVELOPE_KEYS = frozenset(
+    {
+        "ok",
+        "success",
+        "status",
+        "statuscode",
+        "httpstatus",
+        "httpcode",
+        "code",
+        "error",
+        "errors",
+        "errorcode",
+        "errcode",
+        "errormessage",
+        "errmessage",
+        "errmsg",
+        "replycode",
+        "replytext",
+        "message",
+        "detail",
+        "description",
+        "reason",
+        "timestamp",
+        "time",
+        "path",
+        "traceid",
+        "instance",
+        "requestid",
+        "correlationid",
+        "hasalerts",
+        "showmore",
+        "hasmore",
+        "historicloans",
+        "timezone",
+        "count",
+        "total",
+    }
+)
 
 
 def _sanitize_record(value: Any, *, depth: int = 0) -> Any:
@@ -385,7 +501,68 @@ def _primo_auth_failure(error_code: str, error_message: str) -> bool:
         return True
     if normalized_message.strip(" .:;!") in _PRIMO_AUTH_STATUS_TEXTS:
         return True
-    return any(token in normalized_message for token in _PRIMO_AUTH_MESSAGE_TOKENS)
+    return _primo_text_matches_status_tokens(error_message, _PRIMO_AUTH_MESSAGE_TOKENS)
+
+
+def _primo_status_words(text: str) -> list[str]:
+    """Split status/error text into lowercase words, splitting camelCase and separators."""
+    spaced = _PRIMO_WORD_BOUNDARY_RE.sub(" ", text)
+    return _PRIMO_ALNUM_WORD_RE.findall(spaced.casefold())
+
+
+def _primo_text_matches_status_tokens(text: str, tokens: tuple[str, ...]) -> bool:
+    """Match error tokens on word boundaries while ignoring negated forms.
+
+    This keeps phrases such as ``session expired``, ``token expired`` and
+    ``not_authorized`` as errors while rejecting substring false positives like
+    ``no_errors`` and ``unexpired``.
+    """
+    words = _primo_status_words(text)
+    if not words:
+        return False
+    for token in tokens:
+        token_words = _primo_status_words(token)
+        if not token_words:
+            continue
+        length = len(token_words)
+        for index in range(len(words) - length + 1):
+            if not all(
+                words[index + offset].startswith(token_words[offset])
+                for offset in range(length)
+            ):
+                continue
+            if (
+                index > 0
+                and token_words[0] not in _PRIMO_NEGATION_WORDS
+                and words[index - 1] in _PRIMO_NEGATION_WORDS
+            ):
+                continue
+            return True
+    return False
+
+
+def _primo_text_is_negated_error_form(
+    text: str, tokens: tuple[str, ...] = _PRIMO_ERROR_STATUS_TOKENS
+) -> bool:
+    """Return whether ``text`` only names a negated error word (e.g. ``no_errors``, ``unexpired``)."""
+    words = _primo_status_words(text)
+    if not words:
+        return False
+    for token in tokens:
+        token_words = _primo_status_words(token)
+        if len(token_words) != 1:
+            continue
+        stem = token_words[0]
+        for index, word in enumerate(words):
+            if word.startswith(f"un{stem}"):
+                return True
+            if (
+                index > 0
+                and word.startswith(stem)
+                and words[index - 1] in _PRIMO_NEGATION_WORDS
+            ):
+                return True
+    return False
 
 
 def _primo_flag_indicates_failure(value: Any) -> bool:
@@ -410,7 +587,7 @@ def _primo_status_is_error_text(text: str) -> bool:
     if normalized.isdigit():
         number = int(normalized)
         return number != 0 and not (200 <= number <= 299)
-    return any(token in normalized for token in _PRIMO_ERROR_STATUS_TOKENS)
+    return _primo_text_matches_status_tokens(text, _PRIMO_ERROR_STATUS_TOKENS)
 
 
 def _primo_status_error_hint(value: Any) -> tuple[bool, str, bool]:
@@ -434,8 +611,8 @@ def _primo_status_error_hint(value: Any) -> tuple[bool, str, bool]:
             if number in (0, 1) or 200 <= number <= 299:
                 return False, "", True
             return True, normalized, True
-        if normalized in _PRIMO_ERROR_STATUS_VALUES or any(
-            token in normalized for token in _PRIMO_ERROR_STATUS_TOKENS
+        if normalized in _PRIMO_ERROR_STATUS_VALUES or _primo_text_matches_status_tokens(
+            text, _PRIMO_ERROR_STATUS_TOKENS
         ):
             hint = normalized if _primo_auth_failure("", normalized) else ""
             return True, hint, False
@@ -467,9 +644,20 @@ def _primo_http_status_error_hint(value: Any) -> tuple[bool, str, bool]:
                 return False, "", True
             return True, text, True
         normalized = " ".join(text.casefold().split())
-        if _primo_status_is_error_text(normalized):
+        status_parts = normalized.split(" ", 1)
+        if len(status_parts[0]) == 3 and status_parts[0].isdigit():
+            code = int(status_parts[0])
+            reason = status_parts[1] if len(status_parts) > 1 else ""
+            if 200 <= code <= 299:
+                if reason and _primo_text_matches_status_tokens(
+                    reason, _PRIMO_ERROR_STATUS_TOKENS
+                ):
+                    return True, normalized, False
+                return False, "", True
             return True, normalized, False
-        if normalized in {"ok", "success"}:
+        if _primo_status_is_error_text(text):
+            return True, normalized, False
+        if normalized in {"ok", "success"} or _primo_text_is_negated_error_form(text):
             return False, "", False
         return True, normalized, False
     return False, "", False
@@ -495,8 +683,8 @@ def _primo_generic_code_error_hint(value: Any) -> tuple[bool, str]:
                 return False, ""
             return True, text
         normalized = " ".join(text.casefold().split())
-        if normalized in _PRIMO_ERROR_STATUS_VALUES or any(
-            token in normalized for token in _PRIMO_ERROR_STATUS_TOKENS
+        if normalized in _PRIMO_ERROR_STATUS_VALUES or _primo_text_matches_status_tokens(
+            text, _PRIMO_ERROR_STATUS_TOKENS
         ):
             return True, normalized
         return False, ""
@@ -581,8 +769,127 @@ def _resolve_fine_amount(item: dict[str, Any]) -> tuple[float | None, Any]:
     return None, fallback_raw
 
 
-def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
-    """Detect HTTP-200 Primo error envelopes case- and underscore-insensitively."""
+def _primo_explicit_error_text(value: Any) -> bool:
+    """Return whether a string explicitly signals an authentication/error state."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or text.isdigit():
+        return False
+    normalized = " ".join(text.casefold().split())
+    if not normalized or normalized in _PRIMO_SUCCESS_STATUS_VALUES:
+        return False
+    if normalized in _PRIMO_ERROR_STATUS_VALUES:
+        return True
+    if _primo_auth_failure("", normalized):
+        return True
+    return _primo_text_matches_status_tokens(text, _PRIMO_ERROR_STATUS_TOKENS)
+
+
+def _primo_explicit_error_code_present(value: Any) -> bool:
+    """Return whether a scalar top-level errorCode value signals a real error."""
+    if value is None or value is False:
+        return False
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float)):
+        return value != 0 and not (200 <= value <= 299)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return False
+        normalized = " ".join(text.casefold().split())
+        if normalized in {
+            "false",
+            "no",
+            "ok",
+            "success",
+            "none",
+            "null",
+        }:
+            return False
+        if re.fullmatch(r"0+(?:\.0+)?", normalized):
+            return False
+        if normalized.isdigit():
+            number = int(normalized)
+            return number != 0 and not (200 <= number <= 299)
+        return not _primo_text_is_negated_error_form(text)
+    return False
+
+
+def _primo_explicit_status_value(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value is False
+    return _primo_explicit_error_text(value)
+
+
+def _primo_explicit_http_status_value(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or text.isdigit():
+        return False
+    normalized = " ".join(text.casefold().split())
+    if normalized in _PRIMO_SUCCESS_STATUS_VALUES or normalized in {"ok", "success"}:
+        return False
+    return _primo_http_status_error_hint(value)[0]
+
+
+def _primo_error_object_has_explicit_signal(value: dict[str, Any], *, depth: int = 0) -> bool:
+    """Inspect an explicit nested ``error`` object without scanning business records."""
+    if depth > 2:
+        return False
+    for flag_key in ("ok", "success"):
+        found, flag_value = _lookup_ci(value, flag_key)
+        if found and _primo_flag_indicates_failure(flag_value):
+            return True
+    found, status_value = _lookup_ci(value, "status")
+    if found and _primo_explicit_status_value(status_value):
+        return True
+    for status_key in ("statusCode", "httpStatus", "httpCode"):
+        found, status_value = _lookup_ci(value, status_key)
+        if found and _primo_explicit_http_status_value(status_value):
+            return True
+    for code_key in ("errorCode", "errCode", "code"):
+        found, code_value = _lookup_ci(value, code_key)
+        if found and _primo_explicit_error_text(code_value):
+            return True
+    for text_key in (
+        "errorMessage",
+        "errMessage",
+        "errMsg",
+        "message",
+        "detail",
+        "description",
+        "reason",
+    ):
+        found, text_value = _lookup_ci(value, text_key)
+        if found and _primo_errors_present(text_value):
+            return True
+    found, errors_value = _lookup_ci(value, "errors")
+    if found and _primo_errors_present(errors_value):
+        return True
+    found, nested_error = _lookup_ci(value, "error")
+    if found:
+        if isinstance(nested_error, dict):
+            return _primo_error_object_has_explicit_signal(nested_error, depth=depth + 1)
+        if _primo_errors_present(nested_error):
+            return True
+    return False
+
+
+def _classify_primo_error_fields(
+    payload: dict[str, Any],
+    *,
+    explicit_only: bool = False,
+) -> tuple[bool, str, str]:
+    """Classify error fields in one mapping.
+
+    ``explicit_only`` is used for ``data`` objects that may also contain normal
+    account resources. It ignores ambiguous numeric status/code fields there
+    and only honours explicit failure flags, auth/error strings, error lists
+    and error objects carrying a concrete error message.
+    """
     failed = False
     code = ""
     message = ""
@@ -603,7 +910,7 @@ def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
             failed = True
 
     status_found, status_value = _lookup_ci(payload, "status")
-    if status_found:
+    if status_found and (not explicit_only or _primo_explicit_status_value(status_value)):
         status_error, hint, code_like = _primo_status_error_hint(status_value)
         if status_error:
             failed = True
@@ -616,6 +923,8 @@ def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
         key_found, key_value = _lookup_ci(payload, status_key)
         if not key_found:
             continue
+        if explicit_only and not _primo_explicit_http_status_value(key_value):
+            continue
         status_error, hint, code_like = _primo_http_status_error_hint(key_value)
         if status_error:
             failed = True
@@ -625,7 +934,7 @@ def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
                 record_message(hint)
 
     generic_code_found, generic_code_value = _lookup_ci(payload, "code")
-    if generic_code_found:
+    if generic_code_found and (not explicit_only or _primo_explicit_error_text(generic_code_value)):
         code_error, hint = _primo_generic_code_error_hint(generic_code_value)
         if code_error:
             failed = True
@@ -634,6 +943,13 @@ def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
     for key in ("errors", "error"):
         found, value = _lookup_ci(payload, key)
         if not found or not _primo_errors_present(value):
+            continue
+        if (
+            explicit_only
+            and key == "error"
+            and isinstance(value, dict)
+            and not _primo_error_object_has_explicit_signal(value)
+        ):
             continue
         failed = True
         detail_code, detail_message = _extract_primo_error_detail(value)
@@ -645,11 +961,23 @@ def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
         if not found:
             continue
         if isinstance(value, dict):
+            if explicit_only:
+                if _primo_error_object_has_explicit_signal(value):
+                    failed = True
+                    detail_code, detail_message = _extract_primo_error_detail(value)
+                    record_code(detail_code)
+                    record_message(detail_message)
+                continue
             if _primo_errors_present(value):
                 failed = True
                 detail_code, detail_message = _extract_primo_error_detail(value)
                 record_code(detail_code)
                 record_message(detail_message)
+            continue
+        if explicit_only:
+            if _primo_explicit_error_code_present(value):
+                failed = True
+                record_code(str(value).strip())
             continue
         if not _primo_errors_present(value):
             continue
@@ -666,6 +994,13 @@ def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
         if not found:
             continue
         if isinstance(value, dict):
+            if explicit_only:
+                if _primo_error_object_has_explicit_signal(value):
+                    failed = True
+                    detail_code, detail_message = _extract_primo_error_detail(value)
+                    record_code(detail_code)
+                    record_message(detail_message)
+                continue
             if _primo_errors_present(value):
                 failed = True
                 detail_code, detail_message = _extract_primo_error_detail(value)
@@ -703,6 +1038,27 @@ def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
         if raw_message not in (None, ""):
             message = str(raw_message).strip()
     return True, code, message
+
+
+def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
+    """Detect HTTP-200 Primo error envelopes case- and underscore-insensitively."""
+    failed, code, message = _classify_primo_error_fields(payload)
+    if failed:
+        return True, code, message
+
+    found_data, data = _lookup_ci(payload, "data")
+    if not found_data or not isinstance(data, dict):
+        return False, "", ""
+
+    normalized_keys = {
+        normalize_key_name(str(key)).replace("_", "") for key in data
+    }
+    has_resource_key = any(key in _PRIMO_DATA_RESOURCE_KEYS for key in normalized_keys)
+    envelope_only = (
+        not has_resource_key
+        and normalized_keys <= _PRIMO_DATA_ERROR_ENVELOPE_KEYS
+    )
+    return _classify_primo_error_fields(data, explicit_only=not envelope_only)
 
 
 def _pick_first_pair(mapping: dict[str, Any], *keys: str) -> tuple[bool, Any]:
@@ -799,6 +1155,28 @@ def _extract_loan_id(item: dict[str, Any]) -> str:
 def _extract_renewal_status(item: dict[str, Any]) -> Any:
     """Return Primo's raw renewal outcome flag from renewed or renewStatus."""
     return _pick_first(item, "renewed", "renewStatus")
+
+
+_PRIMO_RENEWAL_SUCCESS_VALUES = frozenset(
+    {"y", "yes", "true", "1", "renewed", "success", "succeeded", "ok"}
+)
+
+
+def _primo_renewal_succeeded(value: Any) -> bool:
+    """Parse Primo's renewal outcome flag, allowing its verbose success words.
+
+    Renewal responses may report ``renewStatus`` as ``RENEWED``, ``SUCCESS``,
+    ``SUCCEEDED`` or ``OK`` instead of ``Y``/``YES``/``TRUE``/``1``. Keep this
+    vocabulary scoped to the renewal result: ``_primo_truthy`` is still shared
+    by ``canRenew``, ``hasAlerts`` and pagination flags that must stay strict.
+    """
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    return str(value).strip().casefold() in _PRIMO_RENEWAL_SUCCESS_VALUES
 
 
 def _format_loan(item: Any) -> dict[str, Any]:
@@ -1372,7 +1750,7 @@ class LibraryAccountClient:
         renewed_ok = [
             loan
             for loan in scoped_items
-            if _primo_truthy(_extract_renewal_status(loan))
+            if _primo_renewal_succeeded(_extract_renewal_status(loan))
         ]
         not_renewed_count = len(scoped_items) - len(renewed_ok)
         return {

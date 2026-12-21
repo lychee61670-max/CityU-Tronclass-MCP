@@ -72,7 +72,9 @@ def _parse_iso_datetime(value: str, tz: ZoneInfo) -> datetime | None:
         except ValueError:
             return None
         return datetime.combine(parsed_date, time(23, 59), tzinfo=tz)
-    if text.endswith("Z"):
+    if text.endswith(("Z", "z")):
+        if len(text) >= 2 and text[-2] in {"Z", "z"}:
+            return None
         text = f"{text[:-1]}+00:00"
     try:
         dt = datetime.fromisoformat(text)

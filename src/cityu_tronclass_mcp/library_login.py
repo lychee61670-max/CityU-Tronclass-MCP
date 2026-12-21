@@ -44,7 +44,11 @@ from .http_client import (
     get_shared_rate_limiter,
     request_get_with_retry,
 )
-from .library_account import _primo_errors_present
+from .library_account import (
+    _primo_errors_present,
+    _primo_text_is_negated_error_form,
+    _primo_text_matches_status_tokens,
+)
 from .vault import (
     SessionRecord,
     SessionVault,
@@ -91,13 +95,15 @@ _PRIMO_IDENTITY_KEYS = (
     "upn",
     "nameid",
     "userid",
-    "code",
     "identifier",
     "account",
     "accountid",
     "accountno",
     "id",
     "sub",
+    # Generic "code" is commonly a shared institution/region code (e.g. "853"),
+    # so it must only be used as a last-resort fallback when no real account id exists.
+    "code",
 )
 _PRIMO_GENERIC_IDENTITY_KEYS = frozenset({"code", "id"})
 _PRIMO_GENERIC_IDENTITY_CONTAINERS = frozenset(
@@ -154,6 +160,23 @@ _PRIMO_ERROR_STATUS_VALUES = frozenset(
 )
 _PRIMO_SUCCESS_STATUS_VALUES = frozenset(
     {"ok", "success", "succeeded", "true", "active", "authenticated", "0", "1", "200"}
+)
+_PRIMO_ERROR_STATUS_TOKENS = (
+    "error",
+    "fail",
+    "unauthor",
+    "forbidden",
+    "denied",
+    "invalid",
+    "expired",
+    "unauthentic",
+    "not authenticated",
+    "not_authenticated",
+    "not authoriz",
+    "not_authoriz",
+    "not logged",
+    "login_required",
+    "login required",
 )
 _PRIMO_PAYLOAD_WRAPPER_KEYS = (
     "data",
@@ -216,25 +239,30 @@ def _primo_status_text_indicates_error(value: str) -> bool:
     if text.isdigit():
         number = int(text)
         return number != 0 and not (200 <= number <= 299)
-    return any(
-        token in text
-        for token in (
-            "error",
-            "fail",
-            "unauthor",
-            "forbidden",
-            "denied",
-            "invalid",
-            "expired",
-            "unauthentic",
-            "not authenticated",
-            "not_authenticated",
-            "not authoriz",
-            "not_authoriz",
-            "not logged",
-            "login_required",
-            "login required",
-        )
+    return _primo_text_matches_status_tokens(value, _PRIMO_ERROR_STATUS_TOKENS)
+
+
+def _primo_http_status_text_indicates_error(value: str) -> bool:
+    """Parse HTTP statusCode strings, allowing ``2xx <reason>`` values such as ``200 OK``."""
+    normalized = " ".join(value.strip().casefold().split())
+    if not normalized:
+        return False
+    if normalized.isdigit():
+        return not (200 <= int(normalized) <= 299)
+    status_parts = normalized.split(" ", 1)
+    if len(status_parts[0]) == 3 and status_parts[0].isdigit():
+        code = int(status_parts[0])
+        reason = status_parts[1] if len(status_parts) > 1 else ""
+        if 200 <= code <= 299:
+            return bool(reason) and _primo_text_matches_status_tokens(
+                reason, _PRIMO_ERROR_STATUS_TOKENS
+            )
+        return True
+    if _primo_status_text_indicates_error(value):
+        return True
+    return not (
+        normalized in {"ok", "success"}
+        or _primo_text_is_negated_error_form(value, _PRIMO_ERROR_STATUS_TOKENS)
     )
 
 
@@ -335,14 +363,7 @@ def _primo_payload_indicates_error(
             text = value.strip()
             if not text:
                 continue
-            if text.isdigit():
-                if not (200 <= int(text) <= 299):
-                    return True
-            elif _primo_status_text_indicates_error(text):
-                return True
-            elif text.lower() in {"ok", "success"}:
-                continue
-            else:
+            if _primo_http_status_text_indicates_error(text):
                 return True
     code = normalized.get("code")
     if code is not None and code is not False:
@@ -534,20 +555,26 @@ def merge_library_cookies(
     merged: dict[tuple[str, str, str], StoredCookie] = {}
     if existing is not None:
         for cookie in existing.cookies:
-            domain = (cookie.domain or "").lstrip(".").lower()
+            raw_domain = str(cookie.domain or "").strip()
+            domain_scoped = raw_domain.startswith(".")
+            domain = raw_domain.lstrip(".").lower()
             # Remove every old Primo/CAS cookie before adding the new login set.
             if domain in LIBRARY_COOKIE_HOSTS:
                 continue
             key = (cookie.name, domain, cookie.path or "/")
-            merged[key] = cookie.model_copy(update={"domain": domain or cookie.domain})
+            stored_domain = f".{domain}" if domain_scoped and domain else (domain or cookie.domain)
+            merged[key] = cookie.model_copy(update={"domain": stored_domain})
     for cookie in new_cookies:
         if not cookie.name or not cookie.value:
             continue
-        domain = (cookie.domain or "").lstrip(".").lower()
+        raw_domain = str(cookie.domain or "").strip()
+        domain_scoped = raw_domain.startswith(".")
+        domain = raw_domain.lstrip(".").lower()
         if domain not in PERSISTED_LIBRARY_HOSTS:
             continue
         key = (cookie.name, domain, cookie.path or "/")
-        merged[key] = cookie.model_copy(update={"domain": domain})
+        stored_domain = f".{domain}" if domain_scoped else domain
+        merged[key] = cookie.model_copy(update={"domain": stored_domain})
 
     if existing is None:
         return SessionRecord(
@@ -602,14 +629,17 @@ def _sanitize_session_cookies(record: SessionRecord) -> SessionRecord:
     for cookie in record.cookies:
         name = str(cookie.name or "").strip()
         value = str(cookie.value or "")
-        domain = (cookie.domain or "").lstrip(".").lower()
+        raw_domain = str(cookie.domain or "").strip()
+        domain_scoped = raw_domain.startswith(".")
+        domain = raw_domain.lstrip(".").lower()
         if not name or not value or domain not in ALLOWED_SESSION_COOKIE_HOSTS:
             continue
         if cookie.expires is not None and cookie.expires <= now:
             continue
         path = cookie.path or "/"
+        stored_domain = f".{domain}" if domain_scoped else domain
         deduped[(name, domain, path)] = cookie.model_copy(
-            update={"name": name, "domain": domain, "path": path}
+            update={"name": name, "domain": stored_domain, "path": path}
         )
     return record.model_copy(update={"cookies": list(deduped.values())})
 

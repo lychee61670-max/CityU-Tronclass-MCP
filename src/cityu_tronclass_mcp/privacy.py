@@ -379,7 +379,6 @@ HTML_TAG_NAMES = frozenset(
         "use",
     }
 )
-_SINGLE_LETTER_HTML_TAGS = ("a", "b", "i", "p", "s", "u")
 _NAMESPACED_HTML_TAG_PATTERN = r"[owvmx]:[A-Za-z][\w.-]*"
 _HTML_TAG_NAME_PATTERN = (
     r"(?:"
@@ -388,21 +387,11 @@ _HTML_TAG_NAME_PATTERN = (
     + "|".join(sorted(HTML_TAG_NAMES, key=len, reverse=True))
     + r")"
 )
-_OTHER_HTML_TAG_NAME_PATTERN = (
-    r"(?:"
-    + _NAMESPACED_HTML_TAG_PATTERN
-    + "|"
-    + "|".join(
-        sorted(HTML_TAG_NAMES - frozenset(_SINGLE_LETTER_HTML_TAGS), key=len, reverse=True)
-    )
-    + r")"
-)
-_SINGLE_HTML_TAG_NAME_PATTERN = "(?:" + "|".join(_SINGLE_LETTER_HTML_TAGS) + ")"
 _HTML_ATTR_NAME = r"[A-Za-z_:][\w:.-]*"
 _HTML_ATTR_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)"""
 _HTML_ATTR_WITH_VALUE = rf"{_HTML_ATTR_NAME}\s*=\s*{_HTML_ATTR_VALUE}"
-# Real HTML boolean attributes remain valid on single-letter tags, but arbitrary
-# bare words (for example `<i and j>` or `<b and c>`) must not be eaten as tags.
+# Real HTML boolean attributes remain valid on any tag, but arbitrary bare
+# words (for example `<i and j>` or `<em and b>`) must not be eaten as tags.
 _HTML_BOOLEAN_ATTR_NAMES = (
     "allowfullscreen",
     "async",
@@ -446,19 +435,22 @@ _HTML_BOOLEAN_ATTR_NAMES = (
     "truespeed",
     "typemustmatch",
 )
-_SINGLE_LETTER_HTML_ATTR_PATTERN = (
+_STRICT_HTML_ATTR_PATTERN = (
     r"(?:"
     + _HTML_ATTR_WITH_VALUE
     + r"|(?:"
     + "|".join(_HTML_BOOLEAN_ATTR_NAMES)
-    + r")(?=[\s/>]))"
+    + r")(?=[\s/>])"
+    + r"|(?:data|aria)-[A-Za-z0-9_.:-]+(?=[\s/>])"
+    + r")"
 )
-_GENERAL_HTML_ATTR_PATTERN = rf"{_HTML_ATTR_NAME}(?:\s*=\s*{_HTML_ATTR_VALUE})?"
 HTML_TAG_RE = re.compile(
     rf"</{_HTML_TAG_NAME_PATTERN}\s*>"
-    rf"|<{_SINGLE_HTML_TAG_NAME_PATTERN}(?:\s+{_SINGLE_LETTER_HTML_ATTR_PATTERN})*\s*/?>"
-    rf"|<{_OTHER_HTML_TAG_NAME_PATTERN}(?:\s+{_GENERAL_HTML_ATTR_PATTERN})*\s*/?>",
+    rf"|<{_HTML_TAG_NAME_PATTERN}(?:\s+{_STRICT_HTML_ATTR_PATTERN})*\s*/?>",
     re.IGNORECASE,
+)
+_CPP_STD_TEMPLATE_RE = re.compile(
+    r"\bstd::(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*<[^<>\n]*>"
 )
 STUDENT_UID_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]{1,3}\d{5,}|\d{6,})(?![A-Za-z0-9])")
 FIVE_DIGIT_UID_SEGMENT_RE = re.compile(r"(?<=/)(\d{5})(?=/|;|$)")
@@ -609,6 +601,12 @@ def html_to_plain_text(value: str, *, max_chars: int = 8000) -> str:
         return ""
     text = re.sub(r"<!--[\s\S]*?-->", "", value)
     text = re.sub(r"<!--[\s\S]*$", "", text)
+    # Preserve C++ standard-library template expressions such as
+    # `std::vector<link>` whose argument happens to share an HTML tag name.
+    text = _CPP_STD_TEMPLATE_RE.sub(
+        lambda match: match.group(0).replace("<", "&lt;").replace(">", "&gt;"),
+        text,
+    )
     if "<" in text and ">" in text and HTML_TAG_RE.search(text):
         protected: list[str] = []
         cursor = 0
