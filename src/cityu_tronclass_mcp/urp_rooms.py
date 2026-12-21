@@ -1060,8 +1060,9 @@ def extract_booking_html_error_message(
         ".error-message",
         "#error",
     ):
-        el = soup.select_one(selector)
-        if el is not None:
+        # ASP.NET forms commonly render one validation span per field, with most
+        # of them empty; inspect every matching node instead of only the first.
+        for el in soup.select(selector):
             text = " ".join(el.get_text(" ", strip=True).split())
             if text:
                 return _redacted_text(

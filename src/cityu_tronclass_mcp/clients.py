@@ -231,7 +231,7 @@ def _atomic_write_text_with_backup(
             raise
     except AppError:
         raise
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise AppError(
             "client_config_io_failed",
             f"寫入用戶端設定檔失敗：{target}",

@@ -70,17 +70,25 @@ def _clean_text(value: Any, *, max_chars: int = 8000) -> str:
 SENSITIVE_TABLE_HEADER_RE = re.compile(
     r"(?:學號|学号|學生姓名|学生姓名|姓名|學生編號|学生编号|申請人|申请人|"
     r"student\s*(?:no\.?|id|number|name)|student_id|student_no|"
-    r"e-?mail|email|電郵|电邮|郵箱|邮箱|電話|电话|phone|mobile|"
+    r"e-?mail|email|電郵|电邮|郵箱|邮箱|電子郵件|电子邮件|電子郵箱|电子邮箱|"
+    r"電話|电话|手機|手机|聯絡電話|联系电话|phone|mobile|"
     r"身份證|身份证|id\s*card|passport|護照|护照)",
     re.IGNORECASE,
 )
 TABLE_HEADER_LABEL_RE = re.compile(
     r"(?:"
-    r"科目(?:名稱|代號|編號|類別)?|學分(?:數)?|狀態|備註|專業|學院|學系|課程|"
+    r"科目(?:名稱|代號|編號|類別)?|學分(?:數)?|狀態|備註|"
+    r"專業(?:名稱)?|學院(?:名稱)?|學系(?:名稱)?|課程(?:名稱|代號|編號|類別)?|"
     r"年級|班別|年度|年份|學期|成績|分數|等級|學位|類別|項目|日期|時間|地點|"
     r"教室|教師|老師|指導教授|任課老師|論文題目|電子全文|作者|題目|編號|序號|"
     r"名稱|說明|內容|操作|結果|原因|收費項目|收費金額|應繳金額|上傳日期|檔案|"
     r"文件名|性別|出生日期|國籍|籍貫|地址|通訊地址|郵遞區號|監護人|緊急聯絡人|"
+    r"階段(?:名稱)?|進度|自傳|系所|分機|修別|選別|必選修(?:別)?|節次|星期|週次|"
+    r"上課地點|授課教師|辦公地點|聯絡電話|聯繫電話|電子郵件|電子郵箱|手機|"
+    r"修讀模式|修業年限|畢業學年度|入學年份|學籍狀態|註冊狀態|就讀狀態|"
+    r"學生類別|聯絡方式|通訊方式|行動電話|住址|戶籍地址|出生地|年齡|"
+    r"論文狀態|目前進度|研究方向|專長|主修|副修|班級|組別|導師|輔導老師|"
+    r"辦公時間|研究室|實驗室|必修|選修|"
     r"student\s*(?:no\.?|id|number|name)|student_id|student_no|"
     r"name|subject|course|credits?|status|remark|remarks|note|notes|date|time|"
     r"type|category|department|program(?:me)?|year|semester|grade|score|"
@@ -110,13 +118,28 @@ def _is_sensitive_table_header(value: Any) -> bool:
     return bool(SENSITIVE_TABLE_HEADER_RE.search(str(value or "")))
 
 
+def _clean_label_text(value: Any) -> str:
+    return " ".join(str(value or "").split()).strip(":：")
+
+
 def _looks_like_table_header_label(value: Any) -> bool:
-    text = " ".join(str(value or "").split()).strip(":：")
+    text = _clean_label_text(value)
     if not text or "@" in text:
         return False
     if _is_sensitive_table_header(text):
         return True
     return TABLE_HEADER_LABEL_RE.fullmatch(text) is not None
+
+
+def _looks_like_exact_field_label(value: Any) -> bool:
+    """Return True for exact field/column labels, not statuses merely containing a keyword."""
+    text = _clean_label_text(value)
+    if not text or "@" in text:
+        return False
+    return (
+        SENSITIVE_TABLE_HEADER_RE.fullmatch(text) is not None
+        or TABLE_HEADER_LABEL_RE.fullmatch(text) is not None
+    )
 
 
 def _redact_vertical_pairs(cells: list[str]) -> list[str]:
@@ -148,6 +171,15 @@ def _row_has_label_value_tags(row: list[TableCell]) -> bool:
     )
 
 
+def _row_has_non_header_value(row: list[TableCell]) -> bool:
+    if len(row) < 2 or len(row) % 2 != 0:
+        return False
+    return any(
+        str(row[index + 1][0]).strip() and not _looks_like_table_header_label(row[index + 1][0])
+        for index in range(0, len(row), 2)
+    )
+
+
 def _is_sensitive_pair_row(row: list[TableCell]) -> bool:
     if not _is_pair_shaped_row(row):
         return False
@@ -168,22 +200,59 @@ def _looks_like_vertical_pair_row(row: list[str]) -> bool:
 def _is_vertical_table(rows: list[list[TableCell]]) -> bool:
     if not rows:
         return False
-    first = rows[0]
-    # A horizontal header row made entirely of `<th>` cells is never a key/value row,
-    # even when a later data row happens to start with a word like "電郵確認".
-    if first and all(is_th for _, is_th in first):
+    nonempty_rows = [row for row in rows if row and any(str(text).strip() for text, _ in row)]
+    if not nonempty_rows:
         return False
-    # Explicit `<th>label</th><td>value</td>` pairs (including two pairs per row).
-    if _row_has_label_value_tags(first):
+    first = nonempty_rows[0]
+    first_texts = [str(text).strip() for text, _ in first if str(text).strip()]
+    # A first row whose cells all read like column labels is a horizontal
+    # header row. Decide this from the first row only: a later data cell such
+    # as "電郵確認" must never flip a horizontal table into vertical mode.
+    if first_texts and all(_looks_like_table_header_label(text) for text in first_texts):
+        return False
+    # A single header-only row with a majority of recognized column labels (and
+    # one unknown label) is still a horizontal header. Genuine single-row
+    # vertical key/value tables such as ["姓名", "張三"] have at most half of
+    # their cells matching header words and remain vertical below.
+    if len(nonempty_rows) == 1 and first_texts:
+        header_hits = sum(
+            1 for text in first_texts if _looks_like_exact_field_label(text)
+        )
+        if header_hits * 2 > len(first_texts):
+            return False
+    # Explicit `<th>label</th><td>value</td>` pairs (including two pairs per
+    # row) are the canonical vertical HTML layout. Require a value cell that
+    # is not itself a column label so mixed-tag header rows stay horizontal.
+    if _row_has_label_value_tags(first) and _row_has_non_header_value(first):
         return True
+    # A row made entirely of `<th>` cells is normally a horizontal header.
+    # Only legacy tables that use `<th>` for every row can still be vertical.
+    if (
+        first
+        and all(is_th for _, is_th in first)
+        and not all(all(is_th for _, is_th in row) for row in nonempty_rows)
+    ):
+        return False
     # Content fallback for legacy tables without th/td semantics.
-    if not all(_is_pair_shaped_row(row) for row in rows):
+    if not all(_is_pair_shaped_row(row) for row in nonempty_rows):
         return False
-    # If every first-row cell reads like a column header, this is a horizontal
-    # header row even when its length is even (e.g. ["姓名", "科目", "電郵", "狀態"]).
-    if all(_looks_like_table_header_label(text) for text, _ in first):
+    if not any(_is_sensitive_pair_row(row) for row in nonempty_rows):
         return False
-    return any(_is_sensitive_pair_row(row) for row in rows)
+    # Disambiguate legacy horizontal tables with unfamiliar column labels
+    # from vertical tables: in vertical layouts every even-position cell is a
+    # field label, whereas horizontal data rows contain ordinary values there.
+    if len(nonempty_rows) > 1:
+        later_even_texts = [
+            str(row[index][0]).strip()
+            for row in nonempty_rows[1:]
+            for index in range(0, len(row), 2)
+            if str(row[index][0]).strip()
+        ]
+        if later_even_texts:
+            label_hits = sum(1 for text in later_even_texts if _looks_like_exact_field_label(text))
+            if label_hits * 2 < len(later_even_texts):
+                return False
+    return True
 
 
 def _sanitize_cell_rows(rows: list[list[TableCell]]) -> list[list[str]]:
@@ -799,11 +868,17 @@ def parse_survey_plans(payload: Any) -> list[dict[str, Any]]:
                 )
 
         error_key_names = {"error", "errors", "errormessage", "errorcode", "errcode"}
-        if any(
-            key in error_key_names
-            and value not in (None, False, 0, "", [], {})
-            for key, value in entries
-        ):
+
+        def _error_value_failed(error_key: str, value: Any) -> bool:
+            if value in (None, False, 0, "", [], {}):
+                return False
+            if error_key in {"errorcode", "errcode"} and isinstance(value, str):
+                token = value.strip().lower()
+                if token in {"", "0", "ok", "success"} or re.fullmatch(r"[+-]?0+", token):
+                    return False
+            return True
+
+        if any(key in error_key_names and _error_value_failed(key, value) for key, value in entries):
             raise AppError("urp_parse_error", "URP 問卷端點回傳錯誤資料，無法確認問卷狀態。")
 
         # RFC 7807 / ASP.NET Core ProblemDetails, either nested or direct.

@@ -135,7 +135,7 @@ def _clean(value: Any, *, max_chars: int = 500) -> str:
 
 def parse_workflow_templates(html: str) -> list[dict[str, Any]]:
     """Parse all template links from `/urp/ican/workflow` (handles malformed row markup)."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
     templates: list[dict[str, Any]] = []
     seen: set[str] = set()
     for link in soup.find_all("a", href=True):
@@ -183,7 +183,7 @@ def parse_workflow_templates(html: str) -> list[dict[str, Any]]:
 
 def parse_my_workflow_applications(html: str) -> list[dict[str, Any]]:
     """Parse `/urp/ican/workflow/my` without exposing applicant names or student numbers."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
     applications: list[dict[str, Any]] = []
     for table in soup.find_all("table"):
         for row in table.find_all("tr"):

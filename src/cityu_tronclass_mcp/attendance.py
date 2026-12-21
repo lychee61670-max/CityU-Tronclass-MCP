@@ -126,12 +126,12 @@ def sanitize_attendance_record(item: Any) -> dict[str, Any]:
 
     status = cleaned.get("status")
     if isinstance(status, str):
-        cleaned["status_label"] = ATTENDANCE_STATUS_LABELS.get(status, status)
+        cleaned["status_label"] = ATTENDANCE_STATUS_LABELS.get(status.strip().lower(), status)
 
     student_status = cleaned.get("student_status")
     if isinstance(student_status, str):
         cleaned["student_status_label"] = STUDENT_ATTENDANCE_STATUS_LABELS.get(
-            student_status, student_status
+            student_status.strip().lower(), student_status
         )
     return cleaned
 
@@ -180,6 +180,9 @@ def _effective_student_status(record: dict[str, Any]) -> str | None:
     if isinstance(raw_student_status, str):
         student_status = raw_student_status.strip()
         if student_status:
+            canonical = student_status.lower()
+            if canonical in STUDENT_ATTENDANCE_STATUS_LABELS:
+                return canonical
             return student_status
 
     raw_status = record.get("status")
@@ -222,9 +225,16 @@ def build_course_attendance(
     )
 
     scored_records = [record for record in cleaned_records if record.get("counted")]
-    status_counts: Counter[str] = Counter(
-        str(record["status"]) for record in scored_records if record.get("status")
-    )
+    status_counts: Counter[str] = Counter()
+    for record in scored_records:
+        raw_status = record.get("status")
+        if not raw_status:
+            continue
+        status = str(raw_status).strip()
+        if not status:
+            continue
+        canonical = status.lower()
+        status_counts[canonical if canonical in ATTENDANCE_STATUS_LABELS else status] += 1
     group_counts: Counter[str] = Counter()
     for record in scored_records:
         group = _effective_student_status(record)

@@ -350,6 +350,81 @@ def _skip_js_string(source: str, start: int) -> int:
     return length
 
 
+_JS_REGEX_PREFIX_CHARS = frozenset("=([{,;:?&|!+-*%^~<>")
+_JS_REGEX_PREFIX_KEYWORDS = frozenset(
+    {
+        "await",
+        "case",
+        "delete",
+        "do",
+        "else",
+        "in",
+        "instanceof",
+        "new",
+        "of",
+        "return",
+        "throw",
+        "typeof",
+        "void",
+        "yield",
+    }
+)
+
+
+def _js_regex_allowed(source: str, start: int) -> bool:
+    """Return whether a ``/`` at ``start`` begins a regex literal rather than division."""
+    index = start - 1
+    while index >= 0:
+        if source[index].isspace():
+            index -= 1
+            continue
+        if index > 0 and source[index - 1 : index + 1] == "*/":
+            opening = source.rfind("/*", 0, index - 1)
+            if opening >= 0:
+                index = opening - 1
+                continue
+        break
+    if index < 0:
+        return True
+    char = source[index]
+    if char.isalnum() or char in "_$":
+        end = index + 1
+        while index >= 0 and (source[index].isalnum() or source[index] in "_$"):
+            index -= 1
+        return source[index + 1 : end] in _JS_REGEX_PREFIX_KEYWORDS
+    if char in "+-" and index > 0 and source[index - 1] == char:
+        return False
+    return char in _JS_REGEX_PREFIX_CHARS
+
+
+def _skip_js_regex_literal(source: str, start: int) -> int | None:
+    """Return the end offset of a regex literal at ``start``, or ``None`` for division."""
+    if start >= len(source) or source[start] != "/" or not _js_regex_allowed(source, start):
+        return None
+    index = start + 1
+    length = len(source)
+    in_class = False
+    while index < length:
+        char = source[index]
+        if char in "\r\n":
+            return None
+        if char == "\\":
+            index += 2
+            continue
+        if in_class:
+            if char == "]":
+                in_class = False
+        elif char == "[":
+            in_class = True
+        elif char == "/":
+            index += 1
+            while index < length and (source[index].isalnum() or source[index] in "_$"):
+                index += 1
+            return index
+        index += 1
+    return None
+
+
 def _skip_js_comment(source: str, start: int) -> int | None:
     if source.startswith("//", start):
         newline = source.find("\n", start + 2)
@@ -395,6 +470,13 @@ def _mask_js_comments_and_strings(source: str) -> str:
                     chars[pos] = " "
             index = end
             continue
+        regex_end = _skip_js_regex_literal(source, index)
+        if regex_end is not None:
+            for pos in range(index, min(regex_end, length)):
+                if chars[pos] not in "\r\n":
+                    chars[pos] = " "
+            index = regex_end
+            continue
         index += 1
     return "".join(chars)
 
@@ -414,6 +496,11 @@ def _strip_js_comments(source: str) -> str:
             parts.append(source[index:end])
             index = end
             continue
+        regex_end = _skip_js_regex_literal(source, index)
+        if regex_end is not None:
+            parts.append(source[index:regex_end])
+            index = regex_end
+            continue
         parts.append(source[index])
         index += 1
     return "".join(parts).strip()
@@ -432,6 +519,10 @@ def _skip_js_value(source: str, start: int) -> int:
         char = source[index]
         if char in "\"'`":
             index = _skip_js_string(source, index)
+            continue
+        regex_end = _skip_js_regex_literal(source, index)
+        if regex_end is not None:
+            index = regex_end
             continue
         if not stack and char in ",}":
             return index
@@ -459,6 +550,10 @@ def _js_object_bounds(source: str, open_index: int) -> tuple[int, int] | None:
         char = source[index]
         if char in "\"'`":
             index = _skip_js_string(source, index)
+            continue
+        regex_end = _skip_js_regex_literal(source, index)
+        if regex_end is not None:
+            index = regex_end
             continue
         if char == "{":
             depth += 1
@@ -490,6 +585,10 @@ def _iter_js_object_bodies(source: str) -> list[str]:
         char = source[index]
         if char in "\"'`":
             index = max(_skip_js_string(source, index), index + 1)
+            continue
+        regex_end = _skip_js_regex_literal(source, index)
+        if regex_end is not None:
+            index = regex_end
             continue
         if char == "{":
             bounds = _js_object_bounds(source, index)
@@ -524,6 +623,10 @@ def _extract_js_assignment_rhs(source: str, start: int) -> str:
         char = source[index]
         if char in "\"'`":
             index = _skip_js_string(source, index)
+            continue
+        regex_end = _skip_js_regex_literal(source, index)
+        if regex_end is not None:
+            index = regex_end
             continue
         if not stack and char in ";}":
             break

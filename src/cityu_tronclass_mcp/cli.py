@@ -385,9 +385,9 @@ def main(argv: list[str] | None = None) -> int:
                         download_base_url = validated_public_url
                 elif loopback_bind:
                     url_scheme = "https" if ssl_configured else "http"
-                    raw_host = args.host.strip() or "127.0.0.1"
+                    raw_host = args.host.strip().strip("[]").strip() or "127.0.0.1"
                     try:
-                        parsed_ip = ipaddress.ip_address(raw_host.strip("[]"))
+                        parsed_ip = ipaddress.ip_address(raw_host)
                         url_host = (
                             f"[{parsed_ip.compressed}]"
                             if isinstance(parsed_ip, ipaddress.IPv6Address)

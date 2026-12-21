@@ -84,7 +84,7 @@ MINIMAL_PROFILE_DISABLED_TOOLS = frozenset(
 )
 _DEBUG_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+[^\s,;'\"}\]]+")
 _DEBUG_SENSITIVE_KEY_PATTERN = (
-    r"(?:[A-Za-z0-9_-]*(?:token|secret|password|signature|authorization|cookie|vault[_-]?key)[A-Za-z0-9_-]*"
+    r"(?:[A-Za-z0-9_.-]*(?:token|secret|password|signature|authorization|cookie|vault[._-]?key)[A-Za-z0-9_.-]*"
     r"|(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*sig(?:[_-][A-Za-z0-9]+)*(?![A-Za-z0-9]))"
 )
 _DEBUG_QUOTED_RE = re.compile(
@@ -92,6 +92,13 @@ _DEBUG_QUOTED_RE = re.compile(
     (['"])({_DEBUG_SENSITIVE_KEY_PATTERN})\1
     (\s*:\s*)
     (['"])(.*?)\4
+    """
+)
+_DEBUG_ESCAPED_QUOTED_RE = re.compile(
+    rf"""(?ix)
+    (\\")({_DEBUG_SENSITIVE_KEY_PATTERN})\1
+    (\s*:\s*)
+    (\\")(.*?)\4
     """
 )
 _DEBUG_COOKIE_RE = re.compile(
@@ -120,6 +127,7 @@ SERVER_INSTRUCTIONS = (
 
 def _scrub_debug_text(text: str) -> str:
     cleaned = _DEBUG_SCHEME_RE.sub(r"\1 <redacted>", text)
+    cleaned = _DEBUG_ESCAPED_QUOTED_RE.sub(r"\1\2\1\3\4<redacted>\4", cleaned)
     cleaned = _DEBUG_QUOTED_RE.sub(r"\1\2\1\3\4<redacted>\4", cleaned)
     cleaned = _DEBUG_COOKIE_RE.sub(r"\1<redacted>", cleaned)
     cleaned = _DEBUG_KEY_VALUE_RE.sub(r"\1<redacted>", cleaned)
@@ -1117,12 +1125,13 @@ def build_server(
             try:
                 signature = inspect.signature(urp_svc.book_seminar_room)
             except (TypeError, ValueError):
-                supports_hook = True
+                supports_hook = False
             else:
-                supports_hook = "on_before_submit" in signature.parameters or any(
-                    parameter.kind == inspect.Parameter.VAR_KEYWORD
-                    for parameter in signature.parameters.values()
-                )
+                # Only an explicitly declared hook opts into deferred token
+                # consumption. A bare **kwargs method may be a duck-typed
+                # service that silently ignores on_before_submit; treating it
+                # as hook-capable would submit before consume() is called.
+                supports_hook = "on_before_submit" in signature.parameters
             call_kwargs: dict[str, Any] = {
                 "campus": campus,
                 "date": date,

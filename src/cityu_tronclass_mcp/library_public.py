@@ -312,7 +312,10 @@ def parse_library_hours_html(html: str) -> dict[str, Any]:
             if len(cell_texts) == 1:
                 line = cell_texts[0]
                 if any(marker in line for marker in BRANCH_KEYWORDS):
-                    _append_line(f"{line.rstrip(':： ')}：", "table")
+                    if any(ch in line for ch in ":：") or BRANCH_SCHEDULE_START_RE.search(line):
+                        _append_line(line.rstrip(), "table")
+                    else:
+                        _append_line(f"{line.rstrip(':： ')}：", "table")
                 else:
                     _append_line(line, "table")
                 continue

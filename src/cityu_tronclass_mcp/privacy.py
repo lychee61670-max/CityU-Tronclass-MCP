@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+from collections.abc import Iterable
 from typing import Any
 from urllib.parse import unquote
 
@@ -591,25 +592,34 @@ def _is_personal_scalar(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _normalize_exempt_keys(exempt_keys: Iterable[str] | None) -> frozenset[str]:
+    """Normalize a caller-provided exemption collection once per traversal level."""
+    if not exempt_keys:
+        return frozenset()
+    if isinstance(exempt_keys, str):
+        return frozenset({normalize_key_name(exempt_keys)})
+    return frozenset(normalize_key_name(str(key)) for key in exempt_keys)
+
+
 def scrub_sensitive_fields(
     obj: Any,
     *,
     depth: int = 8,
     parent_key: str = "",
     strip_html_fields: bool = False,
-    exempt_keys: frozenset[str] = frozenset(),
+    exempt_keys: Iterable[str] | None = frozenset(),
     _personal_context: bool = False,
 ) -> Any:
     """Redact credential/PII keys (including personal-container names), strip HTML, and bound depth.
 
-    ``exempt_keys`` are normalized key names whose non-sensitive values are not redacted
-    merely because the key also appears in ``PERSONAL_OWNER_CONTAINERS`` (for example,
-    a library book's ``author`` string). Explicit sensitive-key rules and nested
-    personal-context scrubbing still apply.
+    ``exempt_keys`` names non-sensitive fields that should not be redacted merely
+    because the key also appears in ``PERSONAL_OWNER_CONTAINERS`` (for example, a
+    Primo book's ``author``). Exemption is context-scoped: it applies only outside
+    a personal-owner context, so ``user.author``, structured ``author.name`` /
+    ``author.id``, explicit sensitive-key rules, and personal-container scalars or
+    lists remain redacted.
     """
-    normalized_exempt = (
-        frozenset(normalize_key_name(str(key)) for key in exempt_keys) if exempt_keys else frozenset()
-    )
+    normalized_exempt = _normalize_exempt_keys(exempt_keys)
     if depth <= 0:
         return (
             "<truncated>"
@@ -618,10 +628,11 @@ def scrub_sensitive_fields(
         )
     if isinstance(obj, (list, tuple, set, frozenset)):
         normalized_parent = normalize_key_name(parent_key) if parent_key else ""
+        exempt_parent = normalized_parent in normalized_exempt and not _personal_context
         redact_scalars = (
             bool(normalized_parent)
             and normalized_parent in PERSONAL_OWNER_CONTAINERS
-            and normalized_parent not in normalized_exempt
+            and not exempt_parent
         )
         return [
             "<redacted>"
@@ -650,6 +661,7 @@ def scrub_sensitive_fields(
         for k, v in obj.items():
             key_str = str(k)
             normalized = normalize_key_name(key_str)
+            exempt_here = normalized in normalized_exempt and not personal_here
             if is_sensitive_key(key_str) or (
                 personal_here
                 and (normalized in PERSONAL_NAME_KEYS or normalized in PERSONAL_ID_KEYS)
@@ -657,7 +669,7 @@ def scrub_sensitive_fields(
                 cleaned[key_str] = "<redacted>" if v not in (None, "") else v
             elif (
                 normalized in PERSONAL_OWNER_CONTAINERS
-                and normalized not in normalized_exempt
+                and not exempt_here
                 and _is_personal_scalar(v)
             ):
                 cleaned[key_str] = "<redacted>"

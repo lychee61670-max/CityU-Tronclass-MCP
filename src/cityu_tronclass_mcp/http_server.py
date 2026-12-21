@@ -36,7 +36,7 @@ PUBLIC_DOWNLOAD_PATH_RE = re.compile(r"^/downloads/[A-Za-z0-9_-]{32,128}$")
 
 def is_loopback_host(host: str) -> bool:
     """Return True if `host` binds strictly to a loopback interface."""
-    normalized = host.strip().lower().strip("[]")
+    normalized = host.strip().lower().strip("[]").strip()
     if normalized == "localhost":
         return True
     try:
@@ -123,7 +123,7 @@ _DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 def _canonical_host_literal(raw_host: str) -> str:
-    cleaned = raw_host.strip().lower().strip("[]")
+    cleaned = raw_host.strip().lower().strip("[]").strip()
     if not cleaned:
         return ""
     try:
@@ -136,7 +136,7 @@ def _canonical_host_literal(raw_host: str) -> str:
 
 
 def _is_unspecified_host(raw_host: str) -> bool:
-    cleaned = raw_host.strip().lower().strip("[]")
+    cleaned = raw_host.strip().lower().strip("[]").strip()
     if cleaned in {"", "*", "0.0.0.0", "::"}:
         return True
     try:

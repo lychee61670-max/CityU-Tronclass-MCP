@@ -86,6 +86,20 @@ def _is_login_target_url(url: str) -> bool:
     )
 
 
+def _is_ajax_error_redirect(sample: str, match_start: int) -> bool:
+    """Return True when a scripted redirect belongs to an AJAX/HTTP error handler."""
+    script_open = sample.rfind("<script", 0, match_start)
+    script_close = sample.rfind("</script", 0, match_start)
+    prefix = sample[script_open:match_start] if script_open > script_close else sample[:match_start]
+    return bool(
+        re.search(
+            r"\b(?:xhr|ajax|xmlhttprequest)\b|\bstatus\b\s*===?\s*40[13]\b",
+            prefix,
+            re.IGNORECASE,
+        )
+    )
+
+
 def looks_like_login_html(html: str, base_url: str = "") -> bool:
     """Detect login redirects/forms before hidden `<script>` tags are stripped."""
     if not html:
@@ -100,7 +114,7 @@ def looks_like_login_html(html: str, base_url: str = "") -> bool:
             if not target:
                 continue
             resolved = urljoin(base_url, target) if base_url else target
-            if _is_login_target_url(resolved):
+            if _is_login_target_url(resolved) and not _is_ajax_error_redirect(sample, match.start()):
                 return True
     visible = strip_hidden_html(sample)
     return bool(LOGIN_PASSWORD_RE.search(visible) and "<form" in visible.lower())
@@ -242,6 +256,7 @@ class UrpBaseClient:
 
             if 300 <= resp.status_code < 400:
                 loc = resp.headers.get("location", "")
+                loc = loc.strip() if isinstance(loc, str) else loc
                 if not loc:
                     raise AppError(
                         "urp_fetch_failed",

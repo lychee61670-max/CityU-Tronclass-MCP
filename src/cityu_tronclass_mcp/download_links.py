@@ -16,7 +16,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -69,6 +69,7 @@ class DownloadTicket:
     session_identity: str = ""
     identity_scope: str = "tronclass"
     resource_key: str = ""
+    issued_seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -275,6 +276,7 @@ class DownloadLinkBroker:
         self._lock = threading.Lock()
         self._server_lock = threading.Lock()
         self._tickets: list[DownloadTicket | None] = [None] * self.max_pending
+        self._ticket_seq = 0
         self._local_server: ThreadingHTTPServer | None = None
         self._local_base_url = ""
         self._local_max_requests = local_max_requests
@@ -364,6 +366,8 @@ class DownloadLinkBroker:
 
     def _store_ticket_locked(self, ticket: DownloadTicket) -> None:
         """Insert a ticket without letting duplicate requests exhaust the pool."""
+        self._ticket_seq += 1
+        ticket = replace(ticket, issued_seq=self._ticket_seq)
         resource_key = self._ticket_resource_key(ticket)
         empty_index = next(
             (index for index, item in enumerate(self._tickets) if item is None),
@@ -382,7 +386,12 @@ class DownloadLinkBroker:
             oldest_index = min(
                 duplicate_indices,
                 key=lambda index: (
-                    self._tickets[index].expires_at if self._tickets[index] is not None else float("inf")
+                    (
+                        self._tickets[index].expires_at,
+                        self._tickets[index].issued_seq,
+                    )
+                    if self._tickets[index] is not None
+                    else (float("inf"), -1)
                 ),
             )
             self._tickets[oldest_index] = ticket
@@ -398,11 +407,15 @@ class DownloadLinkBroker:
                 previous = seen[key]
                 older = self._tickets[previous]
                 newer = self._tickets[index]
-                if older is not None and newer is not None and older.expires_at > newer.expires_at:
-                    self._tickets[index] = None
-                else:
-                    self._tickets[previous] = None
-                    seen[key] = index
+                if older is not None and newer is not None:
+                    if (older.expires_at, older.issued_seq) >= (
+                        newer.expires_at,
+                        newer.issued_seq,
+                    ):
+                        self._tickets[index] = None
+                    else:
+                        self._tickets[previous] = None
+                        seen[key] = index
             else:
                 seen[key] = index
         empty_index = next(

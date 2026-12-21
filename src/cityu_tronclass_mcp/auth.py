@@ -88,7 +88,7 @@ _ACCOUNT_GENERIC_ID_CONTAINERS = frozenset(
         "customers",
     }
 )
-_PLACEHOLDER_IDENTIFIERS = frozenset({"none", "null"})
+_PLACEHOLDER_IDENTIFIERS = frozenset({"none", "null", "undefined"})
 _USER_PROFILE_EVIDENCE_KEYS = frozenset(
     {
         "id",
@@ -162,7 +162,9 @@ _ERROR_STATUS_VALUES = frozenset(
         "error",
         "fail",
         "failed",
+        "failure",
         "unauthorized",
+        "unauthorised",
         "forbidden",
         "not_authenticated",
         "notauthenticated",
@@ -172,7 +174,35 @@ _ERROR_STATUS_VALUES = frozenset(
         "expired",
         "session_expired",
         "token_expired",
+        "not_found",
+        "notfound",
+        "timeout",
+        "unavailable",
     }
+)
+_SUCCESS_STATUS_VALUES = frozenset(
+    {"ok", "success", "succeeded", "true", "yes", "active", "authenticated", "authorized"}
+)
+_ERROR_STATUS_TOKENS = (
+    "error",
+    "fail",
+    "unauthor",
+    "forbidden",
+    "denied",
+    "invalid",
+    "expired",
+    "unauthentic",
+    "not authenticated",
+    "not_authenticated",
+    "not authoriz",
+    "not_authoriz",
+    "not logged",
+    "login_required",
+    "login required",
+    "not_found",
+    "notfound",
+    "unavailable",
+    "timeout",
 )
 
 
@@ -191,6 +221,8 @@ def _clean_account_identifier(value: object) -> str:
 
 def _extract_account_identifier(payload: object) -> str:
     """Extract a stable student/account identifier from TronClass profile payloads."""
+    if not isinstance(payload, dict) or _payload_indicates_error(payload):
+        return ""
     found: dict[str, list[str]] = {}
 
     def _collect(node: object, depth: int, generic_allowed: bool) -> None:
@@ -208,12 +240,18 @@ def _extract_account_identifier(payload: object) -> str:
                     text = _clean_account_identifier(value) if generic_allowed_value else ""
                     if text:
                         found.setdefault(normalized, []).append(text)
-                if isinstance(value, dict) and normalized in _PROFILE_CONTAINER_KEYS:
+                if normalized in _PROFILE_CONTAINER_KEYS and isinstance(
+                    value, (dict, list)
+                ):
                     _collect(
                         value,
                         depth + 1,
                         normalized in _ACCOUNT_GENERIC_ID_CONTAINERS,
                     )
+        elif isinstance(node, list):
+            for item in node[:100]:
+                if isinstance(item, (dict, list)):
+                    _collect(item, depth + 1, generic_allowed)
 
     _collect(payload, 0, False)
     for candidate in _ACCOUNT_ID_KEYS:
@@ -231,7 +269,15 @@ def _error_field_is_populated(value: Any) -> bool:
     if isinstance(value, (int, float)):
         return value != 0
     if isinstance(value, str):
-        return value.strip().lower() not in {"", "0", "false", "no", "none", "null"}
+        return value.strip().lower() not in {
+            "",
+            "0",
+            "false",
+            "no",
+            "none",
+            "null",
+            "undefined",
+        }
     if isinstance(value, (list, tuple, set, dict)):
         return len(value) > 0
     return bool(value)
@@ -244,15 +290,42 @@ def _status_code_indicates_error(value: Any) -> bool:
         text = value.strip()
         if not text:
             return False
+        if text.lower() in _SUCCESS_STATUS_VALUES:
+            return False
         if text.isdigit():
             return not (200 <= int(text) <= 299)
+        # Unknown non-empty status labels are treated conservatively as errors;
+        # only explicit success words are accepted.
         return True
     if isinstance(value, (int, float)):
         return not (200 <= value <= 299)
     return True
 
 
-def _payload_indicates_error(payload: dict[str, Any]) -> bool:
+def _status_text_indicates_error(value: str) -> bool:
+    text = " ".join(value.strip().lower().split())
+    if not text or text in _SUCCESS_STATUS_VALUES:
+        return False
+    if text in _ERROR_STATUS_VALUES:
+        return True
+    return any(token in text for token in _ERROR_STATUS_TOKENS)
+
+
+def _numeric_status_indicates_error(value: int | float) -> bool:
+    # 0 and 1 are common success sentinels in envelope APIs; 2xx is success.
+    if value in (0, 1):
+        return False
+    return value < 0 or value >= 300
+
+
+def _payload_indicates_error(
+    payload: dict[str, Any],
+    depth: int = 0,
+    *,
+    identity_context: bool = False,
+) -> bool:
+    if depth > 5 or not isinstance(payload, dict):
+        return False
     normalized = {
         _explicit_normalize_key(str(key)): value for key, value in payload.items()
     }
@@ -274,24 +347,54 @@ def _payload_indicates_error(payload: dict[str, Any]) -> bool:
             return True
     if "status" in normalized:
         value = normalized["status"]
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 400:
+        if isinstance(value, bool):
+            if value is False:
+                return True
+        elif isinstance(value, (int, float)) and _numeric_status_indicates_error(value):
             return True
         if isinstance(value, str):
             text = value.strip().lower()
-            if text in _ERROR_STATUS_VALUES:
-                return True
-            if text.isdigit() and int(text) >= 400:
+            if text.isdigit():
+                if _numeric_status_indicates_error(int(text)):
+                    return True
+            elif _status_text_indicates_error(text):
                 return True
     if "code" in normalized:
         value = normalized["code"]
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 400:
-            return True
+        if not identity_context:
+            if isinstance(value, bool):
+                if value is True:
+                    return True
+            elif isinstance(value, (int, float)) and value != 0 and not (200 <= value <= 299):
+                return True
         if isinstance(value, str):
             text = value.strip().lower()
-            if text in _ERROR_STATUS_VALUES:
+            if not text:
+                pass
+            elif text.isdigit():
+                if not identity_context:
+                    number = int(text)
+                    if number != 0 and not (200 <= number <= 299):
+                        return True
+            elif _status_text_indicates_error(text):
                 return True
-            if text.isdigit() and int(text) >= 400:
-                return True
+    for key in _USER_PROFILE_WRAPPER_KEYS | {
+        "response",
+        "payload",
+        "body",
+    }:
+        value = normalized.get(key)
+        child_identity_context = identity_context or key in _ACCOUNT_GENERIC_ID_CONTAINERS
+        if isinstance(value, dict) and _payload_indicates_error(
+            value, depth + 1, identity_context=child_identity_context
+        ):
+            return True
+        if isinstance(value, list):
+            for item in value[:50]:
+                if isinstance(item, dict) and _payload_indicates_error(
+                    item, depth + 1, identity_context=child_identity_context
+                ):
+                    return True
     return False
 
 
@@ -684,8 +787,14 @@ class KeycloakCasAuth:
                 raw_account = _extract_account_identifier(profile)
                 account_hint = mask_account(raw_account)
                 extracted = _extract_cookies_from_client(client)
-                if extracted:
-                    cookies = extracted
+                if not extracted:
+                    # Verification-time Set-Cookie deletions/expiry left no usable
+                    # cookie; never resurrect the pre-verification header cookies.
+                    raise AppError(
+                        "auth_no_cookies",
+                        "登入完成但未取得可用的 TronClass 會話 Cookie。",
+                    )
+                cookies = extracted
 
         lineage_id = new_login_lineage_id()
         return SessionRecord(

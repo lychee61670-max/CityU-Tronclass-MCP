@@ -498,13 +498,13 @@ def _clean_account_identifier(value: Any) -> str:
     if value is None or isinstance(value, (bool, dict, list, tuple, set)):
         return ""
     text = str(value).strip()
-    if not text or text.lower() in {"none", "null"}:
+    if not text or text.lower() in {"none", "null", "undefined"}:
         return ""
     return text
 
 
 def _account_identifier_from_user_payload(payload: Any) -> str:
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or _payload_indicates_error(payload):
         return ""
     preferred_keys = (
         "userno",
@@ -541,8 +541,13 @@ def _account_identifier_from_user_payload(payload: Any) -> str:
                 text = _clean_account_identifier(value)
                 if text:
                     found.setdefault(normalized, []).append(text)
-            if isinstance(value, dict) and normalized in container_keys:
-                _collect(value, depth + 1)
+            if normalized in container_keys:
+                if isinstance(value, dict):
+                    _collect(value, depth + 1)
+                elif isinstance(value, list):
+                    for item in value[:100]:
+                        if isinstance(item, dict):
+                            _collect(item, depth + 1)
 
     _collect(payload, 0)
     for key in preferred_keys:
@@ -599,7 +604,11 @@ def _verify_and_find_timetable_url(
                 if idx.status_code == 200:
                     m = LOAD_APPS_UID_RE.search(idx.text)
                     if m:
-                        uid = m.group(1).strip()
+                        uid = _clean_account_identifier(m.group(1))
+                        if uid and (
+                            len(uid) > 128 or any(ch.isspace() for ch in uid)
+                        ):
+                            uid = ""
             except Exception:
                 uid = ""
             if not uid:

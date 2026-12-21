@@ -749,9 +749,12 @@ _NON_HTML_TEXT_CONTENT_TYPES = frozenset(
         "application/toml",
     }
 )
-_LOGIN_WORD_RE = re.compile(r"(?:log\s*in|login|sign\s*in|signin|登入|登录)")
+_LOGIN_WORD_RE = re.compile(r"(?<![a-z])(?:log[\s-]*in|login|sign[\s-]*in|signin|登入|登录)(?![a-z])")
 _LOGIN_PROMPT_RE = re.compile(
-    r"(?:please\s+(?:log\s*in|login|sign\s*in)|"
+    r"(?:please\s+(?:log\s*in|login|sign\s*in)"
+    r"(?!\s+(?:is|are|was|were|has|have|had|does|do|did|can|could|may|might|"
+    r"will|would|shall|should|forms?|pages?|flows?|examples?|concepts?|tutorials?|"
+    r"security|authentication)\b)|"
     r"(?:log\s*in|login|sign\s*in)\s+to\s+continue|"
     r"(?:login|sign[\s-]?in)\s+required|authentication\s+required|"
     r"session\s+(?:has\s+)?(?:expired|timed?\s*out)|"
@@ -955,6 +958,7 @@ def stream_download_verified(
                     if 300 <= resp.status_code < 400:
                         part_path.unlink(missing_ok=True)
                         location = resp.headers.get("location", "")
+                        location = location.strip() if isinstance(location, str) else location
                         if not location:
                             raise AppError(fetch_error_code, "下載重導向缺少目標位址。")
                         current_url = urljoin(current_url, location)
@@ -1463,6 +1467,7 @@ class TronClassHttpClient:
                         )
                         return response
                     location = response.headers.get("location", "")
+                    location = location.strip() if isinstance(location, str) else location
                     if not location:
                         persist_cookie_jar_updates(
                             self.vault, record, client.cookies.jar, sent_keys=sent_keys

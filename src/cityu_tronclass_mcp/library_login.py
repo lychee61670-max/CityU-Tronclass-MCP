@@ -128,7 +128,62 @@ _PRIMO_GENERIC_IDENTITY_CONTAINERS = frozenset(
         "customers",
     }
 )
-_PLACEHOLDER_IDENTIFIERS = frozenset({"none", "null"})
+_PLACEHOLDER_IDENTIFIERS = frozenset({"none", "null", "undefined"})
+_PRIMO_ERROR_STATUS_VALUES = frozenset(
+    {
+        "error",
+        "fail",
+        "failed",
+        "failure",
+        "unauthorized",
+        "unauthorised",
+        "forbidden",
+        "not_authenticated",
+        "notauthenticated",
+        "unauthenticated",
+        "invalid",
+        "denied",
+        "expired",
+        "session_expired",
+        "token_expired",
+        "not_found",
+        "notfound",
+    }
+)
+_PRIMO_SUCCESS_STATUS_VALUES = frozenset(
+    {"ok", "success", "succeeded", "true", "active", "authenticated", "0", "1", "200"}
+)
+_PRIMO_PAYLOAD_WRAPPER_KEYS = (
+    "data",
+    "result",
+    "response",
+    "payload",
+    "body",
+    "user",
+    "users",
+    "profile",
+    "profiles",
+    "account",
+    "accounts",
+    "patron",
+    "patrons",
+    "patroninfo",
+    "student",
+    "students",
+    "studentinfo",
+    "reader",
+    "readers",
+    "borrower",
+    "borrowers",
+    "personalsettings",
+    "personalinfo",
+    "userinfo",
+    "identity",
+    "member",
+    "members",
+    "customer",
+    "customers",
+)
 _PRIMO_IDENTITY_CACHE: dict[tuple[tuple[str, str, str, str], ...], str] = {}
 _PRIMO_IDENTITY_LOCK = threading.Lock()
 
@@ -150,8 +205,135 @@ def _looks_like_student_identifier(value: str) -> bool:
     return any(ch.isalpha() for ch in value) and any(ch.isdigit() for ch in value)
 
 
+def _primo_status_text_indicates_error(value: str) -> bool:
+    text = value.strip().lower()
+    if not text or text in _PRIMO_SUCCESS_STATUS_VALUES:
+        return False
+    if text in _PRIMO_ERROR_STATUS_VALUES:
+        return True
+    if text.isdigit():
+        number = int(text)
+        return number != 0 and not (200 <= number <= 299)
+    return any(
+        token in text
+        for token in (
+            "error",
+            "fail",
+            "unauthor",
+            "forbidden",
+            "denied",
+            "invalid",
+            "expired",
+            "unauthentic",
+            "not authenticated",
+            "not_authenticated",
+            "not authoriz",
+            "not_authoriz",
+            "not logged",
+            "login_required",
+            "login required",
+        )
+    )
+
+
+def _primo_payload_indicates_error(
+    payload: object,
+    depth: int = 0,
+    *,
+    identity_context: bool = False,
+) -> bool:
+    if depth > 5 or not isinstance(payload, dict):
+        return False
+    normalized = {
+        _normalized_identity_key(str(key)): value for key, value in payload.items()
+    }
+    for key in ("error", "errors", "errorcode", "errcode", "errormessage", "errormsg"):
+        if key in normalized and _primo_errors_present(normalized[key]):
+            return True
+    for key in ("ok", "success"):
+        if key not in normalized:
+            continue
+        value = normalized[key]
+        if value is False:
+            return True
+        if isinstance(value, str) and value.strip().lower() in {"false", "0", "no"}:
+            return True
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
+            return True
+    status = normalized.get("status")
+    if isinstance(status, str):
+        if _primo_status_text_indicates_error(status):
+            return True
+    elif (
+        isinstance(status, (int, float))
+        and not isinstance(status, bool)
+        and status != 0
+        and not (200 <= status <= 299)
+    ):
+        return True
+    for key in ("statuscode", "httpstatus", "httpcode"):
+        if key not in normalized:
+            continue
+        value = normalized[key]
+        if value is None or value is False:
+            continue
+        if isinstance(value, bool):
+            return True
+        if isinstance(value, (int, float)):
+            if not (200 <= value <= 299):
+                return True
+            continue
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                continue
+            if text.isdigit():
+                if not (200 <= int(text) <= 299):
+                    return True
+            elif _primo_status_text_indicates_error(text):
+                return True
+            elif text.lower() in {"ok", "success"}:
+                continue
+            else:
+                return True
+    code = normalized.get("code")
+    if code is not None and code is not False:
+        if isinstance(code, bool):
+            if code:
+                return True
+        elif isinstance(code, (int, float)):
+            if not identity_context and code != 0 and not (200 <= code <= 299):
+                return True
+        elif isinstance(code, str):
+            text = code.strip()
+            if text:
+                if text.isdigit():
+                    if not identity_context:
+                        number = int(text)
+                        if number != 0 and not (200 <= number <= 299):
+                            return True
+                elif _primo_status_text_indicates_error(text):
+                    return True
+    for key in _PRIMO_PAYLOAD_WRAPPER_KEYS:
+        value = normalized.get(key)
+        child_identity_context = identity_context or key in _PRIMO_GENERIC_IDENTITY_CONTAINERS
+        if isinstance(value, dict) and _primo_payload_indicates_error(
+            value, depth + 1, identity_context=child_identity_context
+        ):
+            return True
+        if isinstance(value, list):
+            for item in value[:50]:
+                if isinstance(item, dict) and _primo_payload_indicates_error(
+                    item, depth + 1, identity_context=child_identity_context
+                ):
+                    return True
+    return False
+
+
 def _extract_primo_reader_id(payload: object) -> str:
     """Extract a Primo VE reader/patron identifier from nested API payloads conservatively."""
+    if _primo_payload_indicates_error(payload):
+        return ""
     found: dict[str, list[str]] = {}
 
     def _collect(node: object, depth: int, generic_allowed: bool) -> None:
@@ -178,21 +360,22 @@ def _extract_primo_reader_id(payload: object) -> str:
                     _collect(item, depth + 1, generic_allowed)
 
     _collect(payload, 0, False)
-    ordered_values: list[list[str]] = []
     for candidate in _PRIMO_IDENTITY_KEYS:
         valid_values = [
             value
             for value in found.get(candidate, [])
             if len(value) <= 128 and not any(ch.isspace() for ch in value)
         ]
-        if valid_values:
-            ordered_values.append(valid_values)
-    for values in ordered_values:
-        for value in values:
+        if not valid_values:
+            continue
+        # Identity key priority is authoritative; only within the first
+        # populated key do we prefer a letter+digit student-like value over an
+        # internal numeric id. This stops a lower-priority generic field (or a
+        # nested language/institution code) from pre-empting a real patron id.
+        for value in valid_values:
             if _looks_like_student_identifier(value):
                 return value
-    if ordered_values:
-        return ordered_values[0][0]
+        return valid_values[0]
     return ""
 
 
@@ -273,14 +456,7 @@ def _fetch_primo_reader_id(
         payload = resp.json()
     except (ValueError, json.JSONDecodeError):
         return ""
-    if not isinstance(payload, dict):
-        return ""
-    status_value = ""
-    for key, value in payload.items():
-        if _normalized_identity_key(str(key)) == "status":
-            status_value = str(value or "").strip().lower()
-            break
-    if status_value in {"failed", "error", "fail"}:
+    if not isinstance(payload, dict) or _primo_payload_indicates_error(payload):
         return ""
     return _extract_primo_reader_id(payload)
 
@@ -542,6 +718,8 @@ def _verify_primo_cookies(cookies: list[StoredCookie]) -> bool:
                 _normalized_identity_key(str(key)): value
                 for key, value in payload.items()
             }
+            if _primo_payload_indicates_error(payload):
+                return False
             status_value = normalized_payload.get("status")
             if str(status_value or "").strip().lower() in {"failed", "error", "fail"}:
                 return False

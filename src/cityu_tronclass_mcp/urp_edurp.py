@@ -86,6 +86,12 @@ class UrpEdurpMixin(UrpBaseClient):
 
     def _iter_edurp_campus_app_urls(self) -> list[str]:
         """Enumerate raw Application Center URLs when the TronClass client exposes them."""
+
+        def _dict_items(value: Any) -> list[dict[str, Any]]:
+            if not isinstance(value, list):
+                return []
+            return [item for item in value if isinstance(item, dict)]
+
         tc = self._get_tronclass()
         fetcher = getattr(tc, "_fetch_raw_permissions", None)
         if not callable(fetcher):
@@ -95,19 +101,20 @@ class UrpEdurpMixin(UrpBaseClient):
         except Exception:
             return []
         if isinstance(data, list):
-            raw_groups = data
+            raw_groups = _dict_items(data)
         elif isinstance(data, dict):
-            raw_groups = []
+            raw_groups: list[dict[str, Any]] = []
             for key in ("application_groups", "groups"):
-                candidate = data.get(key)
-                if isinstance(candidate, list) and candidate:
+                candidate = _dict_items(data.get(key))
+                if candidate:
                     raw_groups = candidate
                     break
             if not raw_groups:
-                raw_groups = next(
-                    (v for v in data.values() if isinstance(v, list) and v),
-                    [],
-                )
+                for value in data.values():
+                    candidate = _dict_items(value)
+                    if candidate:
+                        raw_groups = candidate
+                        break
         else:
             raw_groups = []
         priority_keywords = (
@@ -128,18 +135,19 @@ class UrpEdurpMixin(UrpBaseClient):
         scored: list[tuple[int, str]] = []
         seen: set[str] = set()
         for grp in raw_groups:
-            if not isinstance(grp, dict):
-                continue
-            raw_apps = []
+            raw_apps: list[dict[str, Any]] = []
             for key in ("applications", "apps"):
-                candidate = grp.get(key)
-                if isinstance(candidate, list) and candidate:
+                candidate = _dict_items(grp.get(key))
+                if candidate:
                     raw_apps = candidate
                     break
             for item in raw_apps:
-                if not isinstance(item, dict):
-                    continue
-                raw_url = str(item.get("url") or item.get("href") or "").strip()
+                raw_url = ""
+                for key in ("url", "href"):
+                    candidate_url = item.get(key)
+                    if isinstance(candidate_url, str) and candidate_url.strip():
+                        raw_url = candidate_url.strip()
+                        break
                 if not raw_url or raw_url in seen:
                     continue
                 labels = " ".join(
@@ -499,28 +507,37 @@ class UrpEdurpMixin(UrpBaseClient):
         wanted: str,
         preferred_type: str,
     ) -> dict[str, Any] | None:
-        normalized: list[tuple[dict[str, Any], str]] = []
+        def _normalize(value: Any) -> str:
+            return " ".join(str(value or "").split()).casefold()
+
+        wanted_fold = _normalize(wanted)
+        if not wanted_fold:
+            return None
+        preferred_fold = _normalize(preferred_type)
+        normalized: list[tuple[dict[str, Any], str, str]] = []
         for category in categories:
-            label = str(category.get("label") or "").strip()
+            if not isinstance(category, dict):
+                continue
+            label = " ".join(str(category.get("label") or "").split())
             search_id = str(category.get("search_id") or "").strip()
             search_key = str(category.get("search_key") or "").strip()
             if not label or not search_id or not search_key:
                 continue
-            normalized.append((category, label.casefold()))
+            search_type = _normalize(category.get("search_type"))
+            normalized.append((category, label.casefold(), search_type))
         if not normalized:
             return None
-        wanted_fold = wanted.casefold()
         preferred = [
-            item for item in normalized if str(item[0].get("search_type") or "").strip() == preferred_type
+            item for item in normalized if preferred_fold and item[2] == preferred_fold
         ]
         for pool in (preferred, normalized):
             if not pool:
                 continue
-            matches = [category for category, label in pool if label == wanted_fold]
+            matches = [category for category, label, _ in pool if label == wanted_fold]
             if not matches:
-                matches = [category for category, label in pool if wanted_fold in label]
+                matches = [category for category, label, _ in pool if wanted_fold in label]
             if not matches:
-                matches = [category for category, label in pool if label in wanted_fold]
+                matches = [category for category, label, _ in pool if label in wanted_fold]
             if matches:
                 return matches[0]
         return None
@@ -606,27 +623,30 @@ class UrpEdurpMixin(UrpBaseClient):
                         f"找不到論文庫分類：{wanted}",
                         hint="請先呼叫 list_thesis_categories 查看可用學院與學科名稱。",
                     )
+                matched_label = " ".join(str(target.get("label") or "").split())
+                matched_search_id = str(target.get("search_id") or "").strip()
+                matched_search_key = str(target.get("search_key") or "").strip()
+                actual_type = str(target.get("search_type") or "").strip()
                 resp = self._follow_urp_url(
                     client,
                     f"{THESIS_BASE_URL}/SearchResult?"
                     + urlencode(
                         {
-                            "searchId": target["search_id"],
-                            "searchKey": target["search_key"],
-                            "searchType": target["search_type"],
+                            "searchId": matched_search_id,
+                            "searchKey": matched_search_key,
+                            "searchType": actual_type,
                             "x2z": x2z,
                         }
                     ),
                 )
-                actual_type = str(target.get("search_type") or "").strip()
                 filter_echo: dict[str, Any] = {
-                    ("subject" if subject_value else "faculty"): target["label"],
+                    ("subject" if subject_value else "faculty"): matched_label,
                     "search_type": actual_type,
                     "matched_category": {
-                        "label": target["label"],
+                        "label": matched_label,
                         "count": target.get("count"),
-                        "search_id": target["search_id"],
-                        "search_key": target["search_key"],
+                        "search_id": matched_search_id,
+                        "search_key": matched_search_key,
                         "search_type": actual_type,
                     },
                 }

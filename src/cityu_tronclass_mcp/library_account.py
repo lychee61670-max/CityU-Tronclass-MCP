@@ -125,10 +125,57 @@ _RAW_PRIMO_SAFE_KEYS = (
 PRIMO_SAFE_KEYS = frozenset(normalize_key_name(key) for key in _RAW_PRIMO_SAFE_KEYS)
 PRIMO_SAFE_COLLAPSED = frozenset(key.replace("_", "") for key in PRIMO_SAFE_KEYS)
 PRIMO_DROP_NORMALIZED = frozenset(normalize_key_name(key) for key in PRIMO_DROP_KEYS)
+# Bibliographic contributor fields safe to preserve in Primo account records.
+# Exemption stays scoped outside personal-owner contexts inside privacy scrubbing.
 _PRIMO_EXEMPT_KEYS = frozenset({"author"})
 _PRIMO_COLLECTION_META_KEYS = frozenset(
     normalize_key_name(key).replace("_", "")
     for key in ("showMore", "hasMore", "historicLoans", "timezone", "hasAlerts", "count", "total")
+)
+_PRIMO_SINGLE_RECORD_KEYS = frozenset(
+    normalize_key_name(key).replace("_", "")
+    for key in (
+        "id",
+        "loanId",
+        "requestId",
+        "fineId",
+        "recordId",
+        "mmsId",
+        "title",
+        "titleShort",
+        "author",
+        "dueDate",
+        "dueTime",
+        "loanDate",
+        "returnDate",
+        "requestDate",
+        "expiryDate",
+        "fineDate",
+        "fineSum",
+        "fineType",
+        "amount",
+        "sum",
+        "currency",
+        "status",
+        "location",
+        "library",
+        "libraryName",
+        "callNumber",
+        "renew",
+        "renewed",
+        "canRenew",
+        "holdStatus",
+        "pickupLocation",
+        "placeInQueue",
+        "queuePosition",
+        "description",
+        "blockMessage",
+        "blocksMessages",
+        "message",
+        "itemCategory",
+        "item",
+        "details",
+    )
 )
 _PRIMO_AUTH_ERROR_CODES = frozenset({"401", "403", "0002", "0003", "0004"})
 _PRIMO_AUTH_MESSAGE_TOKENS = (
@@ -208,10 +255,15 @@ def _sanitize_record(value: Any, *, depth: int = 0) -> Any:
             if normalized not in PRIMO_SAFE_KEYS and normalized.replace("_", "") not in PRIMO_SAFE_COLLAPSED:
                 continue
             cleaned[key_str] = _sanitize_record(item, depth=depth + 1)
-        return scrub_sensitive_fields(cleaned, exempt_keys=_PRIMO_EXEMPT_KEYS)
+        return _scrub_primo_fields(cleaned)
     if isinstance(value, str):
-        return scrub_sensitive_fields(value, exempt_keys=_PRIMO_EXEMPT_KEYS)
+        return _scrub_primo_fields(value)
     return value
+
+
+def _scrub_primo_fields(value: Any) -> Any:
+    """Apply generic privacy scrubbing while preserving safe Primo bibliographic fields."""
+    return scrub_sensitive_fields(value, exempt_keys=_PRIMO_EXEMPT_KEYS)
 
 
 def _primo_truthy(value: Any) -> bool:
@@ -394,7 +446,11 @@ def _extract_items(data: Any, candidate_keys: tuple[str, ...], *, depth: int = 0
                 normalize_key_name(str(nested_key)).replace("_", "") in _PRIMO_COLLECTION_META_KEYS
                 for nested_key in value
             )
-            if value and not only_collection_metadata:
+            has_business_field = any(
+                normalize_key_name(str(nested_key)).replace("_", "") in _PRIMO_SINGLE_RECORD_KEYS
+                for nested_key in value
+            )
+            if value and not only_collection_metadata and has_business_field:
                 # Primo may return a single object where its list endpoint otherwise
                 # returns an array (for example {"loans": {"loan": {...}}}).
                 return [value]
@@ -405,7 +461,7 @@ def _format_loan(item: Any) -> dict[str, Any]:
     if not isinstance(item, dict):
         return {}
     sanitized = _sanitize_record(item)
-    if not isinstance(sanitized, dict):
+    if not isinstance(sanitized, dict) or not sanitized:
         return {}
     loan_id = _pick_first(sanitized, "id", "loanId", "loan_id", "loanid")
     title = _pick_first(sanitized, "title", "titleShort", "title_short", "titleshort")
@@ -666,7 +722,10 @@ class LibraryAccountClient:
         if not found_showmore and isinstance(loans_node, dict):
             found_showmore, showmore = _lookup_ci(loans_node, "hasMore")
         if not found_showmore and isinstance(data, dict) and data is not loans_node:
-            found_showmore, showmore = _lookup_ci(data, "showMore")
+            for meta_key in ("showMore", "hasMore"):
+                found_showmore, showmore = _lookup_ci(data, meta_key)
+                if found_showmore:
+                    break
         if isinstance(showmore, list):
             has_more = bool(showmore) and _primo_truthy(showmore[0])
         else:

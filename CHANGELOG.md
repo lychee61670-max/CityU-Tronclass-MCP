@@ -4,6 +4,15 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.9.4] - 2026-12-21
+
+### Issue #13 post-release audit hardening
+- **Identity & error envelopes**: Restored fail-closed handling for non-2xx numeric/string `code` values (including `600`, `1001`, `10001`) and unknown `statusCode` labels such as `"maintenance"` while still allowing identity codes inside user/profile containers (`P0-01`); added `"undefined"` to placeholder identifiers, scoped Primo identity selection by key priority, and rejected nested Primo/auth/browser error payloads before extracting account IDs; verified browser semester payloads reject error envelopes and HTML login pages.
+- **Cookies & privacy**: Prevented `import_cookie_header` from reviving old cookies when the verification response deletes or expires every cookie (`P1-05`); kept library `author` exemptions scoped outside personal contexts (`P1-01`, `P1-03`); required single-object Primo records to contain a real business field so empty metadata objects no longer produce blank loans (`P2-26`).
+- **URP & booking reliability**: Hardened single-row horizontal/vertical table classification, stripped hidden/script nodes from workflow, tuition and study-map HTML, handled disabled tuition options and dynamic query buttons, tolerated hidden/empty validation nodes in booking responses, and ignored zero-valued success codes in survey error envelopes (`P1-02`, `P1-15`, `P1-16`, `P2-22`, `P2-28`).
+- **Downloads, ICS & transport**: Allowed trusted root/ancestor symlinks on macOS while still rejecting root-internal symlink targets and TOCTOU races (`P1-09`); tightened login-page text matching with word boundaries (`P1-12`); rejected blank `Location` headers and AJAX 401/403 redirects as login-page evidence (`P2-08`, `P2-25`); kept newest download tickets when expiry timestamps tie (`P2-17`).
+- **CLI, browser & parsers**: Required an explicitly declared `on_before_submit` hook before deferring confirmation-token consumption (`P2-01`); normalized bracketed/whitespace loopback hosts (`P2-03`, `P2-04`); scrubbed escaped-JSON debug secrets and wrapped client config encoding errors (`P2-06`); hardened TronClass `globalData` parsing against regex literals, case-normalized attendance status grouping, and fixed SemVer prerelease ordering (`P2-14`, `P2-16`, `P2-18`).
+
 ## [0.9.3] - 2026-12-21
 
 ### Security, Reliability & Correctness (Issue #13 audit, 51 findings)

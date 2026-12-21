@@ -34,16 +34,16 @@ SEMVER_RE = re.compile(
     r"(?:\+[0-9A-Za-z.-]+)?\Z",
     re.IGNORECASE,
 )
-_PRERELEASE_LABEL_RANK = {
-    "dev": 0,
-    "a": 1,
-    "alpha": 1,
-    "b": 2,
-    "beta": 2,
-    "c": 3,
-    "rc": 3,
-    "pre": 3,
-    "preview": 3,
+_PRERELEASE_LABEL_KEY = {
+    "dev": "!dev",
+    "a": "alpha",
+    "alpha": "alpha",
+    "b": "beta",
+    "beta": "beta",
+    "c": "rc",
+    "rc": "rc",
+    "pre": "rc",
+    "preview": "rc",
 }
 
 
@@ -59,10 +59,10 @@ def _prerelease_identifier_key(token: str) -> tuple[int, int | str]:
     """Normalize numeric, recognized, and arbitrary SemVer prerelease identifiers."""
     if token.isdigit():
         return (0, int(token))
-    rank = _PRERELEASE_LABEL_RANK.get(token.lower())
-    if rank is not None:
-        return (1, rank)
-    return (2, token)
+    label_key = _PRERELEASE_LABEL_KEY.get(token.lower())
+    if label_key is not None:
+        return (1, label_key)
+    return (1, token)
 
 
 def _semver_sort_key(version: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:

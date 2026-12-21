@@ -329,17 +329,77 @@ def _find_tuition_table(soup: BeautifulSoup, token: str) -> Any:
     return None
 
 
+_TUITION_QUERY_BUTTON_FALLBACK = "ctl00$ContentPlaceHolder1$btnQry"
+_TUITION_POSTBACK_RE = re.compile(r"__doPostBack\(\s*['\"]([^'\"]*btnqry[^'\"]*)['\"]", re.IGNORECASE)
+_TUITION_QUERY_LABELS = frozenset({"查詢", "查询", "查詢帳單", "查询账单"})
+
+
+def _tuition_option_disabled(option: Any) -> bool:
+    if option.has_attr("disabled"):
+        return True
+    optgroup = option.find_parent("optgroup")
+    return optgroup is not None and optgroup.has_attr("disabled")
+
+
 def _selected_tuition_option(select: Any) -> Any:
     if select is None:
         return None
     options = select.find_all("option")
     for option in options:
-        if option.has_attr("selected") and not option.has_attr("disabled"):
+        if option.has_attr("selected") and not _tuition_option_disabled(option):
             return option
     for option in options:
-        if not option.has_attr("disabled"):
+        if not _tuition_option_disabled(option):
             return option
     return None
+
+
+def _tuition_query_submission(soup: BeautifulSoup) -> dict[str, str]:
+    """Find the current query button/postback target instead of assuming a fixed control prefix."""
+    scope: Any = soup
+    for token in ("ddlyear", "ddlseme"):
+        select = _find_tuition_select(soup, token)
+        if select is not None:
+            form = select.find_parent("form")
+            scope = form if form is not None else soup
+            break
+    for field in scope.find_all(["input", "button"]):
+        name = str(field.get("name") or "").strip()
+        if not name:
+            continue
+        if field.name == "input":
+            input_type = str(field.get("type") or "text").strip().lower()
+            if input_type in {"hidden", "file"}:
+                continue
+        hay = f"{name} {field.get('id') or ''}".lower()
+        if "btnqry" not in hay:
+            continue
+        if field.name == "input":
+            value = str(field.get("value") or "").strip()
+        else:
+            value = " ".join(field.get_text(" ", strip=True).split())
+        return {name: value or "查詢"}
+    for link in scope.find_all("a", href=True):
+        match = _TUITION_POSTBACK_RE.search(str(link.get("href") or ""))
+        if match is not None:
+            return {"__EVENTTARGET": match.group(1), "__EVENTARGUMENT": ""}
+    for field in scope.find_all(["input", "button"]):
+        name = str(field.get("name") or "").strip()
+        if not name:
+            continue
+        if field.name == "input":
+            input_type = str(field.get("type") or "text").strip().lower()
+            if input_type not in {"submit", "button", "image"}:
+                continue
+            label = str(field.get("value") or field.get("alt") or "").strip()
+        else:
+            button_type = str(field.get("type") or "submit").strip().lower()
+            if button_type not in {"submit", "button"}:
+                continue
+            label = " ".join(field.get_text(" ", strip=True).split())
+        if label in _TUITION_QUERY_LABELS:
+            return {name: label}
+    return {_TUITION_QUERY_BUTTON_FALLBACK: "查詢"}
 
 
 def _ensure_tuition_page_structure(soup: BeautifulSoup) -> None:
@@ -369,8 +429,8 @@ def _parse_tuition_bills_soup(soup: BeautifulSoup) -> dict[str, Any]:
     bills: list[dict[str, str]] = []
     bill_tbl = _find_tuition_table(soup, "gvwbillitemlist")
     if bill_tbl is not None:
-        for tr in bill_tbl.find_all("tr")[1:]:
-            cells = [" ".join(c.get_text(" ", strip=True).split()) for c in tr.find_all(["th", "td"])]
+        for tr in _table_direct_rows(bill_tbl)[1:]:
+            cells = [_cell_text_without_nested_tables(c) for c in tr.find_all(["th", "td"], recursive=False)]
             if len(cells) >= 6:
                 bills.append(
                     {
@@ -386,8 +446,8 @@ def _parse_tuition_bills_soup(soup: BeautifulSoup) -> dict[str, Any]:
     uploads: list[dict[str, str]] = []
     file_tbl = _find_tuition_table(soup, "gvwfilelist")
     if file_tbl is not None:
-        for tr in file_tbl.find_all("tr")[1:]:
-            cells = [" ".join(c.get_text(" ", strip=True).split()) for c in tr.find_all(["th", "td"])]
+        for tr in _table_direct_rows(file_tbl)[1:]:
+            cells = [_cell_text_without_nested_tables(c) for c in tr.find_all(["th", "td"], recursive=False)]
             if len(cells) >= 2 and any(cells[:2]):
                 uploads.append(
                     {
@@ -409,7 +469,7 @@ def _parse_tuition_bills_soup(soup: BeautifulSoup) -> dict[str, Any]:
 
 def parse_tuition_bills_html(html: str) -> dict[str, Any]:
     """Parse URP `PaymentUpload.aspx` bill items and uploaded receipt records."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
     return _parse_tuition_bills_soup(soup)
 
 
@@ -479,9 +539,10 @@ class UrpRecordsMixin(UrpBaseClient):
 
         with self._session_client() as client:
             resp = self._open_campus_app(client, ("繳費專區", "tuition"))
-            soup = BeautifulSoup(resp.text, "html.parser")
+            raw_soup = BeautifulSoup(resp.text, "html.parser")
+            soup = BeautifulSoup(strip_hidden_html(resp.text), "html.parser")
             _ensure_tuition_page_structure(soup)
-            form_data = extract_aspnet_form_state(soup)
+            form_data = extract_aspnet_form_state(raw_soup)
             year_select = _find_tuition_select(soup, "ddlyear")
             sem_select = _find_tuition_select(soup, "ddlseme")
             year_field_name = (
@@ -495,7 +556,11 @@ class UrpRecordsMixin(UrpBaseClient):
                 else "ctl00$ContentPlaceHolder1$ddlSeme"
             )
             if target_year:
-                year_options = year_select.find_all("option") if year_select is not None else []
+                year_options = (
+                    [opt for opt in year_select.find_all("option") if not _tuition_option_disabled(opt)]
+                    if year_select is not None
+                    else []
+                )
                 matched_year = ""
                 for opt in year_options:
                     value = option_value(opt)
@@ -515,8 +580,20 @@ class UrpRecordsMixin(UrpBaseClient):
                         hint="請確認可查詢的學年後再試。",
                     )
                 form_data[year_field_name] = matched_year
+            elif (
+                year_select is not None
+                and not year_select.has_attr("disabled")
+                and str(year_select.get("name") or "").strip()
+            ):
+                selected_year = _selected_tuition_option(year_select)
+                if selected_year is not None:
+                    form_data[year_field_name] = option_value(selected_year)
             if target_sem:
-                sem_options = sem_select.find_all("option") if sem_select is not None else []
+                sem_options = (
+                    [opt for opt in sem_select.find_all("option") if not _tuition_option_disabled(opt)]
+                    if sem_select is not None
+                    else []
+                )
                 matched_sem = ""
                 for opt in sem_options:
                     value = option_value(opt)
@@ -536,7 +613,15 @@ class UrpRecordsMixin(UrpBaseClient):
                         hint="請確認可查詢的學期後再試。",
                     )
                 form_data[sem_field_name] = matched_sem
-            form_data["ctl00$ContentPlaceHolder1$btnQry"] = "查詢"
+            elif (
+                sem_select is not None
+                and not sem_select.has_attr("disabled")
+                and str(sem_select.get("name") or "").strip()
+            ):
+                selected_sem = _selected_tuition_option(sem_select)
+                if selected_sem is not None:
+                    form_data[sem_field_name] = option_value(selected_sem)
+            form_data.update(_tuition_query_submission(soup))
             query_url = str(resp.url)
             self._ensure_allowed_host(query_url)
             try:
@@ -578,7 +663,7 @@ class UrpRecordsMixin(UrpBaseClient):
                     hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
                 )
 
-        post_soup = BeautifulSoup(post_resp.text, "html.parser")
+        post_soup = BeautifulSoup(strip_hidden_html(post_resp.text), "html.parser")
         _ensure_tuition_page_structure(post_soup)
         parsed = _parse_tuition_bills_soup(post_soup)
         if target_year and _normalize_year_key(parsed.get("academic_year", "")) != target_year:

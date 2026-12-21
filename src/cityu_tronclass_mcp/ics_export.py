@@ -498,12 +498,18 @@ def _reject_symlink_components(
     symlink below the matched root is still rejected.
     """
     absolute = _lexical_absolute(path)
+    parts = absolute.parts
+    if not parts:
+        return
+
+    # The final target itself must never be a symlink, even if it points back into
+    # a trusted root or resolves to the root directory.
+    if _is_symlink_checked(absolute):
+        _raise_symlink_rejected(absolute)
+
     pairs = root_pairs or []
 
     if not pairs:
-        parts = absolute.parts
-        if not parts:
-            return
         current = Path(parts[0])
         for part in parts[1:]:
             current = current / part
@@ -511,50 +517,75 @@ def _reject_symlink_components(
                 _raise_symlink_rejected(current)
         return
 
-    boundary: Path | None = None
-    for lexical_root, resolved_root in pairs:
-        for root in (lexical_root, resolved_root):
-            matches = absolute == root or absolute.is_relative_to(root)
-            if matches and (boundary is None or len(root.parts) > len(boundary.parts)):
-                boundary = root
-    if boundary is not None:
-        current = boundary
-        for part in absolute.relative_to(boundary).parts:
-            current = current / part
-            if _is_symlink_checked(current):
-                _raise_symlink_rejected(current)
-        return
-
-    # The caller supplied a path through an alias of a trusted root (for example a
-    # resolved ~/Downloads root while the user passed the symlinked home path, or
-    # /var vs /private/var). Allow symlinks only while they are ancestors of, or the
-    # root itself, and reject every symlink encountered after entering the root.
     resolved_roots: list[Path] = []
     for _, resolved_root in pairs:
         if resolved_root not in resolved_roots:
             resolved_roots.append(resolved_root)
 
-    parts = absolute.parts[1:]
+    resolved_target = _resolve_checked(absolute)
+    matched_root: Path | None = None
+    for resolved_root in resolved_roots:
+        if (
+            resolved_target == resolved_root or resolved_target.is_relative_to(resolved_root)
+        ) and (matched_root is None or len(resolved_root.parts) > len(matched_root.parts)):
+            matched_root = resolved_root
+
+    if matched_root is not None:
+        # Walk the lexical path until the deepest trusted root is reached via an
+        # ancestor alias or the root itself. This deliberately resolves common
+        # symlinked ancestors such as /tmp -> private/tmp, /var -> private/var,
+        # and ~/Downloads -> /Volumes/... even when a shorter system boundary
+        # (for example tempfile.gettempdir()) also lexically prefixes the path.
+        # Every symlink strictly below the entry point is still rejected.
+        current = Path(absolute.anchor)
+        entry_index: int | None = None
+        for index in range(1, len(parts)):
+            current = current / parts[index]
+            if _resolve_checked(current) == matched_root:
+                entry_index = index
+                break
+        if entry_index is not None:
+            current = Path(absolute.anchor)
+            for index in range(1, len(parts)):
+                current = current / parts[index]
+                if index > entry_index and _is_symlink_checked(current):
+                    _raise_symlink_rejected(current)
+            return
+        # The path reaches inside the matched root through an alias into a
+        # subdirectory rather than through the root/ancestor chain. Stay strict
+        # and reject any symlink along the path.
+        current = Path(absolute.anchor)
+        for index in range(1, len(parts)):
+            current = current / parts[index]
+            if _is_symlink_checked(current):
+                _raise_symlink_rejected(current)
+        return
+
+    # The final target is outside every trusted root (for example a traversal
+    # escaping the root, or an unconstrained default write). Allow symlinks only
+    # while they are ancestors of, or equal to a trusted root, and reject every
+    # symlink at or below the trusted root.
     current = Path(absolute.anchor)
     entered_root = False
-    for index, part in enumerate(parts):
-        current = current / part
-        is_last = index == len(parts) - 1
-        if _is_symlink_checked(current):
-            if is_last or entered_root:
-                _raise_symlink_rejected(current)
-            resolved_current = _resolve_checked(current)
-            if not any(
-                resolved_current == root or root.is_relative_to(resolved_current) for root in resolved_roots
-            ):
-                _raise_symlink_rejected(current)
-            if any(resolved_current == root for root in resolved_roots):
-                entered_root = True
+    last_index = len(parts) - 1
+    for index in range(1, len(parts)):
+        current = current / parts[index]
+        is_last = index == last_index
+        if not _is_symlink_checked(current):
+            if not entered_root:
+                resolved_current = _resolve_checked(current)
+                if resolved_current in resolved_roots:
+                    entered_root = True
             continue
-        if not entered_root:
-            resolved_current = _resolve_checked(current)
-            if any(resolved_current == root for root in resolved_roots):
-                entered_root = True
+        if is_last or entered_root:
+            _raise_symlink_rejected(current)
+        resolved_current = _resolve_checked(current)
+        if resolved_current in resolved_roots:
+            entered_root = True
+            continue
+        if any(root.is_relative_to(resolved_current) for root in resolved_roots):
+            continue
+        _raise_symlink_rejected(current)
 
 
 def _resolve_allowed_root_pairs(raw_roots: list[Path]) -> list[tuple[Path, Path]]:
