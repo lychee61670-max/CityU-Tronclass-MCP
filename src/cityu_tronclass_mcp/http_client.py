@@ -64,6 +64,25 @@ def _canonical_stored_domain(domain: str) -> str:
     return f".{host}" if _cookie_is_domain_scoped(domain) else host
 
 
+# RFC 6265 cookie-name is an HTTP token: 1*<any CHAR except CTLs or separators>.
+COOKIE_NAME_TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+
+def is_valid_cookie_name(name: str) -> bool:
+    """Return True when *name* is a non-empty RFC 6265 cookie-name token."""
+    return isinstance(name, str) and bool(COOKIE_NAME_TOKEN_RE.fullmatch(name))
+
+
+def is_valid_cookie_value(value: str) -> bool:
+    """Return True when *value* contains only visible ASCII characters (0x20-0x7E)."""
+    return isinstance(value, str) and all(0x20 <= ord(char) <= 0x7E for char in value)
+
+
+def is_valid_ascii_cookie(name: str, value: str) -> bool:
+    """Return True when *name* and *value* are valid RFC 6265 ASCII cookie data."""
+    return is_valid_cookie_name(name) and is_valid_cookie_value(value)
+
+
 class _ScopedCookieJar(CookieJar):
     """CookieJar that keeps one logical cookie per (name, host, path).
 
@@ -84,6 +103,10 @@ class _ScopedCookieJar(CookieJar):
         ]
 
     def set_cookie(self, cookie: Cookie) -> None:
+        if not is_valid_ascii_cookie(cookie.name, cookie.value):
+            # httpx encodes Cookie request headers as strict ASCII; never store
+            # a cookie that would later crash every request to this host.
+            return
         with self._cookies_lock:
             target_path = cookie.path or "/"
             for bucket_domain in self._matching_domains(self._cookies, cookie.domain):
@@ -159,18 +182,34 @@ def _lineage_matches_for_domains(
     latest: SessionRecord,
     domains: Iterable[str],
 ) -> bool:
-    """Only require lineage equality for subsystems touched by this cookie batch."""
+    """Validate a concurrent cookie merge against the affected subsystems' identities.
+
+    A non-empty lineage that matches on both sides is authoritative even when
+    ``saved_at`` or ``auth_method`` changed (for example, a concurrent re-login
+    that preserved the same library/tronclass lineage). Only subsystems missing
+    a non-empty lineage fall back to the legacy saved_at/auth_method guard.
+    """
     subsystems = {
         "library" if _is_library_cookie_domain(domain) else "tronclass"
         for domain in domains
         if domain
     }
+    requires_metadata_fallback = False
     for subsystem in subsystems:
-        if _effective_lineage_for_subsystem(record, subsystem) != _effective_lineage_for_subsystem(
-            latest, subsystem
-        ):
+        source_lineage = _effective_lineage_for_subsystem(record, subsystem)
+        latest_lineage = _effective_lineage_for_subsystem(latest, subsystem)
+        if not source_lineage or not latest_lineage:
+            requires_metadata_fallback = True
+            continue
+        if source_lineage != latest_lineage:
             return False
-    return True
+    return not (
+        requires_metadata_fallback
+        and (
+            latest.saved_at != record.saved_at
+            or latest.auth_method != record.auth_method
+        )
+    )
 
 
 class RateLimiter:
@@ -338,24 +377,24 @@ def is_logout_redirect_url(url: str) -> bool:
     return bool(_LOGOUT_PATH_RE.search(parsed.path or ""))
 
 
+_EXTERNAL_SSO_EXACT_HOSTS = frozenset({"login.microsoftonline.com", "login.live.com"})
+_EXTERNAL_SSO_SUFFIXES = (".microsoftonline.com", ".msauth.net", ".msftauth.net", ".live.com")
+
+
 def is_login_redirect_url(url: str) -> bool:
     """Return True only when a URL points to an authentication host or login endpoint."""
     parsed = urlparse(url)
     if is_logout_redirect_url(url):
         return False
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
     if (
-        host in {IDENTITY_HOST, LIBRARY_CAS_HOST, "login.microsoftonline.com"}
-        or host.endswith(".microsoftonline.com")
-        or host.endswith(".msauth.net")
+        host in {IDENTITY_HOST, LIBRARY_CAS_HOST}
+        or host in _EXTERNAL_SSO_EXACT_HOSTS
+        or host.endswith(_EXTERNAL_SSO_SUFFIXES)
     ):
         return True
     path = parsed.path.rstrip("/").lower()
     return path in LOGIN_PATH_CANDIDATES
-
-
-_EXTERNAL_SSO_EXACT_HOSTS = frozenset({"login.microsoftonline.com", "login.live.com"})
-_EXTERNAL_SSO_SUFFIXES = (".microsoftonline.com", ".msauth.net", ".msftauth.net", ".live.com")
 
 
 def is_external_sso_url(url: str) -> bool:
@@ -1178,6 +1217,8 @@ def persist_cookie_jar_updates(
             continue
         if not value:
             continue
+        if not is_valid_ascii_cookie(name, value):
+            continue
         stored_domain = _updated_stored_domain(host, cookie.domain, baseline)
         candidate = StoredCookie(
             name=name,
@@ -1214,11 +1255,7 @@ def persist_cookie_jar_updates(
             changed_domains.add(key[1])
 
     def _merge(latest: SessionRecord) -> SessionRecord | None:
-        if (
-            latest.saved_at != record.saved_at
-            or latest.auth_method != record.auth_method
-            or not _lineage_matches_for_domains(record, latest, changed_domains)
-        ):
+        if not _lineage_matches_for_domains(record, latest, changed_domains):
             return None
         merged: dict[tuple[str, str, str], StoredCookie] = {}
         changed = False
@@ -1281,6 +1318,8 @@ def build_cookie_jar(
     )
     for cookie in cookies:
         if not cookie.name or not cookie.value:
+            continue
+        if not is_valid_ascii_cookie(cookie.name, cookie.value):
             continue
         if cookie.expires is not None and cookie.expires <= now:
             continue
@@ -1399,6 +1438,8 @@ class TronClassHttpClient:
 
     @staticmethod
     def _probe_confirms_session(probe: httpx.Response) -> bool:
+        if probe.status_code != 200:
+            return False
         content_type = probe.headers.get("content-type", "").lower()
         if "text/html" in content_type:
             return False
@@ -1406,7 +1447,14 @@ class TronClassHttpClient:
             payload = probe.json()
         except ValueError:
             return False
-        return isinstance(payload, dict) and isinstance(payload.get("semesters"), list)
+        if not isinstance(payload, dict):
+            return False
+        # Imported lazily to avoid a circular import: auth depends on http_client.
+        from .auth import _looks_like_semester_payload, _payload_indicates_error
+
+        if _payload_indicates_error(payload):
+            return False
+        return _looks_like_semester_payload(payload)
 
     def get_raw(
         self,

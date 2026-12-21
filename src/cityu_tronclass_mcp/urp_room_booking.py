@@ -140,6 +140,15 @@ def _is_numeric_text(value: str) -> bool:
     return whole.isdigit()
 
 
+def _booking_is_numeric_scalar(value: Any) -> bool:
+    """Return True for bare JSON numbers or numeric strings (booleans excluded)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    return isinstance(value, str) and _is_numeric_text(value)
+
+
 def _booking_response_flag(key: str, value: Any) -> tuple[bool | None, bool]:
     """Interpret response flags and mark ambiguous numeric result/status values."""
     if key in {"result", "Result", "status", "Status"}:
@@ -156,7 +165,13 @@ def _booking_response_flag(key: str, value: Any) -> tuple[bool | None, bool]:
                 return True, False
             if lowered in _BOOKING_FALSE_STRINGS:
                 return False, False
-        return None, False
+            if not cleaned:
+                return None, False
+            # Unrecognized non-empty status/result strings (e.g. "conflict")
+            # must not be ignored: force /workflow/my verification instead of
+            # letting another success field or code=200 skip the check.
+            return None, True
+        return (None, True) if value is not None else (None, False)
     return _booking_flag(value), False
 
 
@@ -259,6 +274,41 @@ def _booking_error_field_present(value: Any) -> bool:
     if isinstance(value, (list, tuple, set, dict)):
         return bool(value)
     return bool(value)
+
+
+_BOOKING_ERROR_MESSAGE_ALIASES = ("error_message", "errmsg", "errMsg")
+
+
+def _extract_booking_error_text(
+    response_text: str,
+    fields: list[dict[str, Any]] | None,
+    *,
+    redact_values: Any = (),
+) -> str:
+    """Extract a JSON error message, including aliases handled locally."""
+    message = extract_booking_error_message(
+        response_text,
+        fields,
+        redact_values=redact_values,
+    )
+    if message:
+        return message
+    try:
+        payload = json.loads(response_text)
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    for key in _BOOKING_ERROR_MESSAGE_ALIASES:
+        value = payload.get(key)
+        if not _booking_error_field_present(value):
+            continue
+        return extract_booking_error_message(
+            json.dumps({"message": value}, ensure_ascii=False),
+            fields,
+            redact_values=redact_values,
+        )
+    return ""
 
 
 def _is_room_login_redirect(url: str) -> bool:
@@ -887,7 +937,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     "URP 拒絕提交預約申請，會話可能已過期或權限不足。",
                     hint="請先執行 `cityu-tronclass-mcp login-browser` 重新登入，再檢查 URP 權限。",
                 )
-            message = extract_booking_error_message(
+            message = _extract_booking_error_text(
                 post_resp.text,
                 form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
                 redact_values=redact_vals,
@@ -910,6 +960,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
             json_valid = False
             explicit_success = False
             ambiguous_response = False
+            scalar_numeric_ambiguous = False
             if body_text:
                 try:
                     parsed_body = json.loads(body_text)
@@ -950,6 +1001,10 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     ("errorCode", "error_code"),
                     ("ErrorCode", "error_code"),
                     ("error_code", "error_code"),
+                    ("errcode", "error_code"),
+                    ("errCode", "error_code"),
+                    ("ErrCode", "error_code"),
+                    ("err_code", "error_code"),
                     ("statusCode", "status_code"),
                     ("StatusCode", "status_code"),
                     ("status_code", "status_code"),
@@ -973,6 +1028,9 @@ class UrpRoomBookingMixin(UrpBaseClient):
                         "Errors",
                         "errorMessage",
                         "ErrorMessage",
+                        "error_message",
+                        "errmsg",
+                        "errMsg",
                     )
                 )
                 if (
@@ -980,7 +1038,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     or error_present
                     or code_failure
                 ):
-                    message = extract_booking_error_message(
+                    message = _extract_booking_error_text(
                         body_text,
                         form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
                         redact_values=redact_vals,
@@ -998,43 +1056,23 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 )
                 ambiguous_response = has_ambiguous_flag or code_ambiguous
             elif json_valid and not isinstance(parsed_body, dict):
-                scalar_flag = _booking_flag(parsed_body)
-                if scalar_flag is False:
-                    raise AppError(
-                        "urp_booking_failed",
-                        "URP 拒絕研討室預約申請（伺服器回傳失敗狀態）。",
-                        hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
-                    )
-                explicit_success = scalar_flag is True
-
-            if not explicit_success:
-                if "<" in body_text:
-                    visible_html = strip_hidden_html(body_text)
-                    visible_lower = visible_html.lower()
-                    if "<form" in visible_lower and (
-                        'name="password"' in visible_lower or 'type="password"' in visible_lower
-                    ):
-                        raise AppError(
-                            "needs_browser_sso",
-                            "URP 回傳登入頁面，未能確認預約申請已提交。",
-                            hint="請先執行 `cityu-tronclass-mcp login-browser` 重新登入，並檢查 URP「我發起的申請」。",
-                        )
-                    # Explicit error nodes and alert() can fail immediately; broad
-                    # page text (rules/history such as "已拒絕") must wait until
-                    # after_apps has been checked to avoid false failures on
-                    # HTTP 200 success pages.
-                    html_err = extract_booking_html_error_message(
-                        body_text,
-                        redact_values=redact_vals,
-                        include_plain=False,
-                    )
-                    if html_err:
+                if _booking_is_numeric_scalar(parsed_body):
+                    # Bare numeric scalars have contradictory conventions
+                    # (0 can mean success in some APIs and failure in others);
+                    # never treat them as confirmed without /workflow/my.
+                    ambiguous_response = True
+                    scalar_numeric_ambiguous = True
+                else:
+                    scalar_flag = _booking_flag(parsed_body)
+                    if scalar_flag is False:
                         raise AppError(
                             "urp_booking_failed",
-                            "URP 回傳拒絕或錯誤頁面，預約申請未成功"
-                            + (f"：{html_err}" if html_err else "。"),
-                            hint="請先到 URP「我發起的申請」檢查，確認未提交後再重試。",
+                            "URP 拒絕研討室預約申請（伺服器回傳失敗狀態）。",
+                            hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
                         )
+                    explicit_success = scalar_flag is True
+
+            if not explicit_success:
                 after_apps = self._fetch_application_snapshot(
                     campus_key=campus_info.key,
                 )
@@ -1043,37 +1081,63 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     after_apps,
                 )
                 if not confirmed_via_list:
+                    if "<" in body_text:
+                        visible_html = strip_hidden_html(body_text)
+                        visible_lower = visible_html.lower()
+                        if "<form" in visible_lower and (
+                            'name="password"' in visible_lower
+                            or 'type="password"' in visible_lower
+                        ):
+                            raise AppError(
+                                "needs_browser_sso",
+                                "URP 回傳登入頁面，未能確認預約申請已提交。",
+                                hint="請先執行 `cityu-tronclass-mcp login-browser` 重新登入，並檢查 URP「我發起的申請」。",
+                            )
+                    # Only inspect HTML error nodes/alert() after `/workflow/my`
+                    # failed to confirm a new application. Dormant JS callbacks
+                    # (e.g. a cancel button's alert()) and policy/rule banners
+                    # (`.alert-danger`) on a successful HTTP 200 page must not
+                    # turn a confirmed booking into a reported failure.
+                    snapshots_available = (
+                        before_apps is not None and after_apps is not None
+                    )
+                    if "<" in body_text:
+                        html_err = extract_booking_html_error_message(
+                            body_text,
+                            redact_values=redact_vals,
+                            include_plain=snapshots_available,
+                        )
+                        if html_err:
+                            raise AppError(
+                                "urp_booking_failed",
+                                "URP 回傳拒絕或錯誤頁面，預約申請未成功"
+                                + (f"：{html_err}" if html_err else "。"),
+                                hint="請先到 URP「我發起的申請」檢查，確認未提交後再重試。",
+                            )
                     # Broad page/JSON wording can also appear in success pages
                     # (for example historical or policy text). Only treat it
                     # as a confirmed failure when both the pre- and post-submit
                     # application snapshots were actually available; otherwise
                     # the honest result is "unknown" so callers do not retry
                     # blindly.
-                    if before_apps is not None and after_apps is not None:
-                        if "<" in body_text:
-                            html_err = extract_booking_html_error_message(
-                                body_text,
-                                redact_values=redact_vals,
+                    if (
+                        snapshots_available
+                        and "<" not in body_text
+                        and json_valid
+                        and ambiguous_response
+                        and not scalar_numeric_ambiguous
+                    ):
+                        json_err = _extract_booking_error_text(
+                            body_text,
+                            form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
+                            redact_values=redact_vals,
+                        )
+                        if json_err:
+                            raise AppError(
+                                "urp_booking_failed",
+                                "URP 拒絕研討室預約申請" + f"：{json_err}",
+                                hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
                             )
-                            if html_err:
-                                raise AppError(
-                                    "urp_booking_failed",
-                                    "URP 回傳拒絕或錯誤頁面，預約申請未成功"
-                                    + (f"：{html_err}" if html_err else "。"),
-                                    hint="請先到 URP「我發起的申請」檢查，確認未提交後再重試。",
-                                )
-                        elif json_valid and ambiguous_response:
-                            json_err = extract_booking_error_message(
-                                body_text,
-                                form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
-                                redact_values=redact_vals,
-                            )
-                            if json_err:
-                                raise AppError(
-                                    "urp_booking_failed",
-                                    "URP 拒絕研討室預約申請" + f"：{json_err}",
-                                    hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
-                                )
                     raise AppError(
                         "booking_result_unknown",
                         "URP 回傳未識別的 HTTP 200 內容，無法正向確認預約申請是否已建立。",

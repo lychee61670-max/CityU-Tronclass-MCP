@@ -135,49 +135,125 @@ _PRIMO_COLLECTION_META_KEYS = frozenset(
 _PRIMO_SINGLE_RECORD_KEYS = frozenset(
     normalize_key_name(key).replace("_", "")
     for key in (
+        # Record identifiers
         "id",
         "loanId",
         "requestId",
         "fineId",
         "recordId",
         "mmsId",
+        # Titles
         "title",
         "titleShort",
-        "author",
-        "dueDate",
-        "dueTime",
-        "loanDate",
-        "returnDate",
-        "requestDate",
-        "expiryDate",
-        "fineDate",
-        "fineSum",
+        # Record types
+        "type",
         "fineType",
-        "amount",
-        "sum",
-        "currency",
-        "status",
-        "location",
-        "library",
-        "libraryName",
-        "callNumber",
-        "renew",
-        "renewed",
-        "canRenew",
-        "holdStatus",
-        "pickupLocation",
-        "placeInQueue",
-        "queuePosition",
+        "requestType",
+        "itemCategory",
+        # Messages
+        "message",
         "description",
         "blockMessage",
         "blocksMessages",
-        "message",
-        "itemCategory",
-        "item",
-        "details",
+        "renewMessage",
+        "fineComment",
     )
 )
 _PRIMO_AUTH_ERROR_CODES = frozenset({"401", "403", "0002", "0003", "0004"})
+_PRIMO_SUCCESS_STATUS_VALUES = frozenset(
+    {"ok", "success", "succeeded", "true", "active", "authenticated", "0", "1", "200"}
+)
+_PRIMO_ERROR_STATUS_VALUES = frozenset(
+    {
+        "error",
+        "fail",
+        "failed",
+        "failure",
+        "false",
+        "invalid",
+        "denied",
+        "not_found",
+        "notfound",
+        "unauthorized",
+        "unauthorised",
+        "forbidden",
+        "not_authenticated",
+        "notauthenticated",
+        "unauthenticated",
+        "not_authorized",
+        "notauthorized",
+        "expired",
+        "session_expired",
+        "token_expired",
+        "timeout",
+        "timed_out",
+        "session_timeout",
+        "session_timed_out",
+        "token_timeout",
+        "token_timed_out",
+        "login_timeout",
+        "auth_timeout",
+    }
+)
+_PRIMO_ERROR_STATUS_TOKENS = (
+    "error",
+    "fail",
+    "unauthor",
+    "forbidden",
+    "denied",
+    "invalid",
+    "expired",
+    "unauthentic",
+    "not authenticated",
+    "not_authenticated",
+    "not authorized",
+    "not_authorized",
+    "not authoriz",
+    "not_authoriz",
+    "not logged",
+    "login_required",
+    "login required",
+    "timeout",
+    "timed out",
+    "not found",
+    "notfound",
+)
+_PRIMO_AUTH_STATUS_TEXTS = frozenset(
+    {
+        "unauthorized",
+        "unauthorised",
+        "unauthenticated",
+        "not authenticated",
+        "not_authenticated",
+        "notauthenticated",
+        "not authorized",
+        "not_authorized",
+        "notauthorized",
+        "forbidden",
+        "expired",
+        "session_expired",
+        "token_expired",
+        "auth_error",
+        "authentication_error",
+        "not_logged_in",
+        "notloggedin",
+        "login_expired",
+        "login_timeout",
+        "session_timeout",
+        "session_timed_out",
+        "token_timeout",
+        "token_timed_out",
+        "auth_timeout",
+        "login_required",
+        "authentication_required",
+        "reauthentication_required",
+        "authentication_expired",
+        "authentication_failed",
+        "invalid_session",
+        "invalid_token",
+        "invalid_credentials",
+    }
+)
 _PRIMO_AUTH_MESSAGE_TOKENS = (
     "unauthorized",
     "unauthorised",
@@ -237,6 +313,11 @@ _PRIMO_AUTH_MESSAGE_TOKENS = (
     "must login again",
     "must sign in again",
     "invalid credentials",
+    "forbidden",
+    "not authorized",
+    "not authorised",
+    "not_authorized",
+    "not_authorised",
 )
 
 
@@ -282,7 +363,11 @@ def _primo_errors_present(value: Any) -> bool:
     if isinstance(value, (int, float)):
         return value != 0
     if isinstance(value, str):
-        return value.strip().casefold() not in {"", "false", "0", "no", "none", "null"}
+        text = value.strip().casefold()
+        if text in {"", "false", "no", "none", "null"}:
+            return False
+        # Ex Libris uses zero-filled success codes such as ``"0000"``.
+        return re.fullmatch(r"0+(?:\.0+)?", text) is None
     if isinstance(value, (list, tuple, dict, set, frozenset)):
         return bool(value)
     return bool(value)
@@ -293,8 +378,166 @@ def _primo_auth_failure(error_code: str, error_message: str) -> bool:
     normalized_code = error_code.strip().casefold()
     if normalized_code in _PRIMO_AUTH_ERROR_CODES:
         return True
+    if normalized_code.replace(" ", "_") in _PRIMO_AUTH_STATUS_TEXTS:
+        return True
     normalized_message = " ".join(error_message.casefold().split())
+    if normalized_message.replace(" ", "_") in _PRIMO_AUTH_STATUS_TEXTS:
+        return True
+    if normalized_message.strip(" .:;!") in _PRIMO_AUTH_STATUS_TEXTS:
+        return True
     return any(token in normalized_message for token in _PRIMO_AUTH_MESSAGE_TOKENS)
+
+
+def _primo_flag_indicates_failure(value: Any) -> bool:
+    """Return whether a Primo ``ok``/``success`` flag explicitly signals failure."""
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value is False
+    if isinstance(value, (int, float)):
+        return value == 0
+    if isinstance(value, str):
+        return value.strip().casefold() in {"false", "0", "no"}
+    return False
+
+
+def _primo_status_is_error_text(text: str) -> bool:
+    normalized = " ".join(text.strip().casefold().split())
+    if not normalized or normalized in _PRIMO_SUCCESS_STATUS_VALUES:
+        return False
+    if normalized in _PRIMO_ERROR_STATUS_VALUES:
+        return True
+    if normalized.isdigit():
+        number = int(normalized)
+        return number != 0 and not (200 <= number <= 299)
+    return any(token in normalized for token in _PRIMO_ERROR_STATUS_TOKENS)
+
+
+def _primo_status_error_hint(value: Any) -> tuple[bool, str, bool]:
+    """Return ``(is_error, hint, code_like)`` for a top-level ``status`` value."""
+    if value is None:
+        return False, "", False
+    if isinstance(value, bool):
+        return (not value), "", False
+    if isinstance(value, (int, float)):
+        if value in (0, 1) or 200 <= value <= 299:
+            return False, "", True
+        hint = str(int(value)) if float(value).is_integer() else str(value)
+        return True, hint, True
+    if isinstance(value, str):
+        text = value.strip()
+        normalized = " ".join(text.casefold().split())
+        if not normalized or normalized in _PRIMO_SUCCESS_STATUS_VALUES:
+            return False, "", False
+        if normalized.isdigit():
+            number = int(normalized)
+            if number in (0, 1) or 200 <= number <= 299:
+                return False, "", True
+            return True, normalized, True
+        if normalized in _PRIMO_ERROR_STATUS_VALUES or any(
+            token in normalized for token in _PRIMO_ERROR_STATUS_TOKENS
+        ):
+            hint = normalized if _primo_auth_failure("", normalized) else ""
+            return True, hint, False
+        return False, "", False
+    normalized = str(value).strip().casefold()
+    if normalized in _PRIMO_ERROR_STATUS_VALUES:
+        hint = normalized if _primo_auth_failure("", normalized) else ""
+        return True, hint, False
+    return False, "", False
+
+
+def _primo_http_status_error_hint(value: Any) -> tuple[bool, str, bool]:
+    """Return ``(is_error, hint, code_like)`` for ``statusCode``/``httpStatus``/``httpCode``."""
+    if value is None or value is False:
+        return False, "", False
+    if isinstance(value, bool):
+        return True, "", False
+    if isinstance(value, (int, float)):
+        if 200 <= value <= 299:
+            return False, "", True
+        hint = str(int(value)) if float(value).is_integer() else str(value)
+        return True, hint, True
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return False, "", False
+        if text.isdigit():
+            if 200 <= int(text) <= 299:
+                return False, "", True
+            return True, text, True
+        normalized = " ".join(text.casefold().split())
+        if _primo_status_is_error_text(normalized):
+            return True, normalized, False
+        if normalized in {"ok", "success"}:
+            return False, "", False
+        return True, normalized, False
+    return False, "", False
+
+
+def _primo_generic_code_error_hint(value: Any) -> tuple[bool, str]:
+    """Return ``(is_error, code)`` for a top-level generic ``code`` field."""
+    if value is None or value is False:
+        return False, ""
+    if isinstance(value, bool):
+        return (True, "") if value else (False, "")
+    if isinstance(value, (int, float)):
+        if value == 0 or 200 <= value <= 299:
+            return False, ""
+        return True, str(int(value)) if float(value).is_integer() else str(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return False, ""
+        if text.isdigit():
+            number = int(text)
+            if number == 0 or 200 <= number <= 299:
+                return False, ""
+            return True, text
+        normalized = " ".join(text.casefold().split())
+        if normalized in _PRIMO_ERROR_STATUS_VALUES or any(
+            token in normalized for token in _PRIMO_ERROR_STATUS_TOKENS
+        ):
+            return True, normalized
+        return False, ""
+    return False, ""
+
+
+def _extract_primo_error_detail(value: Any) -> tuple[str, str]:
+    """Extract ``(code, message)`` from a Primo error value or error object."""
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return "", ""
+        return _extract_primo_error_detail(value[0])
+    if isinstance(value, dict):
+        _, raw_code = _pick_first_pair(
+            value,
+            "errorCode",
+            "errCode",
+            "code",
+            "status",
+            "error",
+        )
+        _, raw_message = _pick_first_pair(
+            value,
+            "errorMessage",
+            "errMessage",
+            "errMsg",
+            "message",
+            "detail",
+            "description",
+            "reason",
+        )
+        code = str(raw_code).strip() if raw_code not in (None, "") else ""
+        message = str(raw_message).strip() if raw_message not in (None, "") else ""
+        return code, message
+    if value in (None, ""):
+        return "", ""
+    if isinstance(value, bool):
+        return "", ""
+    if isinstance(value, (int, float)):
+        return "", str(value)
+    return "", str(value).strip()
 
 
 def _parse_money(value: Any) -> float | None:
@@ -339,50 +582,127 @@ def _resolve_fine_amount(item: dict[str, Any]) -> tuple[float | None, Any]:
 
 
 def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
-    """Detect HTTP-200 Primo error envelopes case-insensitively."""
-    status_found, status_value = _lookup_ci(payload, "status")
-    status_text = str(status_value).strip().lower() if status_found else ""
-    ok_found, ok_value = _lookup_ci(payload, "ok")
-    ok_failed = ok_found and (
-        ok_value is False
-        or (isinstance(ok_value, str) and ok_value.strip().lower() in {"false", "0", "no"})
-    )
-    errors_found, errors_value = _lookup_ci(payload, "errors")
-    error_container = False
+    """Detect HTTP-200 Primo error envelopes case- and underscore-insensitively."""
+    failed = False
     code = ""
     message = ""
-    if errors_found and _primo_errors_present(errors_value):
-        error_container = True
-        first: Any = errors_value
-        if isinstance(errors_value, list) and errors_value:
-            first = errors_value[0]
-        if isinstance(first, dict):
-            _, raw_code = _pick_first_pair(first, "errorCode", "code", "status", "error")
-            _, raw_message = _pick_first_pair(
-                first,
-                "errorMessage",
-                "message",
-                "detail",
-                "description",
-                "reason",
-            )
-            code = str(raw_code or "").strip()
-            message = str(raw_message or "").strip()
-        elif first not in (None, ""):
-            message = str(first)
-    if status_text in {"failed", "fail", "failure", "error", "false"} or ok_failed or error_container:
-        reply_code_found, reply_code = _lookup_ci(payload, "reply-code")
-        reply_text_found, reply_text = _lookup_ci(payload, "reply-text")
-        if not code and reply_code_found and reply_code not in (None, ""):
-            code = str(reply_code).strip()
-        if not message and reply_text_found and reply_text not in (None, ""):
-            message = str(reply_text).strip()
-        if not message:
-            _, raw_message = _pick_first_pair(payload, "message", "errorMessage", "detail")
-            if raw_message not in (None, ""):
-                message = str(raw_message).strip()
-        return True, code, message
-    return False, "", ""
+
+    def record_code(candidate: str) -> None:
+        nonlocal code
+        if candidate and not code:
+            code = candidate
+
+    def record_message(candidate: str) -> None:
+        nonlocal message
+        if candidate and not message:
+            message = candidate
+
+    for flag_key in ("ok", "success"):
+        flag_found, flag_value = _lookup_ci(payload, flag_key)
+        if flag_found and _primo_flag_indicates_failure(flag_value):
+            failed = True
+
+    status_found, status_value = _lookup_ci(payload, "status")
+    if status_found:
+        status_error, hint, code_like = _primo_status_error_hint(status_value)
+        if status_error:
+            failed = True
+            if code_like:
+                record_code(hint)
+            else:
+                record_message(hint)
+
+    for status_key in ("statusCode", "httpStatus", "httpCode"):
+        key_found, key_value = _lookup_ci(payload, status_key)
+        if not key_found:
+            continue
+        status_error, hint, code_like = _primo_http_status_error_hint(key_value)
+        if status_error:
+            failed = True
+            if code_like:
+                record_code(hint)
+            else:
+                record_message(hint)
+
+    generic_code_found, generic_code_value = _lookup_ci(payload, "code")
+    if generic_code_found:
+        code_error, hint = _primo_generic_code_error_hint(generic_code_value)
+        if code_error:
+            failed = True
+            record_code(hint)
+
+    for key in ("errors", "error"):
+        found, value = _lookup_ci(payload, key)
+        if not found or not _primo_errors_present(value):
+            continue
+        failed = True
+        detail_code, detail_message = _extract_primo_error_detail(value)
+        record_code(detail_code)
+        record_message(detail_message)
+
+    for key in ("errorCode", "errCode"):
+        found, value = _lookup_ci(payload, key)
+        if not found:
+            continue
+        if isinstance(value, dict):
+            if _primo_errors_present(value):
+                failed = True
+                detail_code, detail_message = _extract_primo_error_detail(value)
+                record_code(detail_code)
+                record_message(detail_message)
+            continue
+        if not _primo_errors_present(value):
+            continue
+        failed = True
+        if isinstance(value, (list, tuple)):
+            detail_code, detail_message = _extract_primo_error_detail(value)
+            record_code(detail_code)
+            record_message(detail_message)
+        else:
+            record_code(str(value).strip())
+
+    for key in ("errorMessage", "errMessage", "errMsg"):
+        found, value = _lookup_ci(payload, key)
+        if not found:
+            continue
+        if isinstance(value, dict):
+            if _primo_errors_present(value):
+                failed = True
+                detail_code, detail_message = _extract_primo_error_detail(value)
+                record_code(detail_code)
+                record_message(detail_message)
+            continue
+        if not _primo_errors_present(value):
+            continue
+        failed = True
+        if isinstance(value, (list, tuple)):
+            detail_code, detail_message = _extract_primo_error_detail(value)
+            record_code(detail_code)
+            if detail_message:
+                record_message(detail_message)
+        # Scalar errorMessage is resolved after reply-text fallback to preserve P1-20 priority.
+
+    if not failed:
+        return False, "", ""
+
+    reply_code_found, reply_code = _lookup_ci(payload, "reply-code")
+    reply_text_found, reply_text = _lookup_ci(payload, "reply-text")
+    if not code and reply_code_found and reply_code not in (None, ""):
+        code = str(reply_code).strip()
+    if not message and reply_text_found and reply_text not in (None, ""):
+        message = str(reply_text).strip()
+    if not message:
+        _, raw_message = _pick_first_pair(
+            payload,
+            "message",
+            "errorMessage",
+            "errMessage",
+            "errMsg",
+            "detail",
+        )
+        if raw_message not in (None, ""):
+            message = str(raw_message).strip()
+    return True, code, message
 
 
 def _pick_first_pair(mapping: dict[str, Any], *keys: str) -> tuple[bool, Any]:
@@ -457,13 +777,37 @@ def _extract_items(data: Any, candidate_keys: tuple[str, ...], *, depth: int = 0
     return []
 
 
+def _normalize_loan_id(value: Any) -> str:
+    """Trim a loan identifier for display and exact response matching."""
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _extract_loan_id(item: dict[str, Any]) -> str:
+    """Return a trimmed loan identifier, preferring loanId over generic id."""
+    for key in ("loanId", "id"):
+        found, value = _lookup_ci(item, key)
+        if not found or value is None:
+            continue
+        normalized = _normalize_loan_id(value)
+        if normalized:
+            return normalized
+    return ""
+
+
+def _extract_renewal_status(item: dict[str, Any]) -> Any:
+    """Return Primo's raw renewal outcome flag from renewed or renewStatus."""
+    return _pick_first(item, "renewed", "renewStatus")
+
+
 def _format_loan(item: Any) -> dict[str, Any]:
     if not isinstance(item, dict):
         return {}
     sanitized = _sanitize_record(item)
     if not isinstance(sanitized, dict) or not sanitized:
         return {}
-    loan_id = _pick_first(sanitized, "id", "loanId", "loan_id", "loanid")
+    loan_id = _extract_loan_id(sanitized)
     title = _pick_first(sanitized, "title", "titleShort", "title_short", "titleshort")
     due_date = _pick_first(sanitized, "dueDate", "due_date", "duedate")
     loan_date = _pick_first(sanitized, "loanDate", "loan_date", "loandate")
@@ -480,16 +824,12 @@ def _format_loan(item: Any) -> dict[str, Any]:
         "sublocation",
     )
     call_number = _pick_first(sanitized, "callNumber", "call_number", "callnumber")
-    can_renew = any(
-        _primo_truthy(value)
-        for value in (
-            _pick_first(sanitized, "canRenew", "can_renew", "canrenew"),
-            _pick_first(sanitized, "renew"),
-        )
-        if value is not None
-    )
+    can_renew_found, can_renew_value = _lookup_ci(sanitized, "canRenew")
+    if not can_renew_found or can_renew_value is None:
+        can_renew_value = _pick_first(sanitized, "renew")
+    can_renew = _primo_truthy(can_renew_value)
     output: dict[str, Any] = {
-        "loan_id": str(loan_id) if loan_id is not None else "",
+        "loan_id": loan_id,
         "title": str(title or ""),
         "author": str(_pick_first(sanitized, "author") or ""),
         "due_date": str(due_date or ""),
@@ -498,7 +838,7 @@ def _format_loan(item: Any) -> dict[str, Any]:
         "location": str(location or ""),
         "call_number": str(call_number or ""),
         "can_renew": can_renew,
-        "renewed": _pick_first(sanitized, "renewed"),
+        "renewed": _extract_renewal_status(sanitized),
         "details": sanitized,
     }
     return output
@@ -714,7 +1054,7 @@ class LibraryAccountClient:
         _, data = _lookup_ci(payload, "data")
         found_loans, raw_loans = _lookup_ci(data, "loans") if isinstance(data, dict) else (False, None)
         loans_node = raw_loans if found_loans else data
-        items_raw = _extract_items(loans_node, ("loan", "loans"))
+        items_raw = _extract_items(data, ("loan", "loans"))
         loans = [loan for loan in (_format_loan(item) for item in items_raw) if loan]
         found_showmore, showmore = (
             _lookup_ci(loans_node, "showMore") if isinstance(loans_node, dict) else (False, None)
@@ -903,13 +1243,19 @@ class LibraryAccountClient:
 
     def _find_active_loan(self, loan_id: str) -> dict[str, Any] | None:
         """Search active-loans pages for one loan, stopping as soon as it is found."""
+        target_id = _normalize_loan_id(loan_id)
+        if not target_id:
+            return None
         seen_markers: set[tuple[str, str, str, str]] = set()
         offset = 1
         max_pages = 50
         for _ in range(max_pages):
             page = self.get_loans(loan_type="active", bulk=100, offset=offset)
             page_loans = [loan for loan in (page.get("loans") or []) if isinstance(loan, dict)]
-            target = next((loan for loan in page_loans if loan.get("loan_id") == loan_id), None)
+            target = next(
+                (loan for loan in page_loans if _extract_loan_id(loan) == target_id),
+                None,
+            )
             if target is not None:
                 return target
             if not page.get("has_more"):
@@ -947,7 +1293,7 @@ class LibraryAccountClient:
         submit: bool = True,
     ) -> dict[str, Any]:
         """Renew one loan or all renewable loans (explicit user request; no automatic retry)."""
-        cleaned_id = str(loan_id or "").strip()
+        cleaned_id = _normalize_loan_id(loan_id)
         if renew_all and cleaned_id:
             raise AppError("invalid_input", "請勿同時提供 loan_id 與 renew_all。")
         if not renew_all and not cleaned_id:
@@ -961,7 +1307,7 @@ class LibraryAccountClient:
                 targets = [loan for loan in loans if loan.get("can_renew")]
                 if not targets:
                     raise AppError("no_renewable_loans", "目前沒有可續借的館藏。")
-                if any(not str(loan.get("loan_id") or "").strip() for loan in targets):
+                if any(not _extract_loan_id(loan) for loan in targets):
                     raise AppError(
                         "library_renew_preview_incomplete",
                         "圖書館回傳的可續借項目缺少 loan_id，無法綁定續借範圍，已拒絕續借。",
@@ -1003,9 +1349,7 @@ class LibraryAccountClient:
             )
             action = "renew_one"
         _, data = _lookup_ci(payload, "data")
-        found_loans, raw_loans = _lookup_ci(data, "loans") if isinstance(data, dict) else (False, None)
-        loans_node = raw_loans if found_loans else data
-        items_raw = _extract_items(loans_node, ("loan", "loans"))
+        items_raw = _extract_items(data, ("loan", "loans"))
         renewed_items = [loan for loan in (_format_loan(item) for item in items_raw) if loan]
         if renew_all:
             scoped_items = renewed_items
@@ -1017,7 +1361,7 @@ class LibraryAccountClient:
                 )
         else:
             scoped_items = [
-                loan for loan in renewed_items if str(loan.get("loan_id") or "").strip() == cleaned_id
+                loan for loan in renewed_items if _extract_loan_id(loan) == cleaned_id
             ]
             if not scoped_items:
                 raise AppError(
@@ -1028,7 +1372,7 @@ class LibraryAccountClient:
         renewed_ok = [
             loan
             for loan in scoped_items
-            if _primo_truthy(loan.get("renewed"))
+            if _primo_truthy(_extract_renewal_status(loan))
         ]
         not_renewed_count = len(scoped_items) - len(renewed_ok)
         return {

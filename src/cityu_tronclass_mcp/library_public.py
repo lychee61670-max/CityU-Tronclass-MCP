@@ -71,6 +71,26 @@ HOURS_HEADER_LABELS = frozenset(
         "星期",
     }
 )
+HOURS_SCHEDULE_MARKER_RE = re.compile(
+    r"(?:星期|週[一二三四五六日天]|周[一二三四五六日天]|每日|平日|週末|周末|公眾假期|公众假期|假期|"
+    r"上午|下午|早上|晚上|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|"
+    r"\d{1,2}\s*[:：]\s*\d{2})"
+)
+BRANCH_BLOCK_CHILD_TAGS = ("p", "h3", "h4", "li", "table")
+
+
+def _has_schedule_content(text: str) -> bool:
+    return bool(SCHEDULE_PREFIX_RE.match(text) or HOURS_SCHEDULE_MARKER_RE.search(text))
+
+
+def _is_branch_name(name: str) -> bool:
+    stripped = name.strip(" \t\r\n:：-—–")
+    if not stripped or _has_schedule_content(stripped):
+        return False
+    if not any(marker in stripped for marker in BRANCH_KEYWORDS):
+        return False
+    core = re.sub(r"[（(][^）)]*[）)]", "", stripped).strip(" \t\r\n:：-—–·")
+    return bool(core)
 
 
 def _clean_str(value: Any) -> str:
@@ -301,6 +321,8 @@ def parse_library_hours_html(html: str) -> dict[str, Any]:
             line_sources.append(source)
 
     for node in container.find_all(["p", "li", "h3", "h4", "tr"]):
+        if node.name == "li" and node.find(list(BRANCH_BLOCK_CHILD_TAGS)) is not None:
+            continue
         if node.name != "tr" and node.find_parent("table") is not None:
             continue
         if node.name == "tr":
@@ -381,8 +403,10 @@ def parse_library_hours_html(html: str) -> dict[str, Any]:
                 if start_match:
                     name = line[: start_match.start()].strip()
                     hours = line[start_match.end() :].strip()
+                elif not _has_schedule_content(line):
+                    name = line.strip()
 
-            if name and any(marker in name for marker in BRANCH_KEYWORDS):
+            if _is_branch_name(name):
                 _flush_branch()
                 current_branch = name
                 current_from_table = source == "table"

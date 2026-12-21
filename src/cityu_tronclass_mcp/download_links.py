@@ -172,8 +172,20 @@ def _host_matches_cookie_domain(host: str, cookie_domain: str) -> bool:
 
 
 def _safe_content_disposition(filename: str) -> str:
-    ascii_text = filename.encode("ascii", "ignore").decode("ascii")
-    fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", ascii_text).strip("._")[:120] or "download"
+    stem = filename.encode("ascii", "ignore").decode("ascii")
+    suffix = ""
+    dot_index = filename.rfind(".")
+    if dot_index > 0:
+        raw_ext = filename[dot_index + 1 :].strip()
+        if raw_ext and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", raw_ext):
+            stem = filename[:dot_index].encode("ascii", "ignore").decode("ascii")
+            suffix = f".{raw_ext}"
+    max_length = 120
+    if len(suffix) > max_length - len("download"):
+        suffix = ""
+    cleaned_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")
+    fallback_stem = cleaned_stem[: max_length - len(suffix)].strip("._") or "download"
+    fallback = f"{fallback_stem}{suffix}"
     encoded = quote(filename, safe="")
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
 

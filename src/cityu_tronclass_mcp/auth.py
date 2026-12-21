@@ -23,7 +23,14 @@ from .config import (
     build_ssl_context,
 )
 from .errors import AppError
-from .http_client import build_cookie_jar, ensure_allowed_url, install_scoped_cookie_jar
+from .http_client import (
+    build_cookie_jar,
+    ensure_allowed_url,
+    install_scoped_cookie_jar,
+    is_valid_ascii_cookie,
+    is_valid_cookie_name,
+    is_valid_cookie_value,
+)
 from .vault import (
     SessionRecord,
     StoredCookie,
@@ -35,11 +42,9 @@ from .vault import (
 LOGIN_MAX_FAILURES = 5
 LOGIN_LOCKOUT_SECONDS = 60.0
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
-_COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _ACCOUNT_ID_KEYS = (
     "userno",
     "username",
-    "userid",
     "loginname",
     "loginid",
     "studentid",
@@ -50,6 +55,7 @@ _ACCOUNT_ID_KEYS = (
     "identifier",
     "preferredusername",
     "upn",
+    "userid",
 )
 _PROFILE_CONTAINER_KEYS = frozenset(
     {
@@ -512,6 +518,8 @@ def _extract_cookies_from_client(client: httpx.Client) -> list[StoredCookie]:
             continue
         if not cookie.name or not cookie.value:
             continue
+        if not is_valid_ascii_cookie(cookie.name, cookie.value):
+            continue
         expires = int(cookie.expires) if cookie.expires is not None else None
         if expires is not None and expires <= now:
             continue
@@ -567,10 +575,10 @@ def parse_cookie_header(raw_header: str) -> list[StoredCookie]:
         name, value = piece.split("=", 1)
         name = name.strip()
         value = value.strip()
-        if not name or not _COOKIE_NAME_RE.fullmatch(name):
+        if not is_valid_cookie_name(name):
             raise AppError("invalid_cookie", "Cookie 名稱含有非法字元。")
-        if _CONTROL_CHAR_RE.search(value):
-            raise AppError("invalid_cookie", "Cookie 數值含有非法控制字元。")
+        if not is_valid_cookie_value(value):
+            raise AppError("invalid_cookie", "Cookie 數值包含非 ASCII 或控制字元。")
         if not value or name in seen:
             continue
         seen.add(name)

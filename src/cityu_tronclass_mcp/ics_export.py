@@ -761,6 +761,8 @@ def _validate_ics_write_target(
             "disallowed_output_path",
             f"拒絕寫入允許目錄以外的路徑：{resolved}",
         )
+    if resolved.exists() and resolved.is_dir():
+        raise AppError("invalid_output_path", f"目標路徑是資料夾而非檔案：{resolved}")
     return resolved
 
 
@@ -821,7 +823,13 @@ def write_ics_file(
         # races where a parent directory was swapped for a symlink after mkdir.
         resolved = _validate_ics_write_target(resolved, allowed_roots=allowed_roots)
         if overwrite:
-            os.replace(tmp_path, resolved)
+            try:
+                os.replace(tmp_path, resolved)
+            except IsADirectoryError as exc:
+                raise AppError(
+                    "invalid_output_path",
+                    f"目標路徑是資料夾而非檔案：{resolved}",
+                ) from exc
         else:
             try:
                 os.link(tmp_path, resolved)

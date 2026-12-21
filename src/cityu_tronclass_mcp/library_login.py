@@ -148,6 +148,8 @@ _PRIMO_ERROR_STATUS_VALUES = frozenset(
         "token_expired",
         "not_found",
         "notfound",
+        "false",
+        "no",
     }
 )
 _PRIMO_SUCCESS_STATUS_VALUES = frozenset(
@@ -236,17 +238,62 @@ def _primo_status_text_indicates_error(value: str) -> bool:
     )
 
 
+def _primo_numeric_status_indicates_error(value: int | float) -> bool:
+    # 0 and 1 are common success sentinels in envelope APIs; 2xx is also success.
+    if value in (0, 1):
+        return False
+    return not (200 <= value <= 299)
+
+
+def _primo_status_value_indicates_error(value: object) -> bool:
+    # Handle bool explicitly before numeric checks: False must fail and True
+    # must not be mistaken for a numeric failure status.
+    if isinstance(value, bool):
+        return value is False
+    if isinstance(value, (int, float)):
+        return _primo_numeric_status_indicates_error(value)
+    if isinstance(value, str):
+        return _primo_status_text_indicates_error(value)
+    return False
+
+
+def _primo_status_value_is_explicit_success(value: object) -> bool:
+    if isinstance(value, bool):
+        return value is True
+    if isinstance(value, (int, float)):
+        return not _primo_numeric_status_indicates_error(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if not text:
+            return False
+        if text in _PRIMO_SUCCESS_STATUS_VALUES:
+            return True
+        if text.isdigit():
+            number = int(text)
+            return number in (0, 1) or (200 <= number <= 299)
+    return False
+
+
+def _primo_node_has_username_identity(normalized: dict[str, object]) -> bool:
+    for key in ("username", "preferredusername"):
+        if key in normalized and _clean_primitive_identity(normalized[key]):
+            return True
+    return False
+
+
 def _primo_payload_indicates_error(
     payload: object,
     depth: int = 0,
     *,
     identity_context: bool = False,
+    success_context: bool = False,
 ) -> bool:
     if depth > 5 or not isinstance(payload, dict):
         return False
     normalized = {
         _normalized_identity_key(str(key)): value for key, value in payload.items()
     }
+    explicit_success = False
     for key in ("error", "errors", "errorcode", "errcode", "errormessage", "errormsg"):
         if key in normalized and _primo_errors_present(normalized[key]):
             return True
@@ -256,21 +303,22 @@ def _primo_payload_indicates_error(
         value = normalized[key]
         if value is False:
             return True
-        if isinstance(value, str) and value.strip().lower() in {"false", "0", "no"}:
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"false", "0", "no"}:
+                return True
+            if text in {"true", "1", "yes", "y"}:
+                explicit_success = True
+        elif isinstance(value, (int, float)):
+            if value == 0:
+                return True
+            explicit_success = True
+    if "status" in normalized:
+        status = normalized["status"]
+        if _primo_status_value_indicates_error(status):
             return True
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
-            return True
-    status = normalized.get("status")
-    if isinstance(status, str):
-        if _primo_status_text_indicates_error(status):
-            return True
-    elif (
-        isinstance(status, (int, float))
-        and not isinstance(status, bool)
-        and status != 0
-        and not (200 <= status <= 299)
-    ):
-        return True
+        if _primo_status_value_is_explicit_success(status):
+            explicit_success = True
     for key in ("statuscode", "httpstatus", "httpcode"):
         if key not in normalized:
             continue
@@ -298,17 +346,24 @@ def _primo_payload_indicates_error(
                 return True
     code = normalized.get("code")
     if code is not None and code is not False:
+        code_error_context = not identity_context and (
+            depth == 0
+            or (
+                not (success_context or explicit_success)
+                and not _primo_node_has_username_identity(normalized)
+            )
+        )
         if isinstance(code, bool):
-            if code:
+            if code and code_error_context:
                 return True
         elif isinstance(code, (int, float)):
-            if not identity_context and code != 0 and not (200 <= code <= 299):
+            if code_error_context and code != 0 and not (200 <= code <= 299):
                 return True
         elif isinstance(code, str):
             text = code.strip()
             if text:
                 if text.isdigit():
-                    if not identity_context:
+                    if code_error_context:
                         number = int(text)
                         if number != 0 and not (200 <= number <= 299):
                             return True
@@ -317,14 +372,21 @@ def _primo_payload_indicates_error(
     for key in _PRIMO_PAYLOAD_WRAPPER_KEYS:
         value = normalized.get(key)
         child_identity_context = identity_context or key in _PRIMO_GENERIC_IDENTITY_CONTAINERS
+        child_success_context = success_context or explicit_success
         if isinstance(value, dict) and _primo_payload_indicates_error(
-            value, depth + 1, identity_context=child_identity_context
+            value,
+            depth + 1,
+            identity_context=child_identity_context,
+            success_context=child_success_context,
         ):
             return True
         if isinstance(value, list):
             for item in value[:50]:
                 if isinstance(item, dict) and _primo_payload_indicates_error(
-                    item, depth + 1, identity_context=child_identity_context
+                    item,
+                    depth + 1,
+                    identity_context=child_identity_context,
+                    success_context=child_success_context,
                 ):
                     return True
     return False
@@ -720,8 +782,7 @@ def _verify_primo_cookies(cookies: list[StoredCookie]) -> bool:
             }
             if _primo_payload_indicates_error(payload):
                 return False
-            status_value = normalized_payload.get("status")
-            if str(status_value or "").strip().lower() in {"failed", "error", "fail"}:
+            if _primo_status_value_indicates_error(normalized_payload.get("status")):
                 return False
             ok_value = normalized_payload.get("ok")
             if ok_value is False or (

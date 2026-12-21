@@ -31,6 +31,46 @@ from .urp_timetable import (
 
 FLOAT_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
+NON_GPA_GRADES = frozenset(
+    {
+        "p",
+        "np",
+        "pass",
+        "fail",
+        "ex",
+        "exempt",
+        "w",
+        "wd",
+        "withdrawn",
+        "i",
+        "ip",
+        "cr",
+        "nc",
+        "credit",
+        "no credit",
+        "s",
+        "u",
+        "tr",
+        "transfer",
+        "合格",
+        "不合格",
+        "通過",
+        "不通過",
+        "通过",
+        "不通过",
+        "免修",
+        "免考",
+        "抵免",
+        "轉學分",
+        "转学分",
+        "退選",
+        "退选",
+        "--",
+        "—",
+        "n/a",
+    }
+)
+
 
 def _to_float_or_none(value: str) -> float | None:
     cleaned = value.strip()
@@ -150,12 +190,18 @@ def parse_academic_records_html(html: str) -> dict[str, Any]:
                     or "尚無成績" in grade_clean
                     or "暂无成绩" in grade_clean
                 )
+                if is_pending:
+                    gpa = None
 
                 total_courses += 1
                 if cr is not None:
                     total_credits += cr
                     sem_credits += cr
-                    if gpa is not None:
+                    if (
+                        gpa is not None
+                        and not is_pending
+                        and grade_lower not in NON_GPA_GRADES
+                    ):
                         graded_credits += cr
                         weighted_gpa_sum += cr * gpa
                         sem_graded_credits += cr
@@ -216,6 +262,142 @@ def parse_academic_records_html(html: str) -> dict[str, Any]:
     }
 
 
+_COURSE_SELECTION_HEADER_FIRST = frozenset(
+    {
+        "no.",
+        "no",
+        "#",
+        "序號",
+        "序号",
+        "編號",
+        "编号",
+        "項次",
+        "项次",
+        "seq",
+        "seq.",
+        "serial",
+    }
+)
+_COURSE_SELECTION_HEADER_NAME = frozenset(
+    {
+        "科目名稱",
+        "科目名称",
+        "課程名稱",
+        "课程名称",
+        "course name",
+        "course title",
+        "subject name",
+    }
+)
+_COURSE_SELECTION_HEADER_BY_COLUMN: tuple[frozenset[str], ...] = (
+    _COURSE_SELECTION_HEADER_FIRST,
+    frozenset(
+        {
+            *_COURSE_SELECTION_HEADER_NAME,
+            "科目",
+            "课程",
+            "課程",
+            "subject",
+            "course",
+        }
+    ),
+    frozenset(
+        {
+            "科目代號",
+            "科目代号",
+            "科目代碼",
+            "科目代码",
+            "課程代碼",
+            "课程代码",
+            "課程代號",
+            "课程代号",
+            "course code",
+            "course_code",
+            "course no.",
+            "course no",
+            "code",
+        }
+    ),
+    frozenset({"學分", "学分", "credits", "credit"}),
+    frozenset({"學時", "学时", "hours", "hour"}),
+    frozenset(
+        {
+            "任課老師",
+            "任课老师",
+            "任課教師",
+            "任课教师",
+            "教師",
+            "教师",
+            "老師",
+            "老师",
+            "instructor",
+            "teacher",
+        }
+    ),
+    frozenset(
+        {
+            "上課時段",
+            "上课时段",
+            "上課時間",
+            "上课时间",
+            "schedule",
+            "schedule text",
+            "time",
+        }
+    ),
+    frozenset({"教室", "classroom", "room"}),
+)
+_COURSE_SELECTION_TOTAL_LABELS = frozenset({"合計", "合计", "總計", "总计", "total"})
+
+
+def _normalize_course_selection_label(value: str) -> str:
+    return value.strip().rstrip(":：").strip().casefold()
+
+
+def _is_course_selection_header_row(cells: list[str]) -> bool:
+    labels = [_normalize_course_selection_label(cell) for cell in cells]
+    if not labels:
+        return False
+    if labels[0] in _COURSE_SELECTION_HEADER_FIRST:
+        return True
+    if len(labels) > 1 and labels[1] in _COURSE_SELECTION_HEADER_NAME:
+        return True
+    matched_columns = sum(
+        1
+        for label, expected in zip(
+            labels[: len(_COURSE_SELECTION_HEADER_BY_COLUMN)],
+            _COURSE_SELECTION_HEADER_BY_COLUMN,
+            strict=False,
+        )
+        if label and label in expected
+    )
+    return matched_columns >= 2
+
+
+def _is_course_selection_total_row(cell_elements: list[Any], cells: list[str]) -> bool:
+    labels = [_normalize_course_selection_label(cell) for cell in cells]
+    total_flags = [label in _COURSE_SELECTION_TOTAL_LABELS for label in labels]
+    if not any(total_flags):
+        return False
+    if labels[0] in _COURSE_SELECTION_TOTAL_LABELS:
+        return True
+    if labels and not labels[0] and len(labels) > 1 and total_flags[1]:
+        return True
+    for element, is_total in zip(cell_elements, total_flags, strict=True):
+        if not is_total:
+            continue
+        if element.name == "th":
+            return True
+        raw_colspan = element.get("colspan")
+        if raw_colspan is not None:
+            try:
+                if int(str(raw_colspan).strip()) > 1:
+                    return True
+            except ValueError:
+                pass
+    return sum(bool(cell) for cell in cells) <= 3
+
+
 def parse_course_selection_html(html: str) -> dict[str, Any]:
     """Parse URP `StudentClassList` (#tblStepResultList), stripping student ID and name."""
     soup = BeautifulSoup(html, "html.parser")
@@ -238,8 +420,17 @@ def parse_course_selection_html(html: str) -> dict[str, Any]:
     courses: list[dict[str, Any]] = []
     total_credits = 0.0
     for row in rows[1:]:
-        cells = [" ".join(c.get_text(" ", strip=True).split()) for c in row.find_all(["th", "td"])]
-        if len(cells) < 7 or cells[0] == "No." or "科目名稱" in cells[1]:
+        if row.find_parent("tfoot") is not None or row.find_parent("thead") is not None:
+            continue
+        cell_elements = row.find_all(["th", "td"], recursive=False)
+        if not cell_elements or all(cell.name == "th" for cell in cell_elements):
+            continue
+        cells = [" ".join(cell.get_text(" ", strip=True).split()) for cell in cell_elements]
+        if len(cells) < 7:
+            continue
+        if _is_course_selection_header_row(cells) or _is_course_selection_total_row(
+            cell_elements, cells
+        ):
             continue
         cr = _to_float_or_none(cells[3])
         if cr is not None:
@@ -327,6 +518,33 @@ def _find_tuition_table(soup: BeautifulSoup, token: str) -> Any:
         if token_lower in hay:
             return table
     return None
+
+
+_TUITION_TOTAL_LABELS = frozenset({"合計", "合计", "總計", "总计", "total"})
+
+
+def _normalize_tuition_label(value: str) -> str:
+    normalized = " ".join(value.split()).strip()
+    return normalized.rstrip(":：").strip().casefold()
+
+
+def _is_tuition_total_row(cells: list[str]) -> bool:
+    return any(_normalize_tuition_label(cell) in _TUITION_TOTAL_LABELS for cell in cells)
+
+
+def _tuition_data_rows(table: Any) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for tr in _table_direct_rows(table)[1:]:
+        if tr.find_parent("tfoot") is not None:
+            continue
+        cell_elements = tr.find_all(["th", "td"], recursive=False)
+        if not cell_elements or all(cell.name == "th" for cell in cell_elements):
+            continue
+        cells = [_cell_text_without_nested_tables(cell) for cell in cell_elements]
+        if _is_tuition_total_row(cells):
+            continue
+        rows.append(cells)
+    return rows
 
 
 _TUITION_QUERY_BUTTON_FALLBACK = "ctl00$ContentPlaceHolder1$btnQry"
@@ -429,8 +647,7 @@ def _parse_tuition_bills_soup(soup: BeautifulSoup) -> dict[str, Any]:
     bills: list[dict[str, str]] = []
     bill_tbl = _find_tuition_table(soup, "gvwbillitemlist")
     if bill_tbl is not None:
-        for tr in _table_direct_rows(bill_tbl)[1:]:
-            cells = [_cell_text_without_nested_tables(c) for c in tr.find_all(["th", "td"], recursive=False)]
+        for cells in _tuition_data_rows(bill_tbl):
             if len(cells) >= 6:
                 bills.append(
                     {
@@ -446,8 +663,7 @@ def _parse_tuition_bills_soup(soup: BeautifulSoup) -> dict[str, Any]:
     uploads: list[dict[str, str]] = []
     file_tbl = _find_tuition_table(soup, "gvwfilelist")
     if file_tbl is not None:
-        for tr in _table_direct_rows(file_tbl)[1:]:
-            cells = [_cell_text_without_nested_tables(c) for c in tr.find_all(["th", "td"], recursive=False)]
+        for cells in _tuition_data_rows(file_tbl):
             if len(cells) >= 2 and any(cells[:2]):
                 uploads.append(
                     {

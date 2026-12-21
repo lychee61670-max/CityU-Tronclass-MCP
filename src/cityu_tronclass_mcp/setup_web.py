@@ -462,7 +462,12 @@ def _make_setup_server(
         save_preserving_library(session_vault, record)
 
     def _setup_token_ok(provided: str) -> bool:
-        return bool(provided) and secrets.compare_digest(provided, effective_setup_token)
+        if not provided:
+            return False
+        return secrets.compare_digest(
+            provided.encode("utf-8"),
+            effective_setup_token.encode("utf-8"),
+        )
 
     def _safe_status() -> dict[str, Any]:
         try:

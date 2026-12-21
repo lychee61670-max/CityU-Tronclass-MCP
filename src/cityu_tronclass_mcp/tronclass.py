@@ -80,6 +80,10 @@ DEFAULT_APP_CACHE_TTL_SECONDS = 1800
 ATTENDANCE_PAGE_SIZE = 100
 MAX_ATTENDANCE_PAGE_SIZE = 100
 MAX_ATTENDANCE_PAGES = 1000
+COURSES_PAGE_SIZE = 100
+MAX_COURSES_PAGE_SIZE = 100
+MAX_COURSES_PAGES = 100
+MAX_COURSES_ITEMS = 5000
 DISCUSSION_CATEGORY_FIELDS = (
     "id,title,activity(id,sort,module_id,syllabus_id,start_time,end_time,is_started,is_closed,"
     "data,can_show_score,score_percentage,title,prerequisites,submit_by_group,group_set_id,"
@@ -161,26 +165,42 @@ def _ensure_dict(data: Any, context: str) -> dict[str, Any]:
     return data
 
 
-def _declared_page_count(payload: dict[str, Any]) -> int:
+def _declared_page_count(
+    payload: dict[str, Any],
+    *,
+    requested_page_size: int | None = None,
+    page_records: list[Any] | None = None,
+) -> int:
     raw_pages = payload.get("pages")
     if raw_pages is None:
         raw_pages = payload.get("total_pages")
-    if raw_pages is None or isinstance(raw_pages, bool):
-        return 1
-    if isinstance(raw_pages, int):
-        parsed = raw_pages
-    elif isinstance(raw_pages, float):
-        if not raw_pages.is_integer():
+    if raw_pages is not None:
+        if isinstance(raw_pages, bool):
             return 1
-        parsed = int(raw_pages)
-    elif isinstance(raw_pages, str):
-        text = raw_pages.strip()
-        if not text.isdigit():
+        if isinstance(raw_pages, int):
+            parsed = raw_pages
+        elif isinstance(raw_pages, float):
+            if not raw_pages.is_integer():
+                return 1
+            parsed = int(raw_pages)
+        elif isinstance(raw_pages, str):
+            text = raw_pages.strip()
+            if not text.isdigit():
+                return 1
+            parsed = int(text)
+        else:
             return 1
-        parsed = int(text)
-    else:
+        return max(1, parsed)
+
+    total = _optional_nonnegative_int(payload.get("total"))
+    if total is None or total <= 0:
         return 1
-    return max(1, parsed)
+    effective_page_size = _effective_page_size(
+        payload,
+        requested_page_size=requested_page_size,
+        page_records=page_records,
+    )
+    return max(1, (total + effective_page_size - 1) // effective_page_size)
 
 
 def _optional_nonnegative_int(value: Any) -> int | None:
@@ -200,6 +220,25 @@ def _optional_nonnegative_int(value: Any) -> int | None:
     else:
         return None
     return parsed if parsed >= 0 else None
+
+
+def _effective_page_size(
+    payload: dict[str, Any],
+    *,
+    requested_page_size: int | None = None,
+    page_records: list[Any] | None = None,
+) -> int:
+    for key in ("page_size", "pageSize"):
+        declared = _optional_nonnegative_int(payload.get(key))
+        if declared is not None and declared > 0:
+            return declared
+    if requested_page_size is not None and requested_page_size > 0:
+        if page_records is not None and 0 < len(page_records) < requested_page_size:
+            return len(page_records)
+        return requested_page_size
+    if page_records is not None and len(page_records) > 0:
+        return len(page_records)
+    return 1
 
 
 def _dedupe_rollcall_records(records: list[Any]) -> list[Any]:
@@ -224,6 +263,43 @@ def _dedupe_rollcall_records(records: list[Any]) -> list[Any]:
             seen.add(identity)
         deduped.append(item)
     return deduped
+
+
+def _course_record_identity(item: Any) -> str | None:
+    if not isinstance(item, dict):
+        return None
+    for key in ("id", "course_id"):
+        if key not in item:
+            continue
+        value = item.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    return None
+
+
+def _declared_course_page_count(
+    payload: dict[str, Any],
+    requested_page_size: int,
+    page_records: list[Any],
+) -> int:
+    if payload.get("pages") is not None or payload.get("total_pages") is not None:
+        return _declared_page_count(payload)
+    total = _optional_nonnegative_int(payload.get("total"))
+    if total is None or total <= 0:
+        return 1
+    if total <= len(page_records):
+        return 1
+    effective_page_size = _optional_nonnegative_int(payload.get("page_size"))
+    if effective_page_size is None or effective_page_size <= 0:
+        effective_page_size = _optional_nonnegative_int(payload.get("pageSize"))
+    if effective_page_size is None or effective_page_size <= 0:
+        effective_page_size = requested_page_size
+        if 0 < len(page_records) < requested_page_size:
+            effective_page_size = len(page_records)
+    return max(1, (total + effective_page_size - 1) // effective_page_size)
 
 
 def _sanitize_rollcall(item: Any) -> dict[str, Any]:
@@ -716,6 +792,7 @@ def _extract_user_id_from_value(raw_value: str) -> tuple[bool, str | None]:
 
 def _extract_global_user_id(html_text: str) -> tuple[bool, str | None]:
     """Return ``(globalData.user present, numeric id)`` from a single script block."""
+    user_found = False
     for block_match in SCRIPT_BLOCK_RE.finditer(html_text or ""):
         script = block_match.group(1)
         masked = _mask_js_comments_and_strings(script)
@@ -727,8 +804,11 @@ def _extract_global_user_id(html_text: str) -> tuple[bool, str | None]:
                 for key, value in _iter_js_object_members(global_body):
                     if key != "user":
                         continue
-                    return _extract_user_id_from_value(value)
-    return False, None
+                    user_found = True
+                    _, parsed_id = _extract_user_id_from_value(value)
+                    if parsed_id is not None:
+                        return True, parsed_id
+    return user_found, None
 
 
 class TronClassClient:
@@ -846,18 +926,79 @@ class TronClassClient:
         *,
         status: str = "ongoing",
         semester_id: int = 0,
+        page_size: int = COURSES_PAGE_SIZE,
     ) -> dict[str, Any]:
         conditions: dict[str, Any] = {}
         if status and status != "all":
             conditions["status"] = status
         if semester_id > 0:
             conditions["semester_id"] = semester_id
-        params = {"conditions": json.dumps(conditions, ensure_ascii=False)} if conditions else None
-        data, source_url = self.http.get_json("/api/my-courses", params=params)
-        payload = _ensure_dict(data, "課程列表")
-        courses = payload.get("courses")
-        if not isinstance(courses, list):
-            raise AppError("unexpected_upstream_schema", "TronClass 課程列表缺少 courses 陣列。")
+        base_params: dict[str, Any] = {}
+        if conditions:
+            base_params["conditions"] = json.dumps(conditions, ensure_ascii=False)
+        safe_page_size = max(1, min(page_size, MAX_COURSES_PAGE_SIZE))
+
+        all_courses: list[Any] = []
+        seen_course_ids: set[str] = set()
+        seen_page_fingerprints: set[str] = set()
+        source_url = ""
+        declared_pages = 1
+        page = 1
+        while page <= declared_pages:
+            page_params = dict(base_params)
+            page_params["page"] = page
+            page_params["page_size"] = safe_page_size
+            data, page_source_url = self.http.get_json("/api/my-courses", params=page_params)
+            if page == 1:
+                source_url = page_source_url
+            payload = _ensure_dict(data, "課程列表")
+            page_courses = payload.get("courses")
+            if not isinstance(page_courses, list):
+                raise AppError("unexpected_upstream_schema", "TronClass 課程列表缺少 courses 陣列。")
+            if page == 1:
+                declared_pages = _declared_course_page_count(
+                    payload, safe_page_size, page_courses
+                )
+                if declared_pages > MAX_COURSES_PAGES:
+                    raise AppError(
+                        "unexpected_upstream_schema",
+                        f"TronClass 課程列表宣稱共 {declared_pages} 頁，超出安全上限。",
+                    )
+                declared_total = _optional_nonnegative_int(payload.get("total"))
+                if declared_total is not None and declared_total > MAX_COURSES_ITEMS:
+                    raise AppError(
+                        "unexpected_upstream_schema",
+                        f"TronClass 課程列表宣稱共 {declared_total} 門課程，超出安全上限。",
+                    )
+            page_fingerprint = hashlib.sha256(
+                json.dumps(
+                    page_courses,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                ).encode("utf-8")
+            ).hexdigest()
+            if page > 1 and (not page_courses or page_fingerprint in seen_page_fingerprints):
+                break
+            added = 0
+            for item in page_courses:
+                identity = _course_record_identity(item)
+                if identity is not None:
+                    if identity in seen_course_ids:
+                        continue
+                    seen_course_ids.add(identity)
+                all_courses.append(item)
+                added += 1
+                if len(all_courses) > MAX_COURSES_ITEMS:
+                    raise AppError(
+                        "unexpected_upstream_schema",
+                        f"TronClass 課程列表超過 {MAX_COURSES_ITEMS} 門課程安全上限。",
+                    )
+            seen_page_fingerprints.add(page_fingerprint)
+            if page > 1 and added == 0:
+                break
+            page += 1
+        courses = all_courses
         return {
             "ok": True,
             "source_url": source_url,
@@ -993,11 +1134,23 @@ class TronClassClient:
             has_more = start + len(page_bulletins) < len(bulletins)
         else:
             page_bulletins = bulletins
-            total = payload.get("total")
-            if isinstance(total, int) and total >= 0:
-                has_more = safe_page * safe_size < total
+            raw_pages = payload.get("pages")
+            if raw_pages is None:
+                raw_pages = payload.get("total_pages")
+            if raw_pages is not None:
+                has_more = safe_page < _declared_page_count(payload)
             else:
-                has_more = len(bulletins) >= safe_size
+                total = _optional_nonnegative_int(payload.get("total"))
+                effective_page_size = _effective_page_size(
+                    payload,
+                    requested_page_size=safe_size,
+                    page_records=bulletins,
+                )
+                if total is not None:
+                    consumed = (safe_page - 1) * effective_page_size + len(bulletins)
+                    has_more = consumed < total
+                else:
+                    has_more = len(bulletins) >= effective_page_size
         return {
             "ok": True,
             "trust": "external",
@@ -1345,8 +1498,38 @@ class TronClassClient:
         replies_out: list[dict[str, Any]] = []
         raw_replies = payload.get("replies")
         page_replies: list[Any] = []
+        declared_total_replies: int | None = None
+        for key in (
+            "reply_count",
+            "total_replies",
+            "total_reply_count",
+            "total",
+            "total_count",
+        ):
+            declared_total_replies = _optional_nonnegative_int(payload.get(key))
+            if declared_total_replies is not None:
+                break
+        local_truncated = False
         if isinstance(raw_replies, list):
-            page_replies = raw_replies[:safe_limit]
+            raw_count = len(raw_replies)
+            offset_ignored = False
+            if safe_offset > 0 and raw_count > 0:
+                if declared_total_replies is not None and declared_total_replies > 0:
+                    remaining_after_offset = max(0, declared_total_replies - safe_offset)
+                    if raw_count > remaining_after_offset:
+                        # More replies than could remain after the requested offset:
+                        # upstream returned the full list and ignored offset.
+                        offset_ignored = True
+                elif raw_count > safe_limit:
+                    # Without a declared total, a response larger than the requested
+                    # page size is the only reliable sign that paging was ignored.
+                    offset_ignored = True
+            if offset_ignored:
+                page_replies = raw_replies[safe_offset : safe_offset + safe_limit]
+                local_truncated = safe_offset + len(page_replies) < raw_count
+            else:
+                page_replies = raw_replies[:safe_limit]
+                local_truncated = raw_count > safe_limit
             replies_out = [
                 entry
                 for entry in (
@@ -1358,22 +1541,12 @@ class TronClassClient:
         explicit_has_more = payload.get("has_more")
         if isinstance(explicit_has_more, bool):
             has_more = explicit_has_more
+        elif declared_total_replies is not None:
+            has_more = safe_offset + len(page_replies) < declared_total_replies
         else:
-            total_replies: int | None = None
-            for key in (
-                "reply_count",
-                "total_replies",
-                "total_reply_count",
-                "total",
-                "total_count",
-            ):
-                total_replies = _optional_nonnegative_int(payload.get(key))
-                if total_replies is not None:
-                    break
-            if total_replies is not None:
-                has_more = safe_offset + len(page_replies) < total_replies
-            else:
-                has_more = len(page_replies) >= safe_limit
+            has_more = len(page_replies) >= safe_limit
+        if local_truncated:
+            has_more = True
         return {
             "ok": True,
             "source_url": source_url,
@@ -1504,7 +1677,11 @@ class TronClassClient:
                     "TronClass 出席紀錄缺少 rollcalls 陣列。",
                 )
             if page == 1:
-                declared_pages = _declared_page_count(records_payload)
+                declared_pages = _declared_page_count(
+                    records_payload,
+                    requested_page_size=safe_page_size,
+                    page_records=page_records,
+                )
                 if declared_pages > MAX_ATTENDANCE_PAGES:
                     raise AppError(
                         "unexpected_upstream_schema",

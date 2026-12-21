@@ -83,6 +83,21 @@ def _extract_year(title: str) -> str:
     return ""
 
 
+def _calendar_title_score(title: str) -> int:
+    """Rank calendar link titles so generic labels cannot lock richer titles."""
+    if not title.strip():
+        return -1
+    lowered = title.lower()
+    score = 0
+    if _extract_year(title):
+        score += 2
+    if _looks_like_calendar(title):
+        score += 1
+    if any(marker in lowered for marker in _EVENING_TRACK_MARKERS):
+        score += 2
+    return score
+
+
 def parse_calendar_index_html(
     html: str,
     source_page_url: str = ACADEMIC_CALENDAR_INDEX_URL,
@@ -90,7 +105,8 @@ def parse_calendar_index_html(
     """Parse official calendar PDF links from CityU Macau's academic calendar page."""
     soup = BeautifulSoup(html, "html.parser")
     entries: list[AcademicCalendarEntry] = []
-    seen_urls: set[str] = set()
+    entry_index_by_url: dict[str, int] = {}
+    title_score_by_url: dict[str, int] = {}
 
     for link in soup.find_all("a", href=True):
         href = str(link["href"]).strip()
@@ -100,12 +116,31 @@ def parse_calendar_index_html(
         parsed = urlparse(abs_url)
         if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_CALENDAR_HOSTS:
             continue
-        if abs_url in seen_urls:
-            continue
-        title = " ".join(link.get_text(" ", strip=True).split())
         filename = unquote(Path(parsed.path).name).strip()
-        if not title:
-            title = filename
+        link_title = " ".join(link.get_text(" ", strip=True).split())
+        existing_index = entry_index_by_url.get(abs_url)
+        if existing_index is not None:
+            if not link_title:
+                continue
+            new_score = _calendar_title_score(link_title)
+            if new_score <= title_score_by_url.get(abs_url, -1):
+                continue
+            title = link_title
+            title_score_by_url[abs_url] = new_score
+            metadata_text = f"{title} {filename}".strip()
+            academic_year = _extract_year(title) or _extract_year(filename)
+            track = _classify_track(metadata_text)
+            if track == "other" and academic_year:
+                track = "regular"
+            entries[existing_index] = AcademicCalendarEntry(
+                title=title,
+                academic_year=academic_year,
+                track=track,
+                pdf_url=abs_url,
+                source_page_url=source_page_url,
+            )
+            continue
+        title = link_title or filename
         metadata_text = f"{title} {filename}".strip()
         academic_year = _extract_year(title) or _extract_year(filename)
         if not academic_year and not _looks_like_calendar(metadata_text):
@@ -113,7 +148,12 @@ def parse_calendar_index_html(
         track = _classify_track(metadata_text)
         if track == "other" and academic_year:
             track = "regular"
-        seen_urls.add(abs_url)
+        entry_index_by_url[abs_url] = len(entries)
+        title_score_by_url[abs_url] = (
+            _calendar_title_score(link_title)
+            if link_title
+            else _calendar_title_score(filename)
+        )
         entries.append(
             AcademicCalendarEntry(
                 title=title,

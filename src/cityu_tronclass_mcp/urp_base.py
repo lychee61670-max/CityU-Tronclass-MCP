@@ -45,6 +45,7 @@ from .vault import SessionRecord, SessionVault
 JS_REDIRECT_RE = re.compile(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]")
 JS_REDIRECT_STUB_MAX_CHARS = 2000
 LOGIN_PASSWORD_RE = re.compile(r"""<input[^>]+type\s*=\s*["']password["']""", re.IGNORECASE)
+INLINE_EVENT_ATTR_RE = re.compile(r"on\w+", re.IGNORECASE)
 
 
 def _reject_json_constant(constant: str) -> Any:
@@ -100,6 +101,118 @@ def _is_ajax_error_redirect(sample: str, match_start: int) -> bool:
     )
 
 
+def _looks_like_json_body(sample: str, content_type: str = "") -> bool:
+    """Return True when a response should be treated as JSON rather than HTML/JS."""
+    if "json" in content_type.lower():
+        return True
+    stripped = sample.lstrip("\ufeff \t\r\n")
+    if stripped.startswith(("{", "[")):
+        return True
+    if stripped.startswith('"'):
+        try:
+            json.loads(stripped)
+        except ValueError:
+            return False
+        return True
+    return False
+
+
+def _iter_html_attribute_spans(sample: str) -> Iterator[tuple[str, int, int]]:
+    """Yield `(name, value_start, value_end)` spans for attributes in HTML start tags."""
+    index = 0
+    length = len(sample)
+    while index < length:
+        lt = sample.find("<", index)
+        if lt < 0:
+            return
+        if sample.startswith("<!--", lt):
+            end = sample.find("-->", lt + 4)
+            index = length if end < 0 else end + 3
+            continue
+        name_start = lt + 1
+        if name_start >= length or not sample[name_start].isalpha():
+            end = sample.find(">", name_start)
+            index = length if end < 0 else end + 1
+            continue
+        cursor = name_start + 1
+        while cursor < length and (sample[cursor].isalnum() or sample[cursor] in ":-_"):
+            cursor += 1
+        while cursor < length:
+            while cursor < length and sample[cursor].isspace():
+                cursor += 1
+            if cursor >= length:
+                return
+            if sample[cursor] == ">":
+                cursor += 1
+                break
+            if sample[cursor] == "/":
+                cursor += 1
+                continue
+            attr_start = cursor
+            while cursor < length and not sample[cursor].isspace() and sample[cursor] not in "=/>":
+                cursor += 1
+            if cursor == attr_start:
+                cursor += 1
+                continue
+            attr_name = sample[attr_start:cursor]
+            while cursor < length and sample[cursor].isspace():
+                cursor += 1
+            value_start = cursor
+            value_end = cursor
+            if cursor < length and sample[cursor] == "=":
+                cursor += 1
+                while cursor < length and sample[cursor].isspace():
+                    cursor += 1
+                if cursor < length and sample[cursor] in "\"'":
+                    quote = sample[cursor]
+                    cursor += 1
+                    value_start = cursor
+                    close = sample.find(quote, cursor)
+                    if close < 0:
+                        value_end = length
+                        cursor = length
+                    else:
+                        value_end = close
+                        cursor = close + 1
+                else:
+                    value_start = cursor
+                    while (
+                        cursor < length
+                        and not sample[cursor].isspace()
+                        and sample[cursor] != ">"
+                    ):
+                        cursor += 1
+                    value_end = cursor
+            yield attr_name, value_start, value_end
+        index = cursor
+
+
+def _is_in_inline_event_attribute(sample: str, match_start: int) -> bool:
+    """Return True when the JS redirect match lies inside an HTML `on*` attribute value."""
+    for attr_name, value_start, value_end in _iter_html_attribute_spans(sample):
+        if value_start > match_start:
+            return False
+        if value_start <= match_start < value_end:
+            return bool(INLINE_EVENT_ATTR_RE.fullmatch(attr_name))
+    return False
+
+
+def _iter_safe_js_redirect_targets(sample: str, base_url: str = "") -> Iterator[str]:
+    """Yield executable JS redirect targets, skipping non-redirect handlers/attributes."""
+    for match in JS_REDIRECT_RE.finditer(sample):
+        if _is_ajax_error_redirect(sample, match.start()):
+            continue
+        if _is_in_inline_event_attribute(sample, match.start()):
+            continue
+        target = match.group(1).strip()
+        if not target:
+            continue
+        resolved = urljoin(base_url, target) if base_url else target
+        if is_logout_redirect_url(resolved):
+            continue
+        yield resolved
+
+
 def looks_like_login_html(html: str, base_url: str = "") -> bool:
     """Detect login redirects/forms before hidden `<script>` tags are stripped."""
     if not html:
@@ -109,12 +222,8 @@ def looks_like_login_html(html: str, base_url: str = "") -> bool:
     # Only treat them as evidence on short redirect stubs; normal pages may contain
     # AJAX 401 handlers or logout links that refer to login routes without redirecting.
     if len(html) < JS_REDIRECT_STUB_MAX_CHARS:
-        for match in JS_REDIRECT_RE.finditer(sample):
-            target = match.group(1).strip()
-            if not target:
-                continue
-            resolved = urljoin(base_url, target) if base_url else target
-            if _is_login_target_url(resolved) and not _is_ajax_error_redirect(sample, match.start()):
+        for resolved in _iter_safe_js_redirect_targets(sample, base_url):
+            if _is_login_target_url(resolved):
                 return True
     visible = strip_hidden_html(sample)
     return bool(LOGIN_PASSWORD_RE.search(visible) and "<form" in visible.lower())
@@ -192,11 +301,17 @@ class UrpBaseClient:
 
     @staticmethod
     def _is_interactive_sso_host(url: str) -> bool:
-        host = (urlparse(url).hostname or "").lower()
+        try:
+            host = (urlparse(url).hostname or "").lower().rstrip(".")
+        except ValueError:
+            return False
         return (
             host == "login.microsoftonline.com"
+            or host == "login.live.com"
             or host.endswith(".microsoftonline.com")
             or host.endswith(".msauth.net")
+            or host.endswith(".msftauth.net")
+            or host.endswith(".live.com")
         )
 
     @staticmethod
@@ -206,7 +321,7 @@ class UrpBaseClient:
             return True
         sample = resp.text[:50000] if resp.text else ""
         content_type = resp.headers.get("content-type", "").lower()
-        looks_json = "json" in content_type or sample.lstrip().startswith(("{", "["))
+        looks_json = _looks_like_json_body(sample, content_type)
         lowered_sample = sample.lower()
         looks_html = (
             "html" in content_type
@@ -222,6 +337,8 @@ class UrpBaseClient:
             and any(token in path for token in ("/login", "/signin"))
         ):
             return True
+        if looks_json:
+            return False
         return looks_like_login_html(sample, str(resp.url))
 
     def _ensure_urp_session_response(self, resp: httpx.Response, *, context: str) -> None:
@@ -275,11 +392,17 @@ class UrpBaseClient:
             if resp.status_code >= 400:
                 raise AppError("urp_fetch_failed", f"讀取 URP 頁面失敗（HTTP {resp.status_code}）。")
 
-            if (resp.url.host or "").lower() == URP_HOST and len(resp.text) < 2000:
-                js_redir = JS_REDIRECT_RE.search(resp.text)
-                if js_redir:
-                    current = urljoin(str(resp.url), js_redir.group(1))
-                    continue
+            if (resp.url.host or "").lower() == URP_HOST and len(resp.text) < JS_REDIRECT_STUB_MAX_CHARS:
+                sample = resp.text
+                content_type = resp.headers.get("content-type", "")
+                if not _looks_like_json_body(sample, content_type):
+                    next_url = next(
+                        _iter_safe_js_redirect_targets(sample, str(resp.url)),
+                        None,
+                    )
+                    if next_url is not None:
+                        current = next_url
+                        continue
 
             if (resp.url.host or "").lower() == IDENTITY_HOST:
                 raise AppError(

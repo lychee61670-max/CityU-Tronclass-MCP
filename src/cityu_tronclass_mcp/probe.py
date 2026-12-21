@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import ParseResult, parse_qs, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -42,6 +42,31 @@ def _is_sensitive_key(key: str) -> bool:
 
 def _sanitize_path(path: str) -> str:
     return sanitize_path_identifiers(path)
+
+
+def _safe_urlparse(url: str) -> ParseResult:
+    """Parse a URL without raising on malformed placeholder hosts."""
+    try:
+        return urlparse(url)
+    except ValueError:
+        pass
+    # Placeholder hosts such as "https://[your-host]:8080/api" are not valid IPv6
+    # literals, so urlparse raises ValueError. Rebuild a parseable form with the
+    # bracketed authority treated as a plain host so probing never crashes.
+    scheme, sep, rest = url.partition("://")
+    if sep:
+        cut = len(rest)
+        for marker in ("/", "?", "#"):
+            index = rest.find(marker)
+            if index != -1:
+                cut = min(cut, index)
+        authority = rest[:cut].replace("[", "").replace("]", "")
+        rebuilt = f"{scheme}://{authority}{rest[cut:]}"
+        try:
+            return urlparse(rebuilt)
+        except ValueError:
+            pass
+    return ParseResult("", "", "/", "", "", "")
 
 
 def _sanitize_probe_text(text: str, *, max_chars: int = 40) -> str:
@@ -128,7 +153,7 @@ def sanitize_structure(data: Any, *, max_depth: int = 6) -> Any:
         return "<float>"
     if isinstance(data, str):
         if URL_RE.match(data):
-            parsed = urlparse(data)
+            parsed = _safe_urlparse(data)
             safe_path = _sanitize_path(parsed.path or "/")
             return f"<url host={parsed.hostname or ''} path={safe_path}>"
         if ISO_DT_RE.match(data):
@@ -190,9 +215,10 @@ def _probe_json_endpoint(
     if resp.status_code == 200:
         try:
             payload = resp.json()
-            entry["schema"] = sanitize_structure(payload)
         except ValueError:
             entry["schema"] = "<non_json_body>"
+        else:
+            entry["schema"] = sanitize_structure(payload)
     return entry
 
 
@@ -201,7 +227,7 @@ def _extract_sanitized_nav_paths(html: str) -> list[str]:
     for match in NAV_URL_RE.findall(html):
         cleaned = match.split("?", 1)[0].split("#", 1)[0]
         if cleaned.startswith("http"):
-            parsed = urlparse(cleaned)
+            parsed = _safe_urlparse(cleaned)
             found.add(f"{parsed.scheme}://{parsed.hostname}{_sanitize_path(parsed.path)}")
         elif len(cleaned) > 3:
             found.add(_sanitize_path(cleaned))
@@ -333,7 +359,7 @@ def probe_urp_timetable(http_client: TronClassHttpClient) -> dict[str, Any]:
         "tables": tables_meta,
         "forms": forms_meta,
         "iframe_paths": [
-            _sanitize_path(urlparse(str(fr.get("src") or "")).path)
+            _sanitize_path(_safe_urlparse(str(fr.get("src") or "")).path)
             for fr in soup.find_all("iframe")
             if fr.get("src")
         ][:10],

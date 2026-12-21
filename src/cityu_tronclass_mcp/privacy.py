@@ -379,10 +379,85 @@ HTML_TAG_NAMES = frozenset(
         "use",
     }
 )
-HTML_TAG_RE = re.compile(
-    r"</?(?:(?:o|w|v|m|x):[A-Za-z][\w.-]*|(?:"
+_SINGLE_LETTER_HTML_TAGS = ("a", "b", "i", "p", "s", "u")
+_NAMESPACED_HTML_TAG_PATTERN = r"[owvmx]:[A-Za-z][\w.-]*"
+_HTML_TAG_NAME_PATTERN = (
+    r"(?:"
+    + _NAMESPACED_HTML_TAG_PATTERN
+    + "|"
     + "|".join(sorted(HTML_TAG_NAMES, key=len, reverse=True))
-    + r"))(?:\s(?:[^<>\"']|\"[^\"]*\"|'[^']*')*)?/?>",
+    + r")"
+)
+_OTHER_HTML_TAG_NAME_PATTERN = (
+    r"(?:"
+    + _NAMESPACED_HTML_TAG_PATTERN
+    + "|"
+    + "|".join(
+        sorted(HTML_TAG_NAMES - frozenset(_SINGLE_LETTER_HTML_TAGS), key=len, reverse=True)
+    )
+    + r")"
+)
+_SINGLE_HTML_TAG_NAME_PATTERN = "(?:" + "|".join(_SINGLE_LETTER_HTML_TAGS) + ")"
+_HTML_ATTR_NAME = r"[A-Za-z_:][\w:.-]*"
+_HTML_ATTR_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)"""
+_HTML_ATTR_WITH_VALUE = rf"{_HTML_ATTR_NAME}\s*=\s*{_HTML_ATTR_VALUE}"
+# Real HTML boolean attributes remain valid on single-letter tags, but arbitrary
+# bare words (for example `<i and j>` or `<b and c>`) must not be eaten as tags.
+_HTML_BOOLEAN_ATTR_NAMES = (
+    "allowfullscreen",
+    "async",
+    "autofocus",
+    "autoplay",
+    "checked",
+    "compact",
+    "contenteditable",
+    "controls",
+    "declare",
+    "default",
+    "defer",
+    "disabled",
+    "download",
+    "draggable",
+    "formnovalidate",
+    "hidden",
+    "inert",
+    "ismap",
+    "itemscope",
+    "loop",
+    "multiple",
+    "muted",
+    "nohref",
+    "nomodule",
+    "noresize",
+    "noshade",
+    "novalidate",
+    "nowrap",
+    "open",
+    "playsinline",
+    "popover",
+    "readonly",
+    "required",
+    "reversed",
+    "scoped",
+    "seamless",
+    "selected",
+    "spellcheck",
+    "translate",
+    "truespeed",
+    "typemustmatch",
+)
+_SINGLE_LETTER_HTML_ATTR_PATTERN = (
+    r"(?:"
+    + _HTML_ATTR_WITH_VALUE
+    + r"|(?:"
+    + "|".join(_HTML_BOOLEAN_ATTR_NAMES)
+    + r")(?=[\s/>]))"
+)
+_GENERAL_HTML_ATTR_PATTERN = rf"{_HTML_ATTR_NAME}(?:\s*=\s*{_HTML_ATTR_VALUE})?"
+HTML_TAG_RE = re.compile(
+    rf"</{_HTML_TAG_NAME_PATTERN}\s*>"
+    rf"|<{_SINGLE_HTML_TAG_NAME_PATTERN}(?:\s+{_SINGLE_LETTER_HTML_ATTR_PATTERN})*\s*/?>"
+    rf"|<{_OTHER_HTML_TAG_NAME_PATTERN}(?:\s+{_GENERAL_HTML_ATTR_PATTERN})*\s*/?>",
     re.IGNORECASE,
 )
 STUDENT_UID_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]{1,3}\d{5,}|\d{6,})(?![A-Za-z0-9])")

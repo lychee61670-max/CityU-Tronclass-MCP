@@ -4,6 +4,16 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.9.4.1] - 2026-12-21
+
+### Issue #14 audit hardening (43 fixes: 3 P0, 22 P1, 18 P2)
+- **Room booking**: Prevented false `submitted`/`urp_booking_failed` results on HTTP 200 JSON responses by treating unknown `status`/`result` values, bare numeric scalars, and extra error-code/message aliases conservatively, verifying against `/workflow/my` before reporting failure, and ignoring dormant `alert()`/policy banners once a new application is confirmed.
+- **Identity, cookies, privacy & setup**: Rejected non-ASCII cookie values at import, CDP capture, cookie-jar construction and persistence; kept mathematical inequalities intact when stripping HTML; made `userid` fall back after explicit student/login identifiers; compared setup tokens as UTF-8 bytes; preserved concurrent same-lineage cookie rotations and stopped treating Microsoft `live.com`/`msftauth.net` SSO redirects as disallowed hosts.
+- **TronClass, materials & downloads**: Fixed dotted filenames like `1. Syllabus.pdf` losing PDF validation, paginated `/api/my-courses`, repaired discussion reply slicing and `has_more`, hardened announcement/attendance paging and `globalData` user parsing, preserved extensions for Chinese-only download filenames, and completed the known file-extension whitelist.
+- **URP academic, Edurp, records & timetable**: Fixed workflow template descriptions and maintenance-page validation, rejected HTTP 200 error envelopes for graduation/Edurp data, skipped external Application Center tiles safely, improved vertical/banner table redaction, stripped hidden DOM and handled nested tables in thesis plans, added simplified-Chinese/English thesis detail labels, rejected unknown survey error dicts, skipped course-selection header/total rows, fixed English holiday labels, disabled option handling, overlapping-session merging and GPA/tuition table edge cases, hardened short-page redirect guards, and fixed thesis-search row headers and non-person `Name:` labels.
+- **Library Primo & calendar**: Classified singular Primo HTTP 200 error envelopes, zero-padded success codes and boolean/integer `status` values consistently, fixed loan ID priority/trimming, `renewStatus` and renewal-capability precedence, preserved single-object loan records while excluding summary-only ghost records, handled colonless/nested library-hours headings, and let richer calendar link titles override generic PDF labels.
+- **ICS, browser verification & probe**: Treated `.ics` directories as invalid output paths, wrapped browser verification network errors, parsed bracketed placeholder URLs safely without losing valid JSON payloads, and stopped probe error envelopes from confirming an invalid session.
+
 ## [0.9.4] - 2026-12-21
 
 ### Issue #13 post-release audit hardening

@@ -23,7 +23,13 @@ WEEK_NUMBER_RE = re.compile(r"(?:第\s*(\d+)\s*[周週]|Week\s*(\d+))", re.IGNOR
 DDMMYYYY_RE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})")
 TIME_SLOT_RE = re.compile(r"(\d{1,2}:\d{2})\s*[-–~]\s*(\d{1,2}:\d{2})")
 YEAR_4_RE = re.compile(r"(20\d{2})")
-WEEKDAY_TAIL_RE = re.compile(r"星期[日一二三四五六天]\s*(.*)")
+WEEKDAY_TAIL_RE = re.compile(
+    r"(?:星期[日一二三四五六天]|"
+    r"(?<![A-Za-z])(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|"
+    r"Mon|Tue(?:s)?|Wed(?:s)?|Thu(?:r(?:s)?)?|Fri|Sat|Sun)(?![A-Za-z])\.?)"
+    r"\s*[,，、:：;；]?\s*(.*)",
+    re.IGNORECASE,
+)
 
 
 class TimetableSession(BaseModel):
@@ -107,6 +113,14 @@ def option_value(option: Any) -> str:
     return " ".join(option.get_text(" ", strip=True).split())
 
 
+def _option_disabled(option: Tag) -> bool:
+    """Return True when an `<option>` or its ancestor `<optgroup>` is disabled."""
+    if option.has_attr("disabled"):
+        return True
+    optgroup = option.find_parent("optgroup")
+    return optgroup is not None and optgroup.has_attr("disabled")
+
+
 def extract_aspnet_form_state(soup: BeautifulSoup) -> dict[str, str]:
     """Extract ASP.NET WebForms hidden inputs and active select values."""
     form = soup.find("form")
@@ -131,13 +145,10 @@ def extract_aspnet_form_state(soup: BeautifulSoup) -> dict[str, str]:
         name = sel.get("name")
         if not name or sel.has_attr("disabled"):
             continue
-        options = sel.find_all("option")
-        selected = next(
-            (opt for opt in options if opt.has_attr("selected") and not opt.has_attr("disabled")),
-            None,
-        )
+        options = [opt for opt in sel.find_all("option") if not _option_disabled(opt)]
+        selected = next((opt for opt in options if opt.has_attr("selected")), None)
         if selected is None:
-            selected = next((opt for opt in options if not opt.has_attr("disabled")), None)
+            selected = options[0] if options else None
         if selected is not None:
             data[str(name)] = option_value(selected)
     for textarea in form.find_all("textarea"):
@@ -437,13 +448,16 @@ def merge_adjacent_sessions(
         ordered = sorted(group_items, key=_sort_key)
         current = ordered[0]
         for item in ordered[1:]:
-            gap = _time_sort_key(item.start_time) - _time_sort_key(current.end_time)
-            if 0 <= gap <= max_gap_minutes:
-                later_end = (
-                    item.end_time
-                    if _time_sort_key(item.end_time) >= _time_sort_key(current.end_time)
-                    else current.end_time
-                )
+            current_start_key = _time_sort_key(current.start_time)
+            current_end_key = _time_sort_key(current.end_time)
+            item_start_key = _time_sort_key(item.start_time)
+            item_end_key = _time_sort_key(item.end_time)
+            gap = item_start_key - current_end_key
+            if (
+                max(current_start_key, current_end_key, item_start_key, item_end_key) < 10**6
+                and gap <= max_gap_minutes
+            ):
+                later_end = item.end_time if item_end_key >= current_end_key else current.end_time
                 current = current.model_copy(update={"end_time": later_end})
             else:
                 merged_all.append(current)
@@ -510,7 +524,11 @@ def _schedule_field_name(select: Tag | None, fallback: str) -> str:
 def _selected_option_of(select: Tag | None) -> Tag | None:
     if select is None:
         return None
-    return select.find("option", selected=True) or select.find("option")
+    options = [opt for opt in select.find_all("option") if not _option_disabled(opt)]
+    for option in options:
+        if option.has_attr("selected"):
+            return option
+    return options[0] if options else None
 
 
 def _safe_year_key(value: str) -> str:
@@ -540,12 +558,13 @@ def _match_option_value(
     exact_value: str = "",
     key_fn: Any = _safe_year_key,
 ) -> str:
+    enabled_options = [opt for opt in options if not _option_disabled(opt)]
     if exact_value:
-        for opt in options:
+        for opt in enabled_options:
             value = option_value(opt)
             if value == exact_value:
                 return value
-    for opt in options:
+    for opt in enabled_options:
         value = option_value(opt)
         if key_fn(value) == target_key:
             return value

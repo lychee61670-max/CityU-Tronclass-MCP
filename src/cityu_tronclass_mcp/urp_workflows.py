@@ -29,6 +29,9 @@ _TEMPLATE_ID_HREF_RE = re.compile(r"templateId=\d+")
 _EN_TEMPLATE_HEADER_RE = re.compile(
     r"(?<![a-z])(?:workflows?|forms?|templates?)(?![a-z])"
 )
+_EN_WORKFLOW_LIST_HEADER_RE = re.compile(
+    r"(?<![a-z])(?:workflows?|forms?)(?![a-z])"
+)
 _TEMPLATE_STRONG_HEADERS = (
     "表單",
     "表单",
@@ -46,6 +49,19 @@ _TEMPLATE_HEADERS = (
     "申請",
     "申请",
 )
+_WORKFLOW_LIST_STRONG_HEADERS = (
+    "表單",
+    "表单",
+    "提交時間",
+    "提交时间",
+)
+_WORKFLOW_LIST_HEADERS = (
+    "標題",
+    "标题",
+    "申請",
+    "申请",
+)
+_NON_DESCRIPTION_DATA_TITLES = frozenset({"名稱", "名称", "操作", "name", "action"})
 
 
 def looks_like_workflow_list_page(html: str) -> bool:
@@ -53,27 +69,27 @@ def looks_like_workflow_list_page(html: str) -> bool:
     if not html or "<" not in html:
         return False
     soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
-    if soup.find("table") is None:
-        return False
-    headers = " ".join(th.get_text(" ", strip=True) for th in soup.find_all("th")).lower()
-    if not headers:
+    for table in soup.find_all("table"):
+        header_cells = table.find_all("th")
+        if not header_cells:
+            first_row = table.find("tr")
+            if first_row is None:
+                continue
+            header_cells = first_row.find_all("td", recursive=False)
+        if len(header_cells) < 2:
+            continue
         headers = " ".join(
-            td.get_text(" ", strip=True) for td in soup.find_all("td")[:20]
+            " ".join(cell.get_text(" ", strip=True).split())
+            for cell in header_cells
         ).lower()
-    markers = (
-        "標題",
-        "标题",
-        "表單",
-        "表单",
-        "申請",
-        "申请",
-        "提交時間",
-        "提交时间",
-        "workflow",
-        "form",
-    )
-    if any(marker in headers for marker in markers):
-        return True
+        if not headers:
+            continue
+        if any(marker in headers for marker in _WORKFLOW_LIST_STRONG_HEADERS):
+            return True
+        if _EN_WORKFLOW_LIST_HEADER_RE.search(headers):
+            return True
+        if sum(1 for marker in _WORKFLOW_LIST_HEADERS if marker in headers) >= 2:
+            return True
     # Accept real workflow links only when they live inside a table, not in script text.
     for link in soup.find_all("a", href=True):
         if "history-task" not in str(link.get("href") or ""):
@@ -98,8 +114,8 @@ def looks_like_workflow_template_list_page(html: str) -> bool:
             if first_row is None:
                 continue
             header_cells = first_row.find_all("td", recursive=False)
-            if len(header_cells) < 2:
-                continue
+        if len(header_cells) < 2:
+            continue
         headers = " ".join(
             " ".join(cell.get_text(" ", strip=True).split())
             for cell in header_cells
@@ -163,7 +179,7 @@ def parse_workflow_templates(html: str) -> list[dict[str, Any]]:
                 if name_el is not None:
                     name = _clean(name_el.get_text(" ", strip=True), max_chars=300)
             desc_cell = cell.find_next_sibling("td")
-            if desc_cell is not None:
+            if desc_cell is not None and not _looks_like_template_name_or_action_cell(desc_cell):
                 description = _clean(desc_cell.get_text(" ", strip=True), max_chars=600)
         if not name:
             row = link.find_parent("tr")
@@ -179,6 +195,19 @@ def parse_workflow_templates(html: str) -> list[dict[str, Any]]:
             )
         )
     return templates
+
+
+def _looks_like_template_name_or_action_cell(cell: Any) -> bool:
+    """Return True when a sibling <td> belongs to another template row, not a description."""
+    classes = cell.get("class") or []
+    if "form-template-name" in classes or cell.select_one(".form-template-name") is not None:
+        return True
+    for anchor in cell.find_all("a", href=True):
+        if "templateId=" in str(anchor.get("href") or ""):
+            return True
+    titles = [str(cell.get("data-title") or "")]
+    titles.extend(str(node.get("data-title") or "") for node in cell.find_all(attrs={"data-title": True}))
+    return any(title.strip().lower() in _NON_DESCRIPTION_DATA_TITLES for title in titles)
 
 
 def parse_my_workflow_applications(html: str) -> list[dict[str, Any]]:
@@ -307,6 +336,12 @@ class UrpWorkflowsMixin(UrpBaseClient):
         with self._session_client() as client:
             list_resp = self._follow_urp_url(client, WORKFLOW_LIST_URL)
             all_templates = parse_workflow_templates(list_resp.text)
+            if not all_templates and not looks_like_workflow_template_list_page(list_resp.text):
+                raise AppError(
+                    "urp_parse_error",
+                    "URP 服務申請表單列表頁面結構異常（可能為維護或錯誤頁），無法確認可用表單。",
+                    hint="請稍後重試，或由使用者本人登入 URP 服務申請頁面查看。",
+                )
             template = next(
                 (item for item in all_templates if str(item.get("template_id")) == str(template_id)),
                 None,

@@ -20,6 +20,7 @@ from .urp_academic import (
     SURVEY_MANAGEMENT_API_URL,
     SURVEY_SERVICE_API_URL,
     THESIS_BASE_URL,
+    ensure_json_not_error_envelope,
     parse_graduation_documents,
     parse_graduation_status,
     parse_student_registration_html,
@@ -51,6 +52,7 @@ class UrpEdurpMixin(UrpBaseClient):
             "not_found",
             "urp_fetch_failed",
             "too_many_redirects",
+            "disallowed_host",
         }
     )
 
@@ -84,6 +86,25 @@ class UrpEdurpMixin(UrpBaseClient):
         self._ensure_allowed_host(app_url)
         return self._follow_urp_url(client, app_url)
 
+    @staticmethod
+    def _is_allowed_edurp_candidate_url(url: str) -> bool:
+        """Return True only when opening the candidate would target ALLOWED_AUTH_HOSTS."""
+        candidate = str(url or "").strip()
+        if not candidate:
+            return False
+        try:
+            parsed = urlparse(candidate)
+            service_values = parse_qs(parsed.query).get("service", [])
+            target = (
+                service_values[0]
+                if (parsed.hostname or "").lower() == IDENTITY_HOST and service_values
+                else candidate
+            )
+            UrpBaseClient._ensure_allowed_host(target)
+        except (AppError, ValueError):
+            return False
+        return True
+
     def _iter_edurp_campus_app_urls(self) -> list[str]:
         """Enumerate raw Application Center URLs when the TronClass client exposes them."""
 
@@ -98,6 +119,10 @@ class UrpEdurpMixin(UrpBaseClient):
             return []
         try:
             data, _ = fetcher()
+        except AppError as exc:
+            if exc.code in {"needs_browser_sso", "network_error"}:
+                raise
+            return []
         except Exception:
             return []
         if isinstance(data, list):
@@ -150,6 +175,8 @@ class UrpEdurpMixin(UrpBaseClient):
                         break
                 if not raw_url or raw_url in seen:
                     continue
+                if not self._is_allowed_edurp_candidate_url(raw_url):
+                    continue
                 labels = " ".join(
                     str(item.get(key) or "")
                     for key in ("traditional_name", "name", "english_name", "code")
@@ -177,6 +204,8 @@ class UrpEdurpMixin(UrpBaseClient):
             if not app_url or app_url in tried_urls:
                 continue
             tried_urls.add(app_url)
+            if not self._is_allowed_edurp_candidate_url(app_url):
+                continue
             try:
                 candidate_resp = self._open_edurp_candidate_url(client, app_url)
             except AppError as exc:
@@ -195,13 +224,19 @@ class UrpEdurpMixin(UrpBaseClient):
                 break
         if not other:
             tc = self._get_tronclass()
-            for keywords in self._EDURP_CANDIDATE_KEYWORD_GROUPS:
+            find_app_url = getattr(tc, "find_campus_app_url", None)
+            keyword_groups = (
+                self._EDURP_CANDIDATE_KEYWORD_GROUPS if callable(find_app_url) else ()
+            )
+            for keywords in keyword_groups:
                 app_url = ""
                 try:
-                    app_url = tc.find_campus_app_url(keywords) or ""
+                    app_url = find_app_url(keywords) or ""
                     if not app_url or app_url in tried_urls:
                         continue
                     tried_urls.add(app_url)
+                    if not self._is_allowed_edurp_candidate_url(app_url):
+                        continue
                     candidate_resp = self._open_edurp_candidate_url(client, app_url)
                 except AppError as exc:
                     if exc.code in self._EDURP_CANDIDATE_ERROR_CODES:
@@ -240,6 +275,12 @@ class UrpEdurpMixin(UrpBaseClient):
                 f"URP Edurp 登入失敗（HTTP {login_resp.status_code}）。",
                 hint="請執行 `cityu-tronclass-mcp login-browser` 更新 URP 會話後重試。",
             )
+        try:
+            login_payload = login_resp.json()
+        except ValueError:
+            login_payload = None
+        if isinstance(login_payload, dict):
+            ensure_json_not_error_envelope(login_payload, context="URP Edurp 登入")
 
     def _edurp_get_json(
         self,
@@ -733,10 +774,17 @@ class UrpEdurpMixin(UrpBaseClient):
                 self._ensure_urp_session_response(seme_type_resp, context="URP 教學評價學期")
                 if seme_type_resp.status_code == 200:
                     try:
-                        seme_type = str(seme_type_resp.json() or "")
-                        semester_type_available = True
+                        seme_raw = seme_type_resp.json()
                     except ValueError:
-                        seme_type = ""
+                        seme_raw = None
+                    if isinstance(seme_raw, str):
+                        candidate = seme_raw.strip()
+                        if candidate:
+                            seme_type = candidate
+                            semester_type_available = True
+                    elif isinstance(seme_raw, int) and not isinstance(seme_raw, bool):
+                        seme_type = str(seme_raw)
+                        semester_type_available = True
             pending_resp = self._request_get(
                 client,
                 f"{SURVEY_SERVICE_API_URL}/plans/me/canWrite",

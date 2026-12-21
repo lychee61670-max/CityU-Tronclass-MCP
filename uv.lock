@@ -190,7 +190,7 @@ wheels = [
 
 [[package]]
 name = "cityu-tronclass-mcp"
-version = "0.9.4"
+version = "0.9.4.1"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },

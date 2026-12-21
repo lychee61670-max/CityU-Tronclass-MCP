@@ -42,6 +42,7 @@ from .http_client import (
     ensure_allowed_url,
     install_scoped_cookie_jar,
     is_login_redirect_url,
+    is_valid_ascii_cookie,
 )
 from .tronclass import LOAD_APPS_UID_RE
 from .vault import (
@@ -192,7 +193,12 @@ def filter_allowed_cdp_cookies(
         value = str(item.get("value") or "")
         raw_domain = str(item.get("domain") or "").strip().lower()
         normalized = raw_domain.lstrip(".")
-        if not name or not value or normalized not in allowed:
+        if (
+            not name
+            or not value
+            or normalized not in allowed
+            or not is_valid_ascii_cookie(name, value)
+        ):
             continue
         domain_scoped = raw_domain.startswith(".")
         raw_host_only = item.get("hostOnly")
@@ -509,13 +515,13 @@ def _account_identifier_from_user_payload(payload: Any) -> str:
     preferred_keys = (
         "userno",
         "username",
-        "userid",
         "loginname",
         "studentid",
         "studentno",
         "studentnumber",
         "account",
         "login",
+        "userid",
     )
     container_keys = {
         "user",
@@ -571,7 +577,13 @@ def _verify_and_find_timetable_url(
         trust_env=False,
     ) as client:
         install_scoped_cookie_jar(client)
-        sem = client.get(f"{BASE_URL}/api/my-semesters")
+        try:
+            sem = client.get(f"{BASE_URL}/api/my-semesters")
+        except httpx.HTTPError as exc:
+            raise AppError(
+                "network_error",
+                f"連接 TronClass 驗證伺服器失敗：{type(exc).__name__}",
+            ) from exc
         if sem.status_code != 200:
             raise AppError(
                 "auth_verify_failed",
