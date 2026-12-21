@@ -171,7 +171,39 @@ def test_filter_allowed_cdp_cookies_uses_security_and_expiry_deterministically(
 class _FakeProc:
     pid = 987654
 
-    def poll(self) -> None:
+    def __init__(self) -> None:
+        self.args: list[str] = []
+        self._returncode: int | None = None
+
+    def poll(self) -> int | None:
+        return self._returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self._returncode if self._returncode is not None else 0
+
+    def communicate(
+        self,
+        input: bytes | None = None,
+        timeout: float | None = None,
+    ) -> tuple[bytes, bytes]:
+        self._returncode = 0
+        return b"", b""
+
+    def kill(self) -> None:
+        return None
+
+    def terminate(self) -> None:
+        return None
+
+    def __enter__(self) -> _FakeProc:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: Any,
+    ) -> None:
         return None
 
 

@@ -120,6 +120,15 @@ class BearerTokenASGIApp:
 
 
 _DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_IPV4_MAPPED_PREFIX = b"\x00" * 10 + b"\xff\xff"
+
+
+def _format_ipv6_address(address: ipaddress.IPv6Address) -> str:
+    """Return a cross-Python canonical IPv6 literal, preserving IPv4-mapped dotted form."""
+    packed = address.packed
+    if packed[:12] == _IPV4_MAPPED_PREFIX:
+        return f"::ffff:{ipaddress.IPv4Address(packed[12:])}"
+    return address.compressed
 
 
 def _canonical_host_literal(raw_host: str) -> str:
@@ -131,7 +140,7 @@ def _canonical_host_literal(raw_host: str) -> str:
     except ValueError:
         return cleaned
     if isinstance(parsed_ip, ipaddress.IPv6Address):
-        return f"[{parsed_ip.compressed}]"
+        return f"[{_format_ipv6_address(parsed_ip)}]"
     return str(parsed_ip)
 
 
@@ -198,7 +207,7 @@ def _parse_host_authority(raw_value: str) -> tuple[str, int | None] | None:
             ipv6 = ipaddress.IPv6Address(inner)
         except ValueError:
             return None
-        host = f"[{ipv6.compressed}]"
+        host = f"[{_format_ipv6_address(ipv6)}]"
         if not rest:
             return host, None
         if not rest.startswith(":"):
@@ -297,7 +306,7 @@ def _expand_host_patterns(raw_entry: str) -> list[_AuthorityPattern]:
             ipv6 = ipaddress.IPv6Address(inner)
         except ValueError:
             raise AppError("invalid_allowed_hosts", f"IPv6 Host 格式無效：{raw_entry}") from None
-        host = f"[{ipv6.compressed}]"
+        host = f"[{_format_ipv6_address(ipv6)}]"
         rest = entry[bracket_end + 1 :]
         if not rest or rest == ":*":
             return [_AuthorityPattern(host, None, True)]
@@ -312,7 +321,7 @@ def _expand_host_patterns(raw_entry: str) -> list[_AuthorityPattern]:
             ipv6 = ipaddress.IPv6Address(entry)
         except ValueError:
             raise AppError("invalid_allowed_hosts", f"IPv6 Host 格式無效：{raw_entry}") from None
-        host = f"[{ipv6.compressed}]"
+        host = f"[{_format_ipv6_address(ipv6)}]"
         return [_AuthorityPattern(host, None, True)]
     port: int | None = None
     wildcard_port = True

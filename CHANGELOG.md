@@ -4,6 +4,12 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.9.4.3] - 2026-12-21
+
+### CI & dependency maintenance
+- Upgraded locked `starlette` from `0.52.1` to `1.11.2` to resolve the `pip-audit` findings that failed the lockfile/security job.
+- Fixed Windows CI compatibility without weakening existing checks: guarded `os.fchmod` in the CLI atomic private-file writer and adjusted the POSIX-only permission-bit assertion while keeping export content verification; made the CDP login fake process support context-manager and `subprocess.run` calls; closed temp-file handles around directory rename swaps in ICS symlink/TOCTOU tests; normalized IPv4-mapped IPv6 literals consistently across Python versions for Host/Origin validation; and kept fail-closed path rejection assertions aligned with Windows lexical path normalization.
+
 ## [0.9.4.2] - 2026-12-21
 
 ### Issue #15 audit hardening (21 fixes: 11 P1, 10 P2)

@@ -7,6 +7,7 @@ import builtins
 import contextlib
 import json
 import stat
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -790,7 +791,12 @@ def test_p2_21_cli_error_stream_atomic_export_and_rooms_yes(
     monkeypatch.setenv("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "network-cli-strong-passphrase-123")
     rc = cli.main(["export-session", "--out", str(out_path)])
     assert rc == 0
-    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+    exported = json.loads(out_path.read_text(encoding="utf-8"))
+    assert exported["format"] == "CITYU-MCP-SESSION-V1"
+    assert exported["salt"]
+    assert exported["payload"]
     assert json.loads(capsys.readouterr().out)["ok"] is True
     assert not list(tmp_path.glob(".tmp-*.part"))
 

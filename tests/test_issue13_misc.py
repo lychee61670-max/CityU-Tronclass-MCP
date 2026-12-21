@@ -274,8 +274,16 @@ def test_p2_01_write_ics_file_revalidates_parent_before_atomic_replace(
         fd, name = real_mkstemp(*args, **kwargs)
         if not swapped["done"]:
             swapped["done"] = True
+            # Windows cannot rename a directory that still contains an open file.
+            # Release the handle around the swap, then reopen the already-created
+            # temp file at its moved location so the product revalidation path runs.
+            os.close(fd)
             sub.rename(allowed_root / "sub_moved")
             sub.symlink_to(outside, target_is_directory=True)
+            fd = os.open(
+                allowed_root / "sub_moved" / Path(name).name,
+                os.O_WRONLY | getattr(os, "O_BINARY", 0),
+            )
         return fd, name
 
     monkeypatch.setattr(ics_export.tempfile, "mkstemp", swapping_mkstemp)

@@ -70,8 +70,9 @@ def _write_private_text_atomic(path: Path, text: str) -> None:
     temp_path = Path(temp_name)
     try:
         with os.fdopen(fd, "wb") as fh:
-            with contextlib.suppress(OSError):
-                os.fchmod(fh.fileno(), 0o600)
+            if hasattr(os, "fchmod"):
+                with contextlib.suppress(OSError):
+                    os.fchmod(fh.fileno(), 0o600)
             fh.write(text.encode("utf-8"))
             fh.flush()
             with contextlib.suppress(OSError):
