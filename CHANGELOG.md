@@ -4,6 +4,17 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.9.4.5] - 2026-12-22
+
+### Full audit hardening (Issue #16 + Issue #12 residuals)
+- **Room booking**: Normalized booking response keys and error aliases (`ok`/`success`/`isSuccess`/`status`/`result`, `ErrMsg`/`err_msg`/`ErrorMsg`/`is_success`, etc.) so unknown or contradictory values force `/workflow/my` verification and rejected responses can no longer return `submitted: true`; fixed 3xx/list drift handling, error-message selection, nested workflow-table parsing, hidden/simplified template parsing, and 10-minute availability grid alignment with second-level past-time checks.
+- **TronClass & courseware**: Fixed echoed over-sized page sizes silently truncating courses, attendance, and announcements; added attendance pagination circuit breakers; hardened JS ASI and app URL parsing; restored text extraction for `.text`/`.mdown`/`.mkd`/`.markdown`; treated integer `allow_download: 0` as disabled; corrected CLI document-parser install hints.
+- **URP academic & Edurp**: Fixed thesis-plan placeholders and Chinese/English variants, vertical tables with `colspan` rows, study-map unpublished filtering, graduation-status error responses, survey error envelopes, case-insensitive login redirects, evaluation pending-ID handling, non-ASCII access tokens, graduation link host checks, JS comment/null handling, and probe dict-key redaction.
+- **URP service applications & room booking**: Added a one-time, strictly validated URP ICAN/NINJA portal session bootstrap via the TronClass「服務申請」application entry when `/urp/ican/...` redirects to `/urp/login`, persisting `NINJA_SESSION`/`NINJA_LANG` cookies so service-application and seminar-room workflows work after `login-browser` without silent empty results; rejects logout (including percent-encoded variants), external or interactive-SSO redirects, and keeps ICAN retries on URP/Identity hosts.
+- **Library & public sources**: Fixed Primo error-message priority and list metadata fallback; sanitized and bounded Primo error text; fixed opening-hours colon parsing, calendar title precedence, malformed-link/redirect handling, registry link validation, calendar cache locking, and empty redirect `Location` errors.
+- **Network, privacy, runtime & protocol**: Hardened URL validation (whitespace/control characters, signed status codes, `200 OK`, negated error phrases, logout URL detection, CDP deadlines and malformed JSON), removed bare `extension` over-redaction, fixed HTML doctype/XML/unquoted attributes, rejected NUL and malformed IPv6 scope inputs, hardened debug scrubbing and confirmation fingerprints, protected corrupted vaults from overwrite, synchronized browser-profile logout locking, hardened Windows cache permissions, and stopped duplicating `structuredContent` for tools without an output schema.
+- **Docs & release**: Corrected README/SECURITY/CONTRIBUTING/SKILL wording, removed nonexistent `disconnect` mention, added cross-platform release test gates, and synchronized the package, Docker, lockfile, and changelog to `0.9.4.5`.
+
 ## [0.9.4.4] - 2026-12-21
 
 ### CI compatibility fix
@@ -78,7 +89,7 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 ### Changed (Packaging)
 - **Optional CLI document parsers (`[cli-docs]`)**: Moved CLI-only `python-docx` and `python-pptx` out of core dependencies into `cityu-tronclass-mcp[cli-docs]` with lazy loading in `materials.py` and an actionable `missing_optional_dependency` hint, keeping standard MCP server installs lean. Explicitly declared direct runtime dependencies `anyio` and `starlette`.
-- **Bundled agent skill & Claude Code installer**: Packaged `skills/cityu-tronclass/SKILL.md` inside wheel distributions (`cityu-tronclass-mcp skill export [--out ...]`) and added `--client claude-code` (`~/.claude.json`) to `connect` / `disconnect`.
+- **Bundled agent skill & Claude Code installer**: Packaged `skills/cityu-tronclass/SKILL.md` inside wheel distributions (`cityu-tronclass-mcp skill export [--out ...]`) and added `--client claude-code` (`~/.claude.json`) to `connect`.
 
 ### Security & Correctness (Issue #11 audit)
 - **Primo VE library account & login**: Normalized `PRIMO_SAFE_KEYS` to match `normalize_key_name()` so whitelisted loan/request/fine fields and `fineSum` are preserved while sensitive fields remain blocked. Enforced cookie expiry and Primo-only host isolation in `LibraryAccountClient`, excluded `login.cityu.edu.mo` CAS cookies from `session.enc` persistence, refactored `login-library` into a single browser-level CDP polling loop with target refresh and rate-limited private-API verification on Primo cookie changes, and aligned `vault.status()` (`logged_in` / `tronclass_session`) with TronClass readiness.

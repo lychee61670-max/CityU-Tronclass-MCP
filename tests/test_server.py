@@ -6,11 +6,21 @@ import asyncio
 import json
 import tomllib
 from pathlib import Path
+from typing import Any
 
 from cityu_tronclass_mcp.clients import connect_client
 from cityu_tronclass_mcp.config import resolve_paths
 from cityu_tronclass_mcp.server import build_server
 from cityu_tronclass_mcp.vault import SessionVault
+
+
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
 
 
 def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -> None:
@@ -106,17 +116,18 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         assert ann.read_only_hint is True
         assert ann.destructive_hint is False
 
-    # Unauthenticated tool call must set is_error=True while preserving structured_content
+    # Unauthenticated tool call must set is_error=True and omit structured_content.
     res = asyncio.run(server.call_tool("list_semesters", {}))
     assert res.is_error is True
-    assert res.structured_content is not None
-    assert res.structured_content["ok"] is False
-    assert res.structured_content["error"]["code"] == "not_authenticated"
+    assert res.structured_content is None
+    res_payload = _tool_payload(res)
+    assert res_payload["ok"] is False
+    assert res_payload["error"]["code"] == "not_authenticated"
 
     # get_capabilities must list all 60 tools cleanly and must not leak local filesystem paths
     cap = asyncio.run(server.call_tool("get_capabilities", {}))
     assert cap.is_error is False
-    cap_data = cap.structured_content or {}
+    cap_data = _tool_payload(cap)
     assert "session_file" not in cap_data.get("auth", {})
     enumerated = (
         {"get_capabilities"}

@@ -460,10 +460,19 @@ def _lexical_absolute(path: Path) -> Path:
     return Path.cwd() / expanded
 
 
+def _reject_nul_output_path(path: str | Path) -> None:
+    if "\x00" in str(path):
+        raise AppError(
+            "invalid_output_path",
+            "匯出路徑不可包含 NUL 字元。",
+        )
+
+
 def _is_symlink_checked(path: Path) -> bool:
+    _reject_nul_output_path(path)
     try:
         return path.is_symlink()
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise AppError(
             "invalid_output_path",
             f"無法安全檢查匯出路徑：{path}",
@@ -471,9 +480,10 @@ def _is_symlink_checked(path: Path) -> bool:
 
 
 def _resolve_checked(path: Path) -> Path:
+    _reject_nul_output_path(path)
     try:
         return path.resolve()
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise AppError(
             "invalid_output_path",
             f"無法解析匯出路徑：{path}",
@@ -499,6 +509,7 @@ def _reject_symlink_components(
     (for example macOS ``/tmp -> private/tmp`` or a symlinked ``~/Downloads``), but any
     symlink below the matched root is still rejected.
     """
+    _reject_nul_output_path(path)
     absolute = _lexical_absolute(path)
     parts = absolute.parts
     if not parts:
@@ -593,6 +604,7 @@ def _reject_symlink_components(
 def _resolve_allowed_root_pairs(raw_roots: list[Path]) -> list[tuple[Path, Path]]:
     pairs: list[tuple[Path, Path]] = []
     for root in raw_roots:
+        _reject_nul_output_path(root)
         expanded = Path(root).expanduser()
         if _is_fs_root(expanded):
             continue
@@ -666,6 +678,7 @@ def resolve_safe_ics_output_path(
     include_cwd: bool = False,
 ) -> tuple[Path, Path]:
     """Validate an .ics output path against allowed roots, suffix, and overwrite policy."""
+    _reject_nul_output_path(output_path)
     raw = output_path.strip()
     if not raw:
         raise AppError("invalid_output_path", "輸出路徑不可為空。")
@@ -730,6 +743,7 @@ def _validate_ics_write_target(
     *,
     allowed_roots: list[Path] | None = None,
 ) -> Path:
+    _reject_nul_output_path(output_path)
     candidate = Path(output_path).expanduser()
     if candidate.suffix.lower() != ".ics":
         raise AppError(
@@ -814,6 +828,7 @@ def write_ics_file(
     allowed_roots: list[Path] | None = None,
 ) -> Path:
     """Atomically write .ics content preserving CRLF line endings."""
+    _reject_nul_output_path(output_path)
     resolved = _validate_ics_write_target(output_path, allowed_roots=allowed_roots)
     resolved.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".ics_", suffix=".tmp", dir=str(resolved.parent))

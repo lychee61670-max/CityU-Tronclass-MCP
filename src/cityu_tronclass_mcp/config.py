@@ -6,11 +6,17 @@ import contextlib
 import functools
 import os
 import ssl
+import subprocess
+import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import truststore
 from platformdirs import user_cache_dir, user_data_dir
+
+from .errors import AppError
 
 APP_NAME = "cityu-tronclass-mcp"
 BASE_URL = "https://tronclass.cityu.edu.mo"
@@ -54,6 +60,10 @@ DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+_ACL_LOCK = threading.Lock()
+_ACL_APPLIED_DIRS: set[Path] = set()
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+_ORIGINAL_SUBPROCESS_POPEN = subprocess.Popen
 
 
 @dataclass(frozen=True)
@@ -92,25 +102,129 @@ def configured_rpm(env_name: str, default: int) -> int:
     return max(1, min(parsed, 600))
 
 
+def _apply_owner_only_permissions(
+    path: Path,
+    *,
+    applied_dirs: set[Path],
+    lock: threading.Lock,
+    subprocess_module: Any,
+) -> bool:
+    if sys.platform == "win32":
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return False
+        # Apply inheritable owner-only ACL once per directory; child files inherit automatically.
+        dir_target = resolved if path.is_dir() else resolved.parent
+        with lock:
+            if dir_target in applied_dirs or (not path.is_dir() and resolved in applied_dirs):
+                return True
+        username = os.environ.get("USERNAME", "").strip()
+        if not username:
+            with contextlib.suppress(OSError):
+                username = os.getlogin()
+        domain = os.environ.get("USERDOMAIN", "").strip()
+        principal = f"{domain}\\{username}" if (domain and username and "\\" not in username) else username
+        if not principal:
+            return False
+        target_str = str(dir_target)
+        perm = f"{principal}:(OI)(CI)(F)"
+        try:
+            args = ["icacls", target_str, "/inheritance:r", "/grant:r", perm]
+            run = subprocess_module.run
+            if run is not _ORIGINAL_SUBPROCESS_RUN or subprocess_module is not subprocess:
+                completed = run(
+                    args,
+                    check=False,
+                    capture_output=True,
+                    timeout=10,
+                )
+            else:
+                process = _ORIGINAL_SUBPROCESS_POPEN(
+                    args,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
+                )
+                try:
+                    process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        process.kill()
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        process.communicate()
+                    completed = subprocess.CompletedProcess(args, returncode=-1)
+                else:
+                    completed = subprocess.CompletedProcess(
+                        args,
+                        returncode=process.returncode,
+                    )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if completed.returncode != 0:
+            return False
+        with lock:
+            applied_dirs.add(dir_target)
+        return True
+    try:
+        os.chmod(path, 0o700 if path.is_dir() else 0o600)
+    except OSError:
+        return False
+    return True
+
+
+def restrict_path_permissions(path: Path) -> bool:
+    """Restrict a directory/file to the current user (0700/0600 POSIX or owner-only ACL)."""
+    return _apply_owner_only_permissions(
+        path,
+        applied_dirs=_ACL_APPLIED_DIRS,
+        lock=_ACL_LOCK,
+        subprocess_module=subprocess,
+    )
+
+
 def _ensure_private_dir(path: Path) -> None:
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(path, 0o700)
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise AppError(
+            "local_storage_unavailable",
+            f"無法建立本地儲存目錄：{path}",
+            hint=(
+                "請確認 CITYU_TRONCLASS_MCP_HOME（或系統預設資料目錄）"
+                "指向可寫入的本機目錄，而非檔案或唯讀路徑。"
+            ),
+        ) from exc
+    if not restrict_path_permissions(path):
+        raise AppError(
+            "vault_permissions_failed",
+            f"無法將本地目錄限制為僅目前使用者可存取：{path}",
+            hint="請確認本地資料與快取目錄位於支援檔案權限的磁碟。",
+        )
 
 
 def resolve_paths() -> AppPaths:
     """Return local application directories, honoring CITYU_TRONCLASS_MCP_HOME."""
     override = os.environ.get("CITYU_TRONCLASS_MCP_HOME", "").strip()
-    if override:
-        root = Path(override).expanduser().resolve()
-        data_dir = root / "data"
-        cache_dir = root / "cache"
-    else:
-        data_dir = Path(user_data_dir(APP_NAME, appauthor=False))
-        cache_dir = Path(user_cache_dir(APP_NAME, appauthor=False))
+    try:
+        if override:
+            root = Path(override).expanduser().resolve()
+            data_dir = root / "data"
+            cache_dir = root / "cache"
+        else:
+            data_dir = Path(user_data_dir(APP_NAME, appauthor=False))
+            cache_dir = Path(user_cache_dir(APP_NAME, appauthor=False))
 
-    _ensure_private_dir(data_dir)
-    _ensure_private_dir(cache_dir)
+        _ensure_private_dir(data_dir)
+        _ensure_private_dir(cache_dir)
+    except AppError:
+        raise
+    except OSError as exc:
+        raise AppError(
+            "local_storage_unavailable",
+            "無法初始化本地儲存目錄。",
+            hint="請確認 CITYU_TRONCLASS_MCP_HOME（或系統預設資料目錄）指向可寫入的本機目錄。",
+        ) from exc
     return AppPaths(data_dir=data_dir, cache_dir=cache_dir)
 
 

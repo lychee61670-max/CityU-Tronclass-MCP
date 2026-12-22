@@ -10,6 +10,7 @@ import sys
 import time
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import anyio
 import httpx
@@ -28,6 +29,15 @@ from cityu_tronclass_mcp.tronclass import TronClassClient, _scrub_sensitive_fiel
 from cityu_tronclass_mcp.urp_base import UrpBaseClient
 from cityu_tronclass_mcp.urp_timetable import TimetableSession
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
+
+
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
 
 
 def test_issue1_item1_mcp_ics_sandbox_rejects_cwd_and_fs_roots(
@@ -647,7 +657,7 @@ def test_issue1_items15_16_17_18_ics_omit_content_debug_stderr_backup_and_capabi
         )
     )
     assert export_res.is_error is False
-    data = export_res.structured_content or {}
+    data = _tool_payload(export_res)
     assert "ics_content" not in data
     assert data.get("ics_content_omitted") is True
     assert Path(data["output_path"]).is_file()
@@ -668,6 +678,6 @@ def test_issue1_items15_16_17_18_ics_omit_content_debug_stderr_backup_and_capabi
 
     # #18: dynamic capabilities equal registered tools
     tools = {t.name for t in asyncio.run(srv.list_tools())}
-    caps = asyncio.run(srv.call_tool("get_capabilities", {})).structured_content or {}
+    caps = _tool_payload(asyncio.run(srv.call_tool("get_capabilities", {})))
     assert ({"get_capabilities"} | set(caps["public_tools"]) | set(caps["authenticated_tools"])) == tools
     assert sys.version_info >= (3, 11)

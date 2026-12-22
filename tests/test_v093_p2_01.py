@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,15 @@ BOOKING_ARGS = {
     "room_id": "HLG101",
     "purpose": "自習",
 }
+
+
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
 
 
 def _seed_vault() -> SessionVault:
@@ -144,7 +154,7 @@ def _build_server(vault: SessionVault, rooms: object) -> Any:
 def _preview(srv: Any) -> str:
     result = asyncio.run(srv.call_tool("preview_seminar_room_booking", BOOKING_ARGS))
     assert result.is_error is False
-    return str(result.structured_content["confirmation_token"])  # type: ignore[index]
+    return str(_tool_payload(result)["confirmation_token"])
 
 
 def test_p2_01_tampered_params_rejected_before_service_call(isolated_env: Path) -> None:
@@ -160,7 +170,7 @@ def test_p2_01_tampered_params_rejected_before_service_call(isolated_env: Path) 
         )
     )
     assert changed.is_error is True
-    assert changed.structured_content["error"]["code"] == "confirmation_mismatch"  # type: ignore[index]
+    assert _tool_payload(changed)["error"]["code"] == "confirmation_mismatch"
     assert rooms.submit_calls == 0
 
     # A mismatched attempt must not burn the still-valid preview token.
@@ -171,7 +181,7 @@ def test_p2_01_tampered_params_rejected_before_service_call(isolated_env: Path) 
         )
     )
     assert submitted.is_error is False
-    assert submitted.structured_content["status"] == "submitted"  # type: ignore[index]
+    assert _tool_payload(submitted)["status"] == "submitted"
     assert rooms.submit_calls == 1
 
     replay = asyncio.run(
@@ -181,7 +191,7 @@ def test_p2_01_tampered_params_rejected_before_service_call(isolated_env: Path) 
         )
     )
     assert replay.is_error is True
-    assert replay.structured_content["error"]["code"] == "confirmation_invalid"  # type: ignore[index]
+    assert _tool_payload(replay)["error"]["code"] == "confirmation_invalid"
     assert rooms.submit_calls == 1
 
 
@@ -202,7 +212,7 @@ def test_p2_01_stale_session_rejected_before_service_call(isolated_env: Path) ->
         )
     )
     assert stale.is_error is True
-    assert stale.structured_content["error"]["code"] == "confirmation_mismatch"  # type: ignore[index]
+    assert _tool_payload(stale)["error"]["code"] == "confirmation_mismatch"
     assert rooms.preview_calls == 1
     assert rooms.submit_calls == 0
 
@@ -222,7 +232,7 @@ def test_p2_01_no_hook_service_never_submits_with_mismatched_params(
         )
     )
     assert changed.is_error is True
-    assert changed.structured_content["error"]["code"] == "confirmation_mismatch"  # type: ignore[index]
+    assert _tool_payload(changed)["error"]["code"] == "confirmation_mismatch"
     assert rooms.submit_calls == 0
 
     submitted = asyncio.run(
@@ -241,7 +251,7 @@ def test_p2_01_no_hook_service_never_submits_with_mismatched_params(
         )
     )
     assert replay.is_error is True
-    assert replay.structured_content["error"]["code"] == "confirmation_invalid"  # type: ignore[index]
+    assert _tool_payload(replay)["error"]["code"] == "confirmation_invalid"
     assert rooms.submit_calls == 1
 
 
@@ -271,6 +281,6 @@ def test_p2_01_no_hook_fallback_consumes_before_calling_service(
         )
     )
     assert failed.is_error is True
-    assert failed.structured_content["error"]["code"] == "confirmation_invalid"  # type: ignore[index]
+    assert _tool_payload(failed)["error"]["code"] == "confirmation_invalid"
     # If the fallback called the service before consume(), submit_calls would be 1.
     assert rooms.submit_calls == 0

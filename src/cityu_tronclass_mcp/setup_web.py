@@ -109,10 +109,17 @@ def _validate_local_headers(
     if origin:
         try:
             parsed = urlparse(origin)
+            origin_username = parsed.username
+            origin_password = parsed.password
+            origin_hostname = parsed.hostname or ""
             origin_port = parsed.port
         except ValueError:
             return False
-        if parsed.scheme != "http" or (parsed.hostname or "") not in {"127.0.0.1", "localhost"}:
+        if origin_username is not None or origin_password is not None:
+            return False
+        if parsed.scheme != "http" or origin_hostname not in {"127.0.0.1", "localhost"}:
+            return False
+        if parsed.path not in {"", "/"} or parsed.params or parsed.query or parsed.fragment:
             return False
         if (origin_port if origin_port is not None else 80) != expected_port:
             return False
@@ -133,12 +140,31 @@ def _render_page(
     csp_nonce: str = "",
     setup_token: str = "",
 ) -> str:
-    logged_in = bool(status.get("logged_in"))
+    tronclass_connected = (
+        bool(status.get("tronclass_session"))
+        if "tronclass_session" in status
+        else bool(status.get("logged_in"))
+    )
+    urp_connected = bool(status.get("urp_session"))
+    library_connected = bool(status.get("library_session"))
+    any_connected = tronclass_connected or urp_connected or library_connected
     hint = html.escape(str(status.get("account_hint") or "未設定"))
     method = html.escape(str(status.get("auth_method") or "-"))
     saved_at = html.escape(str(status.get("saved_at") or "-"))
-    badge = "已登入" if logged_in else "未登入"
-    badge_cls = "ok" if logged_in else "warn"
+    badge = "已登入" if any_connected else "未登入"
+    badge_cls = "ok" if any_connected else "warn"
+    tronclass_badge = (
+        "ok" if tronclass_connected else "warn",
+        "已登入" if tronclass_connected else "未登入",
+    )
+    urp_badge = (
+        "ok" if urp_connected else "warn",
+        "已登入" if urp_connected else "未登入",
+    )
+    library_badge = (
+        "ok" if library_connected else "warn",
+        "已登入" if library_connected else "未登入",
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="zh-Hant">
@@ -195,6 +221,11 @@ def _render_page(
   <div class="wrap">
     <div class="card">
       <h1>CityU-Tronclass-MCP 本地私密設定 <span id="status-badge" class="badge {badge_cls}">{badge}</span></h1>
+      <div class="row" id="session-badges">
+        <span id="tronclass-badge" class="badge {tronclass_badge[0]}">TronClass：{tronclass_badge[1]}</span>
+        <span id="urp-badge" class="badge {urp_badge[0]}">URP：{urp_badge[1]}</span>
+        <span id="library-badge" class="badge {library_badge[0]}">圖書館：{library_badge[1]}</span>
+      </div>
       <p>此頁面僅在本機 <code>127.0.0.1</code> 運行。帳號密碼與 Cookie 不會經過 AI Agent，僅在本地驗證並加密儲存會話。</p>
       <div class="meta">
         <div>帳號提示：<strong id="hint">{hint}</strong></div>
@@ -275,13 +306,28 @@ def _render_page(
       }});
       showMsg("global-msg", ok, message);
     }}
+    function setSessionBadge(id, label, active) {{
+      const el = document.getElementById(id);
+      el.className = "badge " + (active ? "ok" : "warn");
+      el.textContent = label + "：" + (active ? "已登入" : "未登入");
+    }}
     function refreshMeta(st) {{
+      const data = st || {{}};
+      const tronclassActive = Object.prototype.hasOwnProperty.call(data, "tronclass_session")
+        ? Boolean(data.tronclass_session)
+        : Boolean(data.logged_in);
+      const urpActive = Boolean(data.urp_session);
+      const libraryActive = Boolean(data.library_session);
+      const anyActive = tronclassActive || urpActive || libraryActive;
       const badge = document.getElementById("status-badge");
-      badge.className = "badge " + (st.logged_in ? "ok" : "warn");
-      badge.textContent = st.logged_in ? "已登入" : "未登入";
-      document.getElementById("hint").textContent = st.account_hint || "未設定";
-      document.getElementById("method").textContent = st.auth_method || "-";
-      document.getElementById("saved_at").textContent = st.saved_at || "-";
+      badge.className = "badge " + (anyActive ? "ok" : "warn");
+      badge.textContent = anyActive ? "已登入" : "未登入";
+      setSessionBadge("tronclass-badge", "TronClass", tronclassActive);
+      setSessionBadge("urp-badge", "URP", urpActive);
+      setSessionBadge("library-badge", "圖書館", libraryActive);
+      document.getElementById("hint").textContent = data.account_hint || "未設定";
+      document.getElementById("method").textContent = data.auth_method || "-";
+      document.getElementById("saved_at").textContent = data.saved_at || "-";
     }}
     async function postForm(url, data) {{
       if (SETUP_LOCKED) {{
@@ -370,10 +416,15 @@ def _render_page(
       e.preventDefault();
       const username = document.getElementById("username").value;
       const password = document.getElementById("password").value;
-      const res = await postForm("/api/login", {{ username, password }});
-      document.getElementById("password").value = "";
-      showMsg("pw-msg", res.ok, res.ok ? "登入成功，會話已加密儲存！" : (res.error?.message || "登入失敗"));
-      if (res.status) refreshMeta(res.status);
+      try {{
+        const res = await postForm("/api/login", {{ username, password }});
+        showMsg("pw-msg", res.ok, res.ok ? "登入成功，會話已加密儲存！" : (res.error?.message || "登入失敗"));
+        if (res.status) refreshMeta(res.status);
+      }} catch (err) {{
+        showMsg("pw-msg", false, "請求失敗：" + err);
+      }} finally {{
+        document.getElementById("password").value = "";
+      }}
     }}
     async function startLibraryLogin() {{
       const btn = document.getElementById("library-btn");
@@ -392,10 +443,15 @@ def _render_page(
     async function submitCookie(e) {{
       e.preventDefault();
       const cookie_header = document.getElementById("cookie_header").value;
-      const res = await postForm("/api/import-cookie", {{ cookie_header }});
-      document.getElementById("cookie_header").value = "";
-      showMsg("cookie-msg", res.ok, res.ok ? "Cookie 驗證成功並已加密儲存！" : (res.error?.message || "驗證失敗"));
-      if (res.status) refreshMeta(res.status);
+      try {{
+        const res = await postForm("/api/import-cookie", {{ cookie_header }});
+        showMsg("cookie-msg", res.ok, res.ok ? "Cookie 驗證成功並已加密儲存！" : (res.error?.message || "驗證失敗"));
+        if (res.status) refreshMeta(res.status);
+      }} catch (err) {{
+        showMsg("cookie-msg", false, "請求失敗：" + err);
+      }} finally {{
+        document.getElementById("cookie_header").value = "";
+      }}
     }}
     async function verifySession() {{
       const res = await postForm("/api/verify", {{}});
@@ -404,7 +460,15 @@ def _render_page(
     }}
     async function logoutSession() {{
       const res = await postForm("/api/logout", {{}});
-      const loggedOut = res.ok || (res.status && !res.status.logged_in);
+      const anyActive = Boolean(
+        res.status && (
+          res.status.logged_in
+          || res.status.tronclass_session
+          || res.status.urp_session
+          || res.status.library_session
+        )
+      );
+      const loggedOut = res.ok || (res.status && !anyActive);
       if (loggedOut) {{
         document.getElementById("password").value = "";
         document.getElementById("cookie_header").value = "";
@@ -444,6 +508,12 @@ def _make_setup_server(
     setup_token: str = "",
 ) -> ThreadingHTTPServer:
     """Build the local-only setup HTTP server without starting its event loop."""
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+        raise AppError(
+            "invalid_port",
+            "Setup --port 必須介於 0 到 65535。",
+            hint="請傳入有效埠號，例如 `--port 0` 或 `--port 8765`。",
+        )
     session_vault = vault or SessionVault()
     login_attempts = login_limiter or LoginAttemptLimiter(
         max_failures=LOGIN_MAX_FAILURES,
@@ -572,14 +642,18 @@ def _make_setup_server(
             headers: dict[str, str] | None = None,
         ) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            for name, value in (headers or {}).items():
-                self.send_header(name, value)
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+                return
 
         def do_GET(self) -> None:  # noqa: N802
             expected_port = int(self.server.server_address[1])
@@ -593,7 +667,11 @@ def _make_setup_server(
             if _is_cross_site_fetch_site(self.headers.get("Sec-Fetch-Site", "")):
                 self.send_error(HTTPStatus.FORBIDDEN, "Cross-site GET is not allowed")
                 return
-            parsed = urlparse(self.path)
+            try:
+                parsed = urlparse(self.path)
+            except ValueError:
+                self.send_error(HTTPStatus.BAD_REQUEST, "Malformed request target")
+                return
             if parsed.path != "/":
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
@@ -758,9 +836,23 @@ def _make_setup_server(
                     return
                 if self.path == "/api/logout":
                     with state_lock:
+                        try:
+                            session_vault.clear()
+                        except AppError:
+                            paths_obj = getattr(session_vault, "paths", None)
+                            session_file = getattr(paths_obj, "session_file", None)
+                            try:
+                                session_exists = bool(
+                                    session_file is not None and session_file.exists()
+                                )
+                            except OSError:
+                                session_exists = True
+                            if not session_exists:
+                                logout_state["epoch"] = int(logout_state["epoch"]) + 1
+                                csrf_tokens.clear()
+                            raise
                         logout_state["epoch"] = int(logout_state["epoch"]) + 1
                         csrf_tokens.clear()
-                        session_vault.clear()
                     self._send_json({"ok": True, "status": _safe_status()})
                     return
                 self._send_json({"ok": False, "error": {"message": "Unknown endpoint"}}, code=404)

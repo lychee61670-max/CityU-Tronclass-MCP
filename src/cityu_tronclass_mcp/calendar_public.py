@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import re
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +32,7 @@ from .http_client import (
     request_get_with_retry,
     stream_download_verified,
 )
+from .vault import _cross_process_lock
 
 YEAR_PATTERN = re.compile(r"(20\d{2})\s*[-–—－/／]\s*((?:20)?\d{2})(?!\d)")
 MAX_PDF_BYTES = 15 * 1024 * 1024
@@ -47,6 +50,61 @@ _EVENING_TRACK_MARKERS = (
     "four term",
 )
 _CALENDAR_MARKERS = ("校曆", "校历", "calendar")
+_CALENDAR_CACHE_LOCKS_GUARD = threading.Lock()
+_CALENDAR_CACHE_LOCKS: dict[Path, threading.RLock] = {}
+_CALENDAR_CACHE_LOCK_STATE = threading.local()
+
+
+def _get_calendar_cache_lock(cache_dir: Path) -> threading.RLock:
+    key = cache_dir.resolve()
+    with _CALENDAR_CACHE_LOCKS_GUARD:
+        lock = _CALENDAR_CACHE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _CALENDAR_CACHE_LOCKS[key] = lock
+        return lock
+
+
+def _calendar_cache_lock_path(cache_dir: Path) -> Path:
+    return cache_dir / ".calendar-cache.lock"
+
+
+@contextlib.contextmanager
+def _calendar_cache_lock(cache_dir: Path):
+    """Serialize calendar cache read/write/cleanup across threads and processes."""
+    key = cache_dir.resolve()
+    lock = _get_calendar_cache_lock(cache_dir)
+    with lock:
+        depths = getattr(_CALENDAR_CACHE_LOCK_STATE, "depths", None)
+        if depths is None:
+            depths = {}
+            _CALENDAR_CACHE_LOCK_STATE.depths = depths
+        depth = depths.get(key, 0)
+        if depth == 0:
+            try:
+                with _cross_process_lock(
+                    _calendar_cache_lock_path(cache_dir),
+                    timeout=90.0,
+                ):
+                    depths[key] = 1
+                    try:
+                        yield
+                    finally:
+                        depths.pop(key, None)
+            except AppError as exc:
+                if exc.code == "vault_locked":
+                    raise AppError(
+                        "calendar_cache_busy",
+                        "校曆快取正在被另一個程序更新，請稍後重試。",
+                        hint="請等待目前的校曆下載完成後再重試。",
+                    ) from exc
+                raise
+            return
+        depths[key] = depth + 1
+        try:
+            yield
+        finally:
+            depths[key] = depth
 
 
 class AcademicCalendarEntry(BaseModel):
@@ -106,15 +164,20 @@ def parse_calendar_index_html(
     soup = BeautifulSoup(html, "html.parser")
     entries: list[AcademicCalendarEntry] = []
     entry_index_by_url: dict[str, int] = {}
-    title_score_by_url: dict[str, int] = {}
+    title_rank_by_url: dict[str, tuple[bool, int]] = {}
 
     for link in soup.find_all("a", href=True):
         href = str(link["href"]).strip()
         if ".pdf" not in href.lower():
             continue
-        abs_url = urljoin(source_page_url, href)
-        parsed = urlparse(abs_url)
-        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_CALENDAR_HOSTS:
+        try:
+            abs_url = urljoin(source_page_url, href)
+            parsed = urlparse(abs_url)
+            host = (parsed.hostname or "").lower()
+            _ = parsed.port
+        except ValueError:
+            continue
+        if parsed.scheme != "https" or host not in ALLOWED_CALENDAR_HOSTS:
             continue
         filename = unquote(Path(parsed.path).name).strip()
         link_title = " ".join(link.get_text(" ", strip=True).split())
@@ -122,11 +185,11 @@ def parse_calendar_index_html(
         if existing_index is not None:
             if not link_title:
                 continue
-            new_score = _calendar_title_score(link_title)
-            if new_score <= title_score_by_url.get(abs_url, -1):
+            new_rank = (True, _calendar_title_score(link_title))
+            if new_rank <= title_rank_by_url.get(abs_url, (False, -1)):
                 continue
             title = link_title
-            title_score_by_url[abs_url] = new_score
+            title_rank_by_url[abs_url] = new_rank
             metadata_text = f"{title} {filename}".strip()
             academic_year = _extract_year(title) or _extract_year(filename)
             track = _classify_track(metadata_text)
@@ -149,10 +212,10 @@ def parse_calendar_index_html(
         if track == "other" and academic_year:
             track = "regular"
         entry_index_by_url[abs_url] = len(entries)
-        title_score_by_url[abs_url] = (
-            _calendar_title_score(link_title)
+        title_rank_by_url[abs_url] = (
+            (True, _calendar_title_score(link_title))
             if link_title
-            else _calendar_title_score(filename)
+            else (False, _calendar_title_score(filename))
         )
         entries.append(
             AcademicCalendarEntry(
@@ -166,6 +229,17 @@ def parse_calendar_index_html(
 
     entries.sort(key=lambda item: (item.academic_year, item.track == "regular"), reverse=True)
     return entries
+
+
+def _resolve_calendar_redirect(current: str, location: str) -> str:
+    try:
+        next_url = urljoin(current, location)
+        parsed = urlparse(next_url)
+        _ = parsed.hostname
+        _ = parsed.port
+    except ValueError as exc:
+        raise AppError("invalid_redirect", "校曆頁面重導向位址格式無效。") from exc
+    return next_url
 
 
 def _fetch_verified_html(url: str, *, transport: httpx.BaseTransport | None = None) -> tuple[str, str]:
@@ -184,7 +258,10 @@ def _fetch_verified_html(url: str, *, transport: httpx.BaseTransport | None = No
     with httpx.Client(**kwargs) as client:
         for _ in range(6):
             ensure_allowed_url(current, allowed_hosts=ALLOWED_CALENDAR_HOSTS, error_code="disallowed_calendar_host")
-            host = (urlparse(current).hostname or "cityu.edu.mo").lower()
+            try:
+                host = (urlparse(current).hostname or "cityu.edu.mo").lower()
+            except ValueError as exc:
+                raise AppError("invalid_redirect", "校曆頁面重導向位址格式無效。") from exc
             limiter = get_shared_rate_limiter(host, rpm=30)
             breaker = get_shared_circuit_breaker(host)
             try:
@@ -195,15 +272,27 @@ def _fetch_verified_html(url: str, *, transport: httpx.BaseTransport | None = No
                     circuit_breaker=breaker,
                 )
             except httpx.HTTPError as exc:
+                if (
+                    isinstance(exc, httpx.RemoteProtocolError)
+                    and "location header" in str(exc).lower()
+                ):
+                    raise AppError(
+                        "invalid_redirect",
+                        "校曆頁面重導向位址格式無效。",
+                    ) from exc
                 raise AppError(
                     "calendar_fetch_failed",
                     f"無法讀取澳門城市大學校曆頁面：{type(exc).__name__}",
                 ) from exc
             if 300 <= resp.status_code < 400:
                 loc = resp.headers.get("location", "")
+                loc = loc.strip() if isinstance(loc, str) else ""
                 if not loc:
-                    break
-                current = urljoin(current, loc)
+                    raise AppError(
+                        "missing_location",
+                        f"校曆頁面重導向回應缺少 Location（HTTP {resp.status_code}）。",
+                    )
+                current = _resolve_calendar_redirect(current, loc)
                 continue
             if resp.status_code >= 400:
                 raise AppError("calendar_fetch_failed", f"校曆頁面回傳 HTTP {resp.status_code}")
@@ -276,13 +365,14 @@ def _select_calendar(
 def _purge_expired_calendar_cache(cache_dir: Path, cache_ttl_seconds: int) -> None:
     if not cache_dir.exists() or cache_ttl_seconds < 0:
         return
-    now = time.time()
-    for path in cache_dir.glob("*.pdf"):
-        try:
-            if (now - path.stat().st_mtime) >= cache_ttl_seconds or not _is_pdf_file(path):
-                path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    with _calendar_cache_lock(cache_dir):
+        now = time.time()
+        for path in cache_dir.glob("*.pdf"):
+            try:
+                if (now - path.stat().st_mtime) >= cache_ttl_seconds or not _is_pdf_file(path):
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _is_pdf_file(path: Path) -> bool:
@@ -312,77 +402,78 @@ def read_calendar_pdf(
 
     target_cache_dir = cache_dir or resolve_paths().calendar_cache_dir
     target_cache_dir.mkdir(parents=True, exist_ok=True)
-    _purge_expired_calendar_cache(target_cache_dir, cache_ttl_seconds)
     digest = hashlib.sha256(selected.pdf_url.encode("utf-8")).hexdigest()[:16]
     pdf_path = target_cache_dir / f"{digest}.pdf"
 
-    cached_valid_pdf = (
-        pdf_path.exists() and pdf_path.stat().st_size > 0 and _is_pdf_file(pdf_path)
-    )
-    if pdf_path.exists() and not cached_valid_pdf:
-        pdf_path.unlink(missing_ok=True)
-    is_fresh = (
-        not refresh
-        and cached_valid_pdf
-        and (time.time() - pdf_path.stat().st_mtime) < max(0, cache_ttl_seconds)
-    )
-    from_cache = is_fresh
-    if not is_fresh:
-        try:
-            stream_download_verified(
-                selected.pdf_url,
-                pdf_path,
-                allowed_hosts=ALLOWED_CALENDAR_HOSTS,
-                max_bytes=MAX_PDF_BYTES,
-                timeout=25.0,
-                transport=transport,
-                host_error_code="disallowed_calendar_host",
-                size_error_code="calendar_pdf_too_large",
-                fetch_error_code="calendar_pdf_fetch_failed",
-            )
-        except AppError as exc:
-            if pdf_path.exists() and not _is_pdf_file(pdf_path):
-                pdf_path.unlink(missing_ok=True)
-            if exc.code == "not_authenticated" or (
-                exc.code == "calendar_pdf_fetch_failed"
-                and any(
-                    token in (exc.message or "")
-                    for token in ("PDF", "HTML", "登入")
+    with _calendar_cache_lock(target_cache_dir):
+        _purge_expired_calendar_cache(target_cache_dir, cache_ttl_seconds)
+        cached_valid_pdf = (
+            pdf_path.exists() and pdf_path.stat().st_size > 0 and _is_pdf_file(pdf_path)
+        )
+        if pdf_path.exists() and not cached_valid_pdf:
+            pdf_path.unlink(missing_ok=True)
+        is_fresh = (
+            not refresh
+            and cached_valid_pdf
+            and (time.time() - pdf_path.stat().st_mtime) < max(0, cache_ttl_seconds)
+        )
+        from_cache = is_fresh
+        if not is_fresh:
+            try:
+                stream_download_verified(
+                    selected.pdf_url,
+                    pdf_path,
+                    allowed_hosts=ALLOWED_CALENDAR_HOSTS,
+                    max_bytes=MAX_PDF_BYTES,
+                    timeout=25.0,
+                    transport=transport,
+                    host_error_code="disallowed_calendar_host",
+                    size_error_code="calendar_pdf_too_large",
+                    fetch_error_code="calendar_pdf_fetch_failed",
                 )
-            ):
+            except AppError as exc:
+                if pdf_path.exists() and not _is_pdf_file(pdf_path):
+                    pdf_path.unlink(missing_ok=True)
+                if exc.code == "not_authenticated" or (
+                    exc.code == "calendar_pdf_fetch_failed"
+                    and any(
+                        token in (exc.message or "")
+                        for token in ("PDF", "HTML", "登入")
+                    )
+                ):
+                    raise AppError(
+                        "calendar_pdf_parse_failed",
+                        "官方校曆回應不是有效 PDF（可能被校園網登入頁或 WAF 攔截）。",
+                    ) from exc
+                raise
+            if not _is_pdf_file(pdf_path):
+                pdf_path.unlink(missing_ok=True)
                 raise AppError(
                     "calendar_pdf_parse_failed",
                     "官方校曆回應不是有效 PDF（可能被校園網登入頁或 WAF 攔截）。",
-                ) from exc
+                )
+
+        try:
+            reader = PdfReader(str(pdf_path))
+            total_pages = len(reader.pages)
+            if total_pages == 0:
+                raise AppError("calendar_pdf_empty", "官方校曆 PDF 沒有任何頁面，無法擷取文字。")
+            limit = max(1, min(max_pages, total_pages))
+            pages: list[dict[str, Any]] = []
+            non_ws_chars = 0
+            for idx in range(limit):
+                text = (reader.pages[idx].extract_text() or "").strip()
+                non_ws_chars += len("".join(text.split()))
+                pages.append({"page": idx + 1, "text": text})
+        except AppError:
+            pdf_path.unlink(missing_ok=True)
             raise
-        if not _is_pdf_file(pdf_path):
+        except Exception as exc:
             pdf_path.unlink(missing_ok=True)
             raise AppError(
                 "calendar_pdf_parse_failed",
-                "官方校曆回應不是有效 PDF（可能被校園網登入頁或 WAF 攔截）。",
-            )
-
-    try:
-        reader = PdfReader(str(pdf_path))
-        total_pages = len(reader.pages)
-        if total_pages == 0:
-            raise AppError("calendar_pdf_empty", "官方校曆 PDF 沒有任何頁面，無法擷取文字。")
-        limit = max(1, min(max_pages, total_pages))
-        pages: list[dict[str, Any]] = []
-        non_ws_chars = 0
-        for idx in range(limit):
-            text = (reader.pages[idx].extract_text() or "").strip()
-            non_ws_chars += len("".join(text.split()))
-            pages.append({"page": idx + 1, "text": text})
-    except AppError:
-        pdf_path.unlink(missing_ok=True)
-        raise
-    except Exception as exc:
-        pdf_path.unlink(missing_ok=True)
-        raise AppError(
-            "calendar_pdf_parse_failed",
-            f"無法解析校曆 PDF：{type(exc).__name__}",
-        ) from exc
+                f"無法解析校曆 PDF：{type(exc).__name__}",
+            ) from exc
 
     needs_visual_review = non_ws_chars < 40
     note = (

@@ -9,6 +9,7 @@ import logging
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -28,6 +29,15 @@ from cityu_tronclass_mcp.http_client import (
 from cityu_tronclass_mcp.tronclass import TronClassClient
 from cityu_tronclass_mcp.urp_timetable import UrpTimetableClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
+
+
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
 
 
 def _seed_vault(vault: SessionVault) -> None:
@@ -416,10 +426,9 @@ def test_disable_tools_env_and_minimal_profile(
 
     denied = asyncio.run(srv.call_tool("get_academic_records", {}))
     assert denied.is_error is True
-    assert denied.structured_content is not None
-    assert denied.structured_content["error"]["code"] == "tool_disabled"
+    assert _tool_payload(denied)["error"]["code"] == "tool_disabled"
 
-    caps = asyncio.run(srv.call_tool("get_capabilities", {})).structured_content or {}
+    caps = _tool_payload(asyncio.run(srv.call_tool("get_capabilities", {})))
     assert caps["disabled_tool_count"] == 2
     assert "disabled_tools" not in caps
     dumped_caps = json.dumps(caps, ensure_ascii=False)

@@ -459,6 +459,7 @@ class DownloadLinkBroker:
                 server.daemon_threads = True
                 threading.Thread(
                     target=server.serve_forever,
+                    kwargs={"poll_interval": 0.05},
                     name="cityu-tronclass-download-links",
                     daemon=True,
                 ).start()
@@ -768,7 +769,20 @@ def _make_local_download_handler(broker: DownloadLinkBroker) -> type[BaseHTTPReq
                 self._drop_connection()
                 return
             client_ip = str(self.client_address[0]) if self.client_address else "127.0.0.1"
-            parsed = urlparse(self.path)
+            try:
+                parsed = urlparse(self.path)
+            except ValueError:
+                if not broker.allow_failed_request(client_ip):
+                    self._drop_connection()
+                    return
+                self._send_json_error(
+                    {
+                        "ok": False,
+                        "error": {"code": "bad_request", "message": "Malformed request target"},
+                    },
+                    400,
+                )
+                return
             parts = parsed.path.strip("/").split("/")
             if parsed.query or len(parts) != 2 or parts[0] != "downloads" or not parts[1]:
                 if not broker.allow_failed_request(client_ip):

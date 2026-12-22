@@ -19,6 +19,7 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 
+import cityu_tronclass_mcp
 from cityu_tronclass_mcp import (
     browser_login,
     cli,
@@ -46,6 +47,15 @@ from cityu_tronclass_mcp.vault import (
     StoredCookie,
     account_key_from_identifier,
 )
+
+
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
 
 
 def _room_mock_cls() -> Any:
@@ -81,7 +91,7 @@ def test_p0_1_docker_compose_supplies_download_public_url_and_vault_key(
     assert "CITYU_TRONCLASS_MCP_PUBLIC_URL" in compose
     assert "http://127.0.0.1:8765" in compose
     assert "CITYU_TRONCLASS_MCP_VAULT_KEY" in compose
-    assert "image: cityu-tronclass-mcp:0.9.4.4" in compose
+    assert f"image: cityu-tronclass-mcp:{cityu_tronclass_mcp.__version__}" in compose
 
     monkeypatch.setenv("CITYU_TRONCLASS_MCP_PUBLIC_URL", "http://127.0.0.1:8765")
     token = "http-security-strong-token-987654"
@@ -258,7 +268,7 @@ def test_p0_3_fingerprints_use_stable_lineage_not_rolling_cookies(isolated_env: 
     # renew_all preview -> rolling cookie during pre-submit preview -> still succeeds.
     prev = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
     assert prev.is_error is False
-    renew_token = prev.structured_content["confirmation_token"]  # type: ignore[index]
+    renew_token = _tool_payload(prev)["confirmation_token"]
     done = asyncio.run(
         srv.call_tool(
             "renew_library_loans",
@@ -266,7 +276,7 @@ def test_p0_3_fingerprints_use_stable_lineage_not_rolling_cookies(isolated_env: 
         )
     )
     assert done.is_error is False
-    assert done.structured_content["status"] == "submitted"  # type: ignore[index]
+    assert _tool_payload(done)["status"] == "submitted"
     assert any(c.value.startswith("rotated-") for c in (vault.load() or SessionRecord(auth_method="x")).cookies)
 
     # An unrelated read-only tool rotating TronClass cookies does not burn a booking token.
@@ -283,7 +293,7 @@ def test_p0_3_fingerprints_use_stable_lineage_not_rolling_cookies(isolated_env: 
         )
     )
     assert room_prev.is_error is False
-    room_token = room_prev.structured_content["confirmation_token"]  # type: ignore[index]
+    room_token = _tool_payload(room_prev)["confirmation_token"]
     vault.update_cookies(
         lambda current: current.model_copy(
             update={
@@ -318,13 +328,13 @@ def test_p0_3_fingerprints_use_stable_lineage_not_rolling_cookies(isolated_env: 
         )
     )
     assert bogus.is_error is True
-    assert bogus.structured_content["error"]["code"] == "confirmation_invalid"  # type: ignore[index]
+    assert _tool_payload(bogus)["error"]["code"] == "confirmation_invalid"
     assert len(fake_lib.calls) == calls_before
 
     # A valid token for different static parameters or an older lineage must also fail
     # before any network preview.
     single_prev = asyncio.run(srv.call_tool("preview_library_renewal", {"loan_id": "L1"}))
-    single_token = single_prev.structured_content["confirmation_token"]  # type: ignore[index]
+    single_token = _tool_payload(single_prev)["confirmation_token"]
     calls_before = len(fake_lib.calls)
     wrong_mode = asyncio.run(
         srv.call_tool(
@@ -333,11 +343,11 @@ def test_p0_3_fingerprints_use_stable_lineage_not_rolling_cookies(isolated_env: 
         )
     )
     assert wrong_mode.is_error is True
-    assert wrong_mode.structured_content["error"]["code"] == "confirmation_mismatch"  # type: ignore[index]
+    assert _tool_payload(wrong_mode)["error"]["code"] == "confirmation_mismatch"
     assert len(fake_lib.calls) == calls_before
 
     stale_prev = asyncio.run(srv.call_tool("preview_library_renewal", {"loan_id": "L1"}))
-    stale_token = stale_prev.structured_content["confirmation_token"]  # type: ignore[index]
+    stale_token = _tool_payload(stale_prev)["confirmation_token"]
     vault.update_cookies(
         lambda current: current.model_copy(update={"login_lineage_id": "lineage-B"})
     )
@@ -349,7 +359,7 @@ def test_p0_3_fingerprints_use_stable_lineage_not_rolling_cookies(isolated_env: 
         )
     )
     assert stale.is_error is True
-    assert stale.structured_content["error"]["code"] == "confirmation_mismatch"  # type: ignore[index]
+    assert _tool_payload(stale)["error"]["code"] == "confirmation_mismatch"
     assert len(fake_lib.calls) == calls_before
 
 
@@ -386,7 +396,7 @@ def test_p0_3_concurrent_renewal_does_not_reach_network_twice(isolated_env: Path
         library_account=lib,  # type: ignore[arg-type]
     )
     preview = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
-    token = preview.structured_content["confirmation_token"]  # type: ignore[index]
+    token = _tool_payload(preview)["confirmation_token"]
     assert lib.preview_calls == 1
 
     async def _call_twice() -> tuple[Any, Any]:
@@ -398,10 +408,11 @@ def test_p0_3_concurrent_renewal_does_not_reach_network_twice(isolated_env: Path
 
     first, second = asyncio.run(_call_twice())
     results = (first, second)
+    assert all(result.structured_content is None for result in results)
     assert sum(not result.is_error for result in results) == 1
     assert sum(
         result.is_error
-        and result.structured_content["error"]["code"] == "confirmation_invalid"  # type: ignore[index]
+        and _tool_payload(result)["error"]["code"] == "confirmation_invalid"
         for result in results
     ) == 1
     assert lib.preview_calls == 2  # Initial preview + exactly one pre-submit preview.

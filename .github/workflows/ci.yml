@@ -24,7 +24,7 @@ jobs:
       - name: Audit known dependency vulnerabilities
         run: |
           uv export --locked --no-dev --no-hashes --no-emit-project --format requirements-txt --output-file /tmp/requirements-audit.txt
-          uvx pip-audit --requirement /tmp/requirements-audit.txt
+          uvx pip-audit==2.10.1 --requirement /tmp/requirements-audit.txt
 
   test:
     strategy:

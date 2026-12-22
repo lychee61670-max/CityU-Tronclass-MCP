@@ -26,5 +26,5 @@ ruff check .
 
 ## Test Naming
 
-- Files named `tests/test_issue<N>_regressions.py` correspond to GitHub issue `<N>`.
+- Files named `tests/test_issue<N>_regressions.py`, `tests/test_issue<N>_<topic>.py`, or legacy `tests/test_v09x_*` suites correspond to the relevant GitHub issue or release audit and must keep user-visible regression coverage.
 - Individual items from the legacy GitHub Issue #1 review use `test_issue1_item<N>_*` (or `test_issue1_items...`) names inside `tests/test_issue1_regressions.py`.

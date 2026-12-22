@@ -131,16 +131,18 @@ def looks_like_workflow_template_list_page(html: str) -> bool:
     return False
 
 
-def _has_visible_workflow_history_link(html: str) -> bool:
+def has_visible_workflow_history_link(html: str) -> bool:
     if not html or "<" not in html:
         return False
     soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
-    for table in soup.find_all("table"):
-        for link in table.find_all("a", href=True):
-            href = str(link.get("href") or "")
-            if _HISTORY_TASK_HREF_RE.search(href):
-                return True
+    for link in soup.find_all("a", href=True):
+        href = str(link.get("href") or "")
+        if _HISTORY_TASK_HREF_RE.search(href):
+            return True
     return False
+
+
+_has_visible_workflow_history_link = has_visible_workflow_history_link
 
 
 def _clean(value: Any, *, max_chars: int = 500) -> str:
@@ -222,14 +224,30 @@ def parse_my_workflow_applications(html: str) -> list[dict[str, Any]]:
             cells = row.find_all("td", recursive=False)
             if len(cells) < 5:
                 continue
-            link = row.find("a", href=re.compile(r"/urp/ican/workflow/[^/]+/history-task"))
+            link = next(
+                (
+                    candidate
+                    for candidate in row.find_all("a", href=_HISTORY_TASK_HREF_RE)
+                    if candidate.find_parent("tr") is row
+                ),
+                None,
+            )
             if link is None:
                 continue
             href = str(link.get("href") or "")
-            path = sanitize_path_identifiers(urlparse(href).path)
+            try:
+                parsed_href = urlparse(href)
+                _ = parsed_href.port
+                path = sanitize_path_identifiers(parsed_href.path)
+            except ValueError:
+                continue
             raw_title = " ".join(cells[0].get_text(" ", strip=True).split())
             parts = [part.strip() for part in raw_title.split(" - ")]
-            application_no = parts[0] if parts and parts[0].isdigit() else ""
+            application_no = (
+                parts[0]
+                if parts and parts[0].isascii() and parts[0].isdigit()
+                else ""
+            )
             form_name = _clean(cells[1].get_text(" ", strip=True), max_chars=300)
             if not form_name and len(parts) >= 3:
                 form_name = _clean(parts[-1], max_chars=300)
@@ -298,8 +316,12 @@ def parse_workflow_template_fields(html: str) -> list[dict[str, Any]]:
             field_out["options"] = safe_options
         link = str(item.get("link") or "").strip()
         if link:
-            parsed = urlparse(link)
-            if parsed.scheme == "https":
+            try:
+                parsed = urlparse(link)
+                _ = parsed.port
+            except ValueError:
+                parsed = None
+            if parsed is not None and parsed.scheme == "https":
                 safe_path = sanitize_path_identifiers(parsed.path)
                 field_out["link"] = urlunparse(
                     (parsed.scheme, parsed.netloc, safe_path, parsed.params, "", "")
@@ -314,7 +336,7 @@ class UrpWorkflowsMixin(UrpBaseClient):
     def list_service_application_templates(self) -> dict[str, Any]:
         """List URP service-application templates (read-only)."""
         with self._session_client() as client:
-            resp = self._follow_urp_url(client, WORKFLOW_LIST_URL)
+            resp = self._follow_ican_url(client, WORKFLOW_LIST_URL)
         templates = parse_workflow_templates(resp.text)
         if not templates and not looks_like_workflow_template_list_page(resp.text):
             raise AppError(
@@ -334,7 +356,7 @@ class UrpWorkflowsMixin(UrpBaseClient):
         if template_id <= 0:
             raise AppError("invalid_id", "表單範本 ID 必須為正整數。")
         with self._session_client() as client:
-            list_resp = self._follow_urp_url(client, WORKFLOW_LIST_URL)
+            list_resp = self._follow_ican_url(client, WORKFLOW_LIST_URL)
             all_templates = parse_workflow_templates(list_resp.text)
             if not all_templates and not looks_like_workflow_template_list_page(list_resp.text):
                 raise AppError(
@@ -348,7 +370,7 @@ class UrpWorkflowsMixin(UrpBaseClient):
             )
             if template is None:
                 raise AppError("urp_app_not_found", f"找不到 URP 服務申請表單：{template_id}")
-            form_resp = self._follow_urp_url(
+            form_resp = self._follow_ican_url(
                 client,
                 f"{WORKFLOW_NEW_URL}?templateId={template_id}",
             )
@@ -370,7 +392,7 @@ class UrpWorkflowsMixin(UrpBaseClient):
     def list_my_service_applications(self) -> dict[str, Any]:
         """List the user's URP service applications without applicant name/student number."""
         with self._session_client() as client:
-            resp = self._follow_urp_url(client, WORKFLOW_MY_URL)
+            resp = self._follow_ican_url(client, WORKFLOW_MY_URL)
         if not looks_like_workflow_list_page(resp.text):
             raise AppError(
                 "urp_parse_error",
@@ -381,7 +403,7 @@ class UrpWorkflowsMixin(UrpBaseClient):
                 ),
             )
         applications = parse_my_workflow_applications(resp.text)
-        if not applications and _has_visible_workflow_history_link(resp.text):
+        if not applications and has_visible_workflow_history_link(resp.text):
             raise AppError(
                 "urp_parse_error",
                 "URP「我發起的申請」頁面含有申請連結，但未能解析申請紀錄結構。",

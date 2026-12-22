@@ -391,7 +391,9 @@ _NON_PERSON_NAME_PREFIX_PATTERN = "|".join(
 )
 LABELED_PII_RE = re.compile(
     rf"(?P<skip>(?<![A-Za-z0-9_])(?:{_NON_PERSON_NAME_PREFIX_PATTERN})[ \t\r\n]+Name\s*[:：])"
-    r"|(?P<label>學號|学号|學生姓名|学生姓名|姓名|Student\s*(?:No\.?|ID|Number|Name)|"
+    r"|(?P<label>學號|学号|學生姓名|学生姓名|姓名|"
+    r"電郵|电邮|電子郵件|电子邮件|電子郵箱|电子邮箱|郵箱|邮箱|"
+    r"(?<![A-Za-z0-9_])(?:E-?mail|email)|Student\s*(?:No\.?|ID|Number|Name)|"
     r"(?<![A-Za-z0-9_])Name)"
     r"\s*[:：]\s*(?P<value>[^\n]+)",
     re.IGNORECASE,
@@ -450,7 +452,31 @@ def _redact_vertical_pairs(cells: list[str]) -> list[str]:
     return cleaned
 
 
-TableCell = tuple[str, bool]
+class _TableCell(tuple):
+    """Two-element ``(text, is_th)`` tuple carrying optional HTML ``colspan`` metadata."""
+
+    colspan: int
+
+    def __new__(cls, text: str, is_th: bool, colspan: int = 1):
+        obj = super().__new__(cls, (text, is_th))
+        obj.colspan = max(1, int(colspan))
+        return obj
+
+
+TableCell = _TableCell | tuple[str, bool]
+
+
+def _html_cell_colspan(cell: Any) -> int:
+    raw = cell.get("colspan") if hasattr(cell, "get") else None
+    if raw is None or isinstance(raw, (dict, list, tuple, set)):
+        return 1
+    text = str(raw).strip()
+    if not text.isascii() or not text.isdigit():
+        return 1
+    try:
+        return max(1, int(text))
+    except ValueError:
+        return 1
 
 
 def _is_pair_shaped_row(row: list[TableCell]) -> bool:
@@ -512,16 +538,11 @@ def _orientation_rows(rows: list[list[TableCell]]) -> list[list[TableCell]]:
     ]
     if not nonempty_rows:
         return []
-    # Leading single-cell rows are usually colspan banners, not headers.
-    # Skip them when a later multi-cell row exists; the first multi-cell row
-    # is then the real header/key-value start for orientation purposes.
-    if any(len(row) > 1 for row in nonempty_rows):
-        start = 0
-        while start < len(nonempty_rows) - 1 and len(nonempty_rows[start]) <= 1:
-            start += 1
-        if any(len(row) > 1 for row in nonempty_rows[start:]):
-            return nonempty_rows[start:]
-    return nonempty_rows
+    # Single-cell rows are usually colspan banners or section separators,
+    # whether they appear before, between, or after key/value pairs. Ignore
+    # them for orientation while retaining them in the sanitized output.
+    multi_cell_rows = [row for row in nonempty_rows if len(row) > 1]
+    return multi_cell_rows or nonempty_rows
 
 
 def _looks_like_vertical_pair_table(rows: list[list[TableCell]]) -> bool:
@@ -627,7 +648,11 @@ def _sanitize_horizontal_rows(rows: list[list[TableCell]]) -> list[list[str]]:
     cleaned_rows: list[list[str]] = []
     for row_index, row in enumerate(rows):
         sanitized_row = [sanitize_student_text(text) for text, _ in row]
-        if row_index <= header_index:
+        is_colspan_banner = (
+            len(row) == 1 and int(getattr(row[0], "colspan", 1) or 1) > 1
+        )
+        if row_index <= header_index or is_colspan_banner:
+            # Header rows and explicit HTML colspan banners are not column-zero data.
             cleaned_rows.append(sanitized_row)
             continue
         clean_row: list[str] = []
@@ -806,13 +831,39 @@ def _cell_text_without_nested_tables(cell: Any, *, max_chars: int) -> str:
     return _clean_text(fragment.get_text(" ", strip=True), max_chars=max_chars)
 
 
+THESIS_NO_PLAN_MARKERS = (
+    "目前暫無計畫",
+    "暫無計畫",
+    "目前暫無計劃",
+    "暫無計劃",
+    "暫无计划",
+    "目前暂无计划",
+    "暂无计划",
+    "尚無計畫",
+    "尚無計劃",
+    "尚无计划",
+)
+THESIS_NO_PLAN_EN_RE = re.compile(
+    r"\bno[\s-]+(?:thesis[\s-]+)?plans?\b",
+    re.IGNORECASE,
+)
+
+
+def _has_thesis_no_plan_marker(value: Any) -> bool:
+    text = " ".join(str(value or "").split())
+    if not text:
+        return False
+    if any(marker in text for marker in THESIS_NO_PLAN_MARKERS):
+        return True
+    return bool(THESIS_NO_PLAN_EN_RE.search(text))
+
+
 def parse_thesis_plan_html(html: str) -> dict[str, Any]:
     soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
     content = soup.select_one("#content-body") or soup.select_one(".contentpanel") or soup.body
     if content is None:
         raise AppError("urp_parse_error", "未能解析論文計劃頁面。")
     tables: list[dict[str, Any]] = []
-    no_plan_markers = ("目前暫無計畫", "暫無計畫", "暫無計劃", "暫无计划", "尚無計畫", "尚无计划")
 
     def _is_no_plan_placeholder_table(
         headers: list[TableCell], rows: list[list[TableCell]]
@@ -824,18 +875,14 @@ def parse_thesis_plan_html(html: str) -> dict[str, Any]:
             if text and str(text).strip()
         ]
         if body_texts:
-            return all(
-                any(marker in text for marker in no_plan_markers)
-                for text in body_texts
-            )
+            return all(_has_thesis_no_plan_marker(text) for text in body_texts)
         header_texts = [
             str(text).strip()
             for text, _ in headers
             if text and str(text).strip()
         ]
         return bool(header_texts) and all(
-            any(marker in text for marker in no_plan_markers)
-            for text in header_texts
+            _has_thesis_no_plan_marker(text) for text in header_texts
         )
 
     for table in content.find_all("table")[:10]:
@@ -843,18 +890,20 @@ def parse_thesis_plan_html(html: str) -> dict[str, Any]:
         if not rows:
             continue
         raw_headers: list[TableCell] = [
-            (
+            _TableCell(
                 _cell_text_without_nested_tables(cell, max_chars=100),
                 cell.name == "th",
+                _html_cell_colspan(cell),
             )
             for cell in rows[0].find_all(["th", "td"], recursive=False)
         ]
         raw_rows: list[list[TableCell]] = []
         for row in rows[1:101]:
             cells = [
-                (
+                _TableCell(
                     _cell_text_without_nested_tables(cell, max_chars=300),
                     cell.name == "th",
+                    _html_cell_colspan(cell),
                 )
                 for cell in row.find_all(["th", "td"], recursive=False)
             ]
@@ -869,18 +918,38 @@ def parse_thesis_plan_html(html: str) -> dict[str, Any]:
             tables.append({"headers": headers, "rows": body_rows})
 
     text = " ".join(content.get_text(" ", strip=True).split())
-    no_plan = not tables and any(marker in text for marker in no_plan_markers)
+    has_no_plan_copy = _has_thesis_no_plan_marker(text)
+    if has_no_plan_copy and tables and not any(table["rows"] for table in tables):
+        # A normal-looking header-only table is an empty placeholder when the
+        # page explicitly says there is no plan. Without that copy, preserve
+        # the legacy header-only table result (has_plan=True).
+        tables = []
+    no_plan = has_no_plan_copy and not tables
 
     links: list[dict[str, str]] = []
     seen_links: set[str] = set()
     for link in content.find_all("a", href=True):
         href = str(link.get("href") or "").strip()
-        if "/thesisManagement/" not in href and not href.startswith("http"):
+        if not href:
+            continue
+        try:
+            parsed = urlparse(href)
+        except ValueError:
+            continue
+        scheme = (parsed.scheme or "").lower()
+        if parsed.netloc:
+            host = (parsed.hostname or "").lower().rstrip(".")
+            if scheme != "https" or host != URP_HOST:
+                continue
+            path = parsed.path or ""
+        else:
+            if scheme:
+                continue
+            path = parsed.path or href.split("?", 1)[0].split("#", 1)[0]
+        if not path.startswith("/thesisManagement/"):
             continue
         if any(part in href for part in ("SetLanguage", "Manual", "Manual_MCU")):
             continue
-        parsed = urlparse(href)
-        path = parsed.path if parsed.netloc else href.split("?", 1)[0].split("#", 1)[0]
         path = sanitize_path_identifiers(path)
         if path in seen_links:
             continue
@@ -909,7 +978,10 @@ def _parse_thesis_categories_from_html(html: str) -> list[dict[str, Any]]:
         href = str(link.get("href") or "")
         if "/thesisManagement/ThesBase/SearchResult" not in href:
             continue
-        parsed = urlparse(href)
+        try:
+            parsed = urlparse(href)
+        except ValueError:
+            continue
         query = parse_qs(parsed.query)
         search_id = (query.get("searchId") or [""])[0]
         search_key = (query.get("searchKey") or [""])[0]
@@ -921,9 +993,9 @@ def _parse_thesis_categories_from_html(html: str) -> list[dict[str, Any]]:
             continue
         seen.add(key)
         label_raw = " ".join(link.get_text(" ", strip=True).split())
-        count_match = re.search(r"\[(\d+)\]", label_raw)
+        count_match = re.search(r"\[([0-9]+)\]", label_raw)
         count = int(count_match.group(1)) if count_match else None
-        label = re.sub(r"\s*\[\d+\]\s*$", "", label_raw).strip()
+        label = re.sub(r"\s*\[[0-9]+\]\s*$", "", label_raw).strip()
         categories.append(
             {
                 "label": label,
@@ -1102,7 +1174,7 @@ def parse_thesis_search_result_html(html: str) -> dict[str, Any]:
             continue
         link = title_cell.find("a", href=True)
         href = str(link.get("href") or "") if link is not None else ""
-        match = re.search(r"/TopicDetail/(\d+)", href)
+        match = re.search(r"/TopicDetail/([0-9]+)", href)
         thesis_id = int(match.group(1)) if match else None
         fulltext_cell = _cell(cells, "fulltext")
         fulltext_text = _clean_text(fulltext_cell.get_text(" ", strip=True), max_chars=120) if fulltext_cell else ""
@@ -1315,6 +1387,11 @@ def _ensure_graduation_status_not_error_envelope(payload: dict[str, Any]) -> Non
 
 def parse_graduation_status(payload: Any) -> dict[str, Any]:
     error_message = "URP 畢業狀態回傳格式異常，無法確認畢業文件下載資格。"
+    messages = {
+        "graduated": "可下載畢業文件",
+        "notGraduated": "僅開放畢業學生下載",
+        "outOfThreshold": "此功能不適用",
+    }
     if isinstance(payload, dict):
         _ensure_graduation_status_not_error_envelope(payload)
         raw_status = payload.get("status")
@@ -1329,11 +1406,25 @@ def parse_graduation_status(payload: Any) -> dict[str, Any]:
         raise AppError("urp_parse_error", error_message)
     if not status or status.casefold() in {"null", "undefined", "none"}:
         raise AppError("urp_parse_error", error_message)
-    messages = {
-        "graduated": "可下載畢業文件",
-        "notGraduated": "僅開放畢業學生下載",
-        "outOfThreshold": "此功能不適用",
-    }
+    if not status.isascii():
+        raise AppError("urp_parse_error", error_message)
+    lowered_status = status.casefold()
+    if any(
+        token in lowered_status
+        for token in (
+            "error",
+            "failed",
+            "failure",
+            "unauthorized",
+            "forbidden",
+            "denied",
+        )
+    ):
+        raise AppError("urp_parse_error", error_message)
+    try:
+        _ensure_graduation_status_not_error_envelope({"status": status})
+    except AppError:
+        raise AppError("urp_parse_error", error_message) from None
     return {
         "status": status,
         "eligible": status == "graduated",
@@ -1454,7 +1545,8 @@ def parse_survey_plans(payload: Any) -> list[dict[str, Any]]:
 
         # RFC 7807 / ASP.NET Core ProblemDetails, either nested or direct.
         if any(
-            key == "problemdetails" and value not in (None, False, "", [], {})
+            key in {"problem", "problemdetails", "rfc7807"}
+            and value not in (None, False, "", [], {})
             for key, value in entries
         ) or (
             "type" in normalized_keys
@@ -1490,6 +1582,8 @@ def parse_survey_plans(payload: Any) -> list[dict[str, Any]]:
                     failed = not (numeric == 0 or 200 <= numeric < 300)
                 elif lowered:
                     failed = True
+            elif value is not None:
+                failed = True
             if failed:
                 raise AppError(
                     "urp_parse_error", "URP 問卷端點回傳錯誤資料，無法確認問卷狀態。"

@@ -210,6 +210,93 @@ _ERROR_STATUS_TOKENS = (
     "unavailable",
     "timeout",
 )
+_STATUS_WORD_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_STATUS_ALNUM_WORD_RE = re.compile(r"[a-z0-9]+")
+_STATUS_NEGATION_WORDS = frozenset({"0", "no", "none", "non", "not", "never", "without", "zero"})
+_STATUS_NEGATION_ARTICLES = frozenset({"a", "an", "any"})
+_STATUS_NEGATION_SUFFIXES = frozenset({"free", "none", "zero"})
+
+
+def _status_words(text: str) -> list[str]:
+    spaced = _STATUS_WORD_BOUNDARY_RE.sub(" ", text)
+    return _STATUS_ALNUM_WORD_RE.findall(spaced.casefold())
+
+
+def _status_error_match_state(value: str) -> tuple[bool, bool]:
+    """Return (has_unnegated_error, has_negated_error) for status/error text."""
+    words = _status_words(value)
+    if not words:
+        return False, False
+    has_negated = False
+    for token in _ERROR_STATUS_TOKENS:
+        token_words = _status_words(token)
+        if not token_words:
+            continue
+        length = len(token_words)
+        for index in range(len(words) - length + 1):
+            if not all(
+                words[index + offset].startswith(token_words[offset])
+                for offset in range(length)
+            ):
+                continue
+            if token_words[0] not in _STATUS_NEGATION_WORDS:
+                prev_index = index - 1
+                if prev_index >= 0 and words[prev_index] in _STATUS_NEGATION_WORDS:
+                    has_negated = True
+                    continue
+                if (
+                    prev_index >= 1
+                    and words[prev_index] in _STATUS_NEGATION_ARTICLES
+                    and words[prev_index - 1] in _STATUS_NEGATION_WORDS
+                ):
+                    has_negated = True
+                    continue
+                if (
+                    index + length < len(words)
+                    and words[index + length] in _STATUS_NEGATION_SUFFIXES
+                ):
+                    has_negated = True
+                    continue
+            return True, has_negated
+    if not has_negated:
+        for token in _ERROR_STATUS_TOKENS:
+            token_words = _status_words(token)
+            if len(token_words) != 1:
+                continue
+            stem = token_words[0]
+            for word in words:
+                if any(
+                    word.startswith(prefix) and word[len(prefix):].startswith(stem)
+                    for prefix in ("un", "non", "no")
+                ):
+                    has_negated = True
+    return False, has_negated
+
+
+def _parse_ascii_signed_int(text: str) -> int | None:
+    candidate = text.strip()
+    if not candidate:
+        return None
+    digits = candidate[1:] if candidate[0] in "+-" else candidate
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return None
+    return int(candidate)
+
+
+def _split_http_status_reason(text: str) -> tuple[int, str] | None:
+    normalized = " ".join(text.strip().split())
+    if not normalized:
+        return None
+    parts = normalized.split(" ", 1)
+    if len(parts) != 2:
+        return None
+    number = _parse_ascii_signed_int(parts[0])
+    if number is None:
+        return None
+    reason = parts[1].strip()
+    if not reason:
+        return None
+    return number, reason
 
 
 def _explicit_normalize_key(key: str) -> str:
@@ -275,7 +362,8 @@ def _error_field_is_populated(value: Any) -> bool:
     if isinstance(value, (int, float)):
         return value != 0
     if isinstance(value, str):
-        return value.strip().lower() not in {
+        text = value.strip().lower()
+        if text in {
             "",
             "0",
             "false",
@@ -283,7 +371,10 @@ def _error_field_is_populated(value: Any) -> bool:
             "none",
             "null",
             "undefined",
-        }
+        }:
+            return False
+        has_error, has_negated = _status_error_match_state(value)
+        return has_error or not has_negated
     if isinstance(value, (list, tuple, set, dict)):
         return len(value) > 0
     return bool(value)
@@ -296,25 +387,49 @@ def _status_code_indicates_error(value: Any) -> bool:
         text = value.strip()
         if not text:
             return False
-        if text.lower() in _SUCCESS_STATUS_VALUES:
+        normalized = " ".join(text.lower().split())
+        if normalized in _SUCCESS_STATUS_VALUES:
             return False
-        if text.isdigit():
-            return not (200 <= int(text) <= 299)
+        if normalized in _ERROR_STATUS_VALUES:
+            return True
+        number = _parse_ascii_signed_int(text)
+        if number is not None:
+            return not (200 <= number <= 299)
+        status_line = _split_http_status_reason(text)
+        if status_line is not None:
+            number, reason = status_line
+            if not (200 <= number <= 299):
+                return True
+            return _status_text_indicates_error(reason)
+        has_error, has_negated = _status_error_match_state(text)
         # Unknown non-empty status labels are treated conservatively as errors;
-        # only explicit success words are accepted.
-        return True
+        # only explicit success or negated-error phrases are accepted.
+        return has_error or not has_negated
     if isinstance(value, (int, float)):
         return not (200 <= value <= 299)
     return True
 
 
 def _status_text_indicates_error(value: str) -> bool:
-    text = " ".join(value.strip().lower().split())
-    if not text or text in _SUCCESS_STATUS_VALUES:
+    text = value.strip()
+    if not text:
         return False
-    if text in _ERROR_STATUS_VALUES:
+    normalized = " ".join(text.lower().split())
+    if normalized in _SUCCESS_STATUS_VALUES:
+        return False
+    if normalized in _ERROR_STATUS_VALUES:
         return True
-    return any(token in text for token in _ERROR_STATUS_TOKENS)
+    number = _parse_ascii_signed_int(text)
+    if number is not None:
+        return _numeric_status_indicates_error(number)
+    status_line = _split_http_status_reason(text)
+    if status_line is not None:
+        number, reason = status_line
+        if _numeric_status_indicates_error(number):
+            return True
+        return _status_text_indicates_error(reason)
+    has_error, _has_negated = _status_error_match_state(text)
+    return has_error
 
 
 def _numeric_status_indicates_error(value: int | float) -> bool:
@@ -356,15 +471,10 @@ def _payload_indicates_error(
         if isinstance(value, bool):
             if value is False:
                 return True
-        elif isinstance(value, (int, float)) and _numeric_status_indicates_error(value):
+        elif (
+            isinstance(value, (int, float)) and _numeric_status_indicates_error(value)
+        ) or (isinstance(value, str) and _status_text_indicates_error(value)):
             return True
-        if isinstance(value, str):
-            text = value.strip().lower()
-            if text.isdigit():
-                if _numeric_status_indicates_error(int(text)):
-                    return True
-            elif _status_text_indicates_error(text):
-                return True
     if "code" in normalized:
         value = normalized["code"]
         if not identity_context:
@@ -374,16 +484,26 @@ def _payload_indicates_error(
             elif isinstance(value, (int, float)) and value != 0 and not (200 <= value <= 299):
                 return True
         if isinstance(value, str):
-            text = value.strip().lower()
-            if not text:
-                pass
-            elif text.isdigit():
-                if not identity_context:
-                    number = int(text)
-                    if number != 0 and not (200 <= number <= 299):
+            text = value.strip()
+            if text:
+                number = _parse_ascii_signed_int(text)
+                if number is not None:
+                    if not identity_context and number != 0 and not (200 <= number <= 299):
                         return True
-            elif _status_text_indicates_error(text):
-                return True
+                else:
+                    status_line = _split_http_status_reason(text)
+                    if status_line is not None:
+                        number, reason = status_line
+                        if (
+                            not identity_context
+                            and number != 0
+                            and not (200 <= number <= 299)
+                        ):
+                            return True
+                        if _status_text_indicates_error(reason):
+                            return True
+                    elif _status_text_indicates_error(text):
+                        return True
     for key in _USER_PROFILE_WRAPPER_KEYS | {
         "response",
         "payload",

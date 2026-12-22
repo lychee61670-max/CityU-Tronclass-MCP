@@ -5,12 +5,13 @@ from __future__ import annotations
 import weakref
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import ParseResult, parse_qs, urlencode, urlparse
 
 import httpx
 
 from .config import IDENTITY_HOST, URP_HOST
 from .errors import AppError
+from .http_client import ensure_allowed_url
 from .urp_academic import (
     EDURP_APP_CENTER_URL,
     EDURP_APP_URL_TEMPLATE,
@@ -32,6 +33,13 @@ from .urp_academic import (
     parse_thesis_search_result_html,
 )
 from .urp_base import UrpBaseClient
+
+
+def _safe_urlparse(url: Any) -> ParseResult | None:
+    try:
+        return urlparse(str(url or ""))
+    except ValueError:
+        return None
 
 
 class UrpEdurpMixin(UrpBaseClient):
@@ -58,12 +66,16 @@ class UrpEdurpMixin(UrpBaseClient):
 
     @staticmethod
     def _edurp_other_from_url(url: str) -> str:
-        parsed = urlparse(url)
+        parsed = _safe_urlparse(url)
+        if parsed is None:
+            return ""
         values = parse_qs(parsed.query).get("other", [])
         if values and values[0].strip():
             return values[0].strip()
         for service in parse_qs(parsed.query).get("service", []):
-            inner = urlparse(service)
+            inner = _safe_urlparse(service)
+            if inner is None:
+                continue
             inner_values = parse_qs(inner.query).get("other", [])
             if inner_values and inner_values[0].strip():
                 return inner_values[0].strip()
@@ -77,7 +89,9 @@ class UrpEdurpMixin(UrpBaseClient):
         return "edurp" in lowered or "outerlogin" in lowered
 
     def _open_edurp_candidate_url(self, client: httpx.Client, app_url: str) -> httpx.Response:
-        parsed = urlparse(app_url)
+        parsed = _safe_urlparse(app_url)
+        if parsed is None:
+            raise AppError("disallowed_host", "URL 格式或埠號無效。")
         service_values = parse_qs(parsed.query).get("service", [])
         if (parsed.hostname or "").lower() == IDENTITY_HOST and service_values:
             service_url = service_values[0]
@@ -92,8 +106,10 @@ class UrpEdurpMixin(UrpBaseClient):
         candidate = str(url or "").strip()
         if not candidate:
             return False
+        parsed = _safe_urlparse(candidate)
+        if parsed is None:
+            return False
         try:
-            parsed = urlparse(candidate)
             service_values = parse_qs(parsed.query).get("service", [])
             target = (
                 service_values[0]
@@ -462,9 +478,11 @@ class UrpEdurpMixin(UrpBaseClient):
                 f"{EDURP_BASE_URL}/api/acade/GraduateDocDownload/Download/{target['document_id']}",
             )
         upstream_url = str(raw_url or "").strip()
-        parsed = urlparse(upstream_url)
-        if parsed.scheme != "https" or (parsed.hostname or "").lower() != URP_HOST:
-            raise AppError("unexpected_upstream_schema", "URP 回傳的畢業文件下載連結不在允許網域。")
+        ensure_allowed_url(
+            upstream_url,
+            allowed_hosts={URP_HOST},
+            error_code="unexpected_upstream_schema",
+        )
 
         broker = download_broker
         if broker is None:
@@ -522,7 +540,12 @@ class UrpEdurpMixin(UrpBaseClient):
 
     def _open_thesis_base(self, client: httpx.Client) -> tuple[str, httpx.Response]:
         resp = self._open_campus_app(client, ("論文庫", "Thesis Base"))
-        x2z = parse_qs(urlparse(str(resp.url)).query).get("x2z", [""])[0]
+        parsed_url = _safe_urlparse(str(resp.url))
+        x2z = (
+            parse_qs(parsed_url.query).get("x2z", [""])[0]
+            if parsed_url is not None
+            else ""
+        )
         if not x2z:
             raise AppError("urp_fetch_failed", "未能取得論文庫暫時授權參數。")
         return x2z, resp
@@ -732,7 +755,13 @@ class UrpEdurpMixin(UrpBaseClient):
                 name_contains="教學評價",
                 path_equals="survey",
             )
-            other = parse_qs(urlparse(survey_url).query).get("other", [""])[0]
+            parsed_survey_url = _safe_urlparse(survey_url)
+            other_values = (
+                parse_qs(parsed_survey_url.query).get("other", [])
+                if parsed_survey_url is not None
+                else []
+            )
+            other = other_values[0] if other_values else ""
             if not other:
                 raise AppError("urp_evaluation_auth_failed", "URP 未回傳教學評價授權參數。")
             verify = self._request_get(
@@ -748,11 +777,25 @@ class UrpEdurpMixin(UrpBaseClient):
                     f"教學評價系統驗證失敗（HTTP {verify.status_code}）。",
                 )
             try:
-                access_token = str(verify.json().get("access_token") or "")
-            except (ValueError, AttributeError) as exc:
+                verify_payload = verify.json()
+            except ValueError as exc:
                 raise AppError("invalid_json", "教學評價驗證回應格式異常。") from exc
-            if not access_token:
+            raw_access_token = (
+                verify_payload.get("access_token")
+                if isinstance(verify_payload, dict)
+                else None
+            )
+            if (
+                not isinstance(raw_access_token, str)
+                or not raw_access_token.strip()
+                or not raw_access_token.isascii()
+                or any(
+                    ord(char) < 0x20 or ord(char) == 0x7F
+                    for char in raw_access_token
+                )
+            ):
                 raise AppError("urp_evaluation_auth_failed", "教學評價系統未回傳有效登入憑證。")
+            access_token = raw_access_token.strip()
             bearer = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
             me = self._edurp_get_json(
                 client,
@@ -817,14 +860,31 @@ class UrpEdurpMixin(UrpBaseClient):
             if history_resp.status_code == 200:
                 try:
                     all_plans = parse_survey_plans(history_resp.json())
-                    pending_ids = {plan.get("plan_id") for plan in pending}
+                    pending_ids: set[Any] = set()
+                    for plan in pending:
+                        plan_id = plan.get("plan_id")
+                        if plan_id is None:
+                            continue
+                        try:
+                            hash(plan_id)
+                        except TypeError:
+                            continue
+                        if isinstance(plan_id, bool) or not isinstance(plan_id, (str, int)):
+                            continue
+                        pending_ids.add(plan_id)
                     completed_statuses = {"completed", "finished", "done", "submitted"}
-                    completed = [
-                        plan
-                        for plan in all_plans
-                        if plan.get("plan_id") not in pending_ids
-                        and str(plan.get("status") or "").strip().lower() in completed_statuses
-                    ]
+                    completed = []
+                    for plan in all_plans:
+                        plan_id = plan.get("plan_id")
+                        is_hashable_scalar = (
+                            plan_id is not None
+                            and not isinstance(plan_id, bool)
+                            and isinstance(plan_id, (str, int))
+                        )
+                        if is_hashable_scalar and plan_id in pending_ids:
+                            continue
+                        if str(plan.get("status") or "").strip().lower() in completed_statuses:
+                            completed.append(plan)
                     history_available = True
                 except (ValueError, AppError):
                     pass

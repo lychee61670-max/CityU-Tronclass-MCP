@@ -10,10 +10,13 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  lockfile-and-version:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       - name: Verify locked environment, version tag, lint, and tests
         env:
@@ -28,9 +31,47 @@ jobs:
           fi
           uv run --no-sync ruff check .
           uv run --no-sync pytest -q
+      - name: Audit known dependency vulnerabilities
+        run: |
+          uv export --locked --no-dev --no-hashes --no-emit-project --format requirements-txt --output-file /tmp/requirements-audit.txt
+          uvx pip-audit==2.10.1 --requirement /tmp/requirements-audit.txt
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.11"
+          - os: windows-latest
+            python-version: "3.14"
+          - os: macos-latest
+            python-version: "3.12"
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - name: Install locked package with dev dependencies
+        env:
+          UV_PYTHON: ${{ matrix.python-version }}
+        run: uv sync --locked --extra dev
+      - name: Run ruff lint
+        run: uv run --no-sync ruff check .
+      - name: Run pytest
+        run: uv run --no-sync pytest -q
 
   build:
-    needs: test
+    needs: [lockfile-and-version, test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

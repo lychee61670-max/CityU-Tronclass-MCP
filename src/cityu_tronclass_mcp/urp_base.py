@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 
@@ -46,17 +47,100 @@ JS_REDIRECT_RE = re.compile(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]")
 JS_REDIRECT_STUB_MAX_CHARS = 2000
 LOGIN_PASSWORD_RE = re.compile(r"""<input[^>]+type\s*=\s*["']password["']""", re.IGNORECASE)
 INLINE_EVENT_ATTR_RE = re.compile(r"on\w+", re.IGNORECASE)
+_ICAN_PORTAL_APP_KEYWORDS = ("服務申請", "服务申请", "service application")
+_URP_SSO_HINT = (
+    "請執行 `cityu-tronclass-mcp login-browser` 重新整理 TronClass、Keycloak 與 URP 會話後再試。"
+)
+SCRIPT_BLOCK_RE = re.compile(
+    r"(<script\b[^>]*>)(.*?)(</script\s*>)",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def _reject_json_constant(constant: str) -> Any:
     raise ValueError(f"Unsupported JSON constant: {constant}")
 
 
+def _strip_js_comments_in_code(code: str) -> str:
+    """Blank out JS comments while preserving string contents and newlines."""
+    chars = list(code)
+    index = 0
+    quote = ""
+    length = len(chars)
+    while index < length:
+        char = chars[index]
+        if quote:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char in "\"'`":
+            quote = char
+            index += 1
+            continue
+        if char == "/" and index + 1 < length:
+            # Do not treat an escaped slash (common in URL regex literals) as
+            # the start of a comment.
+            if index > 0 and chars[index - 1] == "\\":
+                index += 1
+                continue
+            next_char = chars[index + 1]
+            if next_char == "/":
+                chars[index] = " "
+                chars[index + 1] = " "
+                index += 2
+                while index < length and chars[index] not in "\r\n":
+                    chars[index] = " "
+                    index += 1
+                continue
+            if next_char == "*":
+                chars[index] = " "
+                chars[index + 1] = " "
+                index += 2
+                while index < length:
+                    if (
+                        chars[index] == "*"
+                        and index + 1 < length
+                        and chars[index + 1] == "/"
+                    ):
+                        chars[index] = " "
+                        chars[index + 1] = " "
+                        index += 2
+                        break
+                    if chars[index] not in "\r\n":
+                        chars[index] = " "
+                    index += 1
+                continue
+        index += 1
+    return "".join(chars)
+
+
+def _strip_js_comments(text: str) -> str:
+    """Strip comments from inline scripts, or from the whole snippet when it is plain JS."""
+    matches = list(SCRIPT_BLOCK_RE.finditer(text))
+    if not matches:
+        return _strip_js_comments_in_code(text)
+    parts: list[str] = []
+    last = 0
+    for match in matches:
+        parts.append(text[last : match.start()])
+        parts.append(match.group(1))
+        parts.append(_strip_js_comments_in_code(match.group(2)))
+        parts.append(match.group(3))
+        last = match.end()
+    parts.append(text[last:])
+    return "".join(parts)
+
+
 def extract_js_json_value(text: str, lhs_pattern: str, default: Any = None) -> Any:
     """Extract a JSON literal assigned after `lhs_pattern` using `JSONDecoder.raw_decode`."""
     decoder = json.JSONDecoder(parse_constant=_reject_json_constant)
-    for match in re.finditer(lhs_pattern, text):
-        rest = text[match.end() :].lstrip()
+    cleaned_text = _strip_js_comments(text)
+    for match in re.finditer(lhs_pattern, cleaned_text):
+        rest = cleaned_text[match.end() :].lstrip()
         if not rest:
             continue
         try:
@@ -65,6 +149,8 @@ def extract_js_json_value(text: str, lhs_pattern: str, default: Any = None) -> A
             continue
         # Reject JS identifier prefixes such as `nullables` or `InfinityLoop`.
         if end < len(rest) and (rest[end].isalnum() or rest[end] in "_$"):
+            continue
+        if value is None and default is not None:
             continue
         return value
     return default
@@ -87,10 +173,125 @@ def _is_login_target_url(url: str) -> bool:
     )
 
 
+def _safe_https_url(url: str) -> tuple[str, str] | None:
+    """Return (host, raw_path) for a safe HTTPS URL on the default port."""
+    if not isinstance(url, str) or url != url.strip():
+        return None
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        return None
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https" or port not in (None, 443):
+        return None
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return None
+    if not host:
+        return None
+    return host, parsed.path or "/"
+
+
+def _normalize_url_path(raw_path: str) -> str:
+    decoded = raw_path or "/"
+    for _ in range(3):
+        next_decoded = unquote(decoded).replace("\\", "/")
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+    normalized = posixpath.normpath(decoded)
+    if not normalized.startswith("/"):
+        normalized = f"/{normalized}"
+    if normalized != "/":
+        normalized = "/" + normalized.lstrip("/")
+    return normalized.lower()
+
+
+def _urp_https_path(url: str) -> str | None:
+    """Return a normalized path for an HTTPS URP URL, or None for unsafe/other URLs."""
+    safe = _safe_https_url(url)
+    if safe is None or safe[0] != URP_HOST:
+        return None
+    return _normalize_url_path(safe[1])
+
+
+def _is_ican_url(url: str) -> bool:
+    path = _urp_https_path(url)
+    return path is not None and (path == "/urp/ican" or path.startswith("/urp/ican/"))
+
+
+def _path_looks_like_logout(path: str) -> bool:
+    normalized = _normalize_url_path(path)
+    return is_logout_redirect_url(f"https://{URP_HOST}{normalized}")
+
+
+def _is_urp_login_url(url: str) -> bool:
+    path = _urp_https_path(url)
+    if path is None or (path != "/urp" and not path.startswith("/urp/")):
+        return False
+    return "/login" in path or "/signin" in path
+
+
+def _is_urp_portal_url(url: str) -> bool:
+    path = _urp_https_path(url)
+    if path is None or (path != "/urp" and not path.startswith("/urp/")):
+        return False
+    if "/login" in path or "/signin" in path or _path_looks_like_logout(path):
+        return False
+    return not is_logout_redirect_url(url)
+
+
+def _is_strict_ican_bridge_url(url: str) -> bool:
+    safe = _safe_https_url(url)
+    if safe is None:
+        return False
+    host, raw_path = safe
+    return host == URP_HOST and raw_path == "/soffice/IdentityLogin.aspx"
+
+
+def _is_ican_bootstrap_redirect_url(url: str) -> bool:
+    safe = _safe_https_url(url)
+    if safe is None:
+        return False
+    host, raw_path = safe
+    if host not in {URP_HOST, IDENTITY_HOST}:
+        return False
+    return not (
+        is_logout_redirect_url(url)
+        or _path_looks_like_logout(_normalize_url_path(raw_path))
+    )
+
+
+def _ican_portal_sso_error(message: str) -> AppError:
+    return AppError(
+        "needs_browser_sso",
+        message,
+        hint=_URP_SSO_HINT,
+    )
+
+
+def _has_visible_password_field(resp: httpx.Response) -> bool:
+    if not resp.text:
+        return False
+    visible = strip_hidden_html(resp.text[:50000])
+    return bool(LOGIN_PASSWORD_RE.search(visible))
+
+
+class _IcanPortalLoginRequired(Exception):
+    """Internal signal that a URP ICAN request reached the login flow."""
+
+
 def _is_ajax_error_redirect(sample: str, match_start: int) -> bool:
     """Return True when a scripted redirect belongs to an AJAX/HTTP error handler."""
-    script_open = sample.rfind("<script", 0, match_start)
-    script_close = sample.rfind("</script", 0, match_start)
+    script_open = -1
+    script_close = -1
+    for tag in re.finditer(r"<(/?)script\b", sample[:match_start], re.IGNORECASE):
+        if tag.group(1):
+            script_close = tag.start()
+        else:
+            script_open = tag.start()
     prefix = sample[script_open:match_start] if script_open > script_close else sample[:match_start]
     return bool(
         re.search(
@@ -197,7 +398,7 @@ def _is_in_inline_event_attribute(sample: str, match_start: int) -> bool:
     return False
 
 
-def _iter_safe_js_redirect_targets(sample: str, base_url: str = "") -> Iterator[str]:
+def _iter_resolved_js_redirect_targets(sample: str, base_url: str = "") -> Iterator[str]:
     """Yield executable JS redirect targets, skipping non-redirect handlers/attributes."""
     for match in JS_REDIRECT_RE.finditer(sample):
         if _is_ajax_error_redirect(sample, match.start()):
@@ -208,6 +409,12 @@ def _iter_safe_js_redirect_targets(sample: str, base_url: str = "") -> Iterator[
         if not target:
             continue
         resolved = urljoin(base_url, target) if base_url else target
+        yield resolved
+
+
+def _iter_safe_js_redirect_targets(sample: str, base_url: str = "") -> Iterator[str]:
+    """Yield JS redirect targets after filtering out logout/sign-out endpoints."""
+    for resolved in _iter_resolved_js_redirect_targets(sample, base_url):
         if is_logout_redirect_url(resolved):
             continue
         yield resolved
@@ -475,3 +682,313 @@ class UrpBaseClient:
             self._ensure_allowed_host(service_url)
             return self._follow_urp_url(client, service_url)
         return self._follow_urp_url(client, app_url)
+
+    @staticmethod
+    def _resolve_ican_bridge_url(app_url: Any) -> str:
+        if not isinstance(app_url, str) or not app_url:
+            raise _ican_portal_sso_error(
+                "TronClass 應用中心未提供有效的「服務申請」入口網址。"
+            )
+        if _is_strict_ican_bridge_url(app_url):
+            return app_url
+        try:
+            parsed = urlparse(app_url)
+            host = (parsed.hostname or "").lower()
+            service_values = parse_qs(parsed.query).get("service", [])
+            safe_app = _safe_https_url(app_url)
+        except ValueError as exc:
+            raise _ican_portal_sso_error(
+                "TronClass 應用中心入口網址格式無效。"
+            ) from exc
+        if (
+            safe_app is not None
+            and host == IDENTITY_HOST
+            and len(service_values) == 1
+            and _is_strict_ican_bridge_url(service_values[0])
+        ):
+            return service_values[0]
+        raise _ican_portal_sso_error(
+            "TronClass「服務申請」入口未指向有效的 URP IdentityLogin 橋接網址。"
+        )
+
+    def _follow_ican_handoff_url(
+        self,
+        client: httpx.Client,
+        url: str,
+        *,
+        max_hops: int = 12,
+    ) -> httpx.Response:
+        current = url
+        for _ in range(max_hops):
+            if self._is_interactive_sso_host(current) or not _is_ican_bootstrap_redirect_url(current):
+                raise _ican_portal_sso_error(
+                    "URP 入口登入流程被導向至未授權或需互動式登入的網址，已停止跟隨。"
+                )
+            if _is_urp_login_url(current):
+                raise _ican_portal_sso_error(
+                    "URP 入口登入流程仍要求登入，需要透過瀏覽器重新登入。"
+                )
+            resp = self._request_get(client, current)
+
+            if 300 <= resp.status_code < 400:
+                loc = resp.headers.get("location", "")
+                loc = loc.strip() if isinstance(loc, str) else loc
+                if not loc:
+                    raise _ican_portal_sso_error("URP 入口登入流程缺少重導向網址。")
+                if is_logout_redirect_url(loc):
+                    raise _ican_portal_sso_error(
+                        "URP 入口登入流程被導向至登出頁面，已停止跟隨。"
+                    )
+                if loc.startswith(":///"):
+                    loc = loc[1:]
+                try:
+                    next_url = urljoin(current, loc)
+                except ValueError as exc:
+                    raise _ican_portal_sso_error(
+                        "URP 入口登入流程的重導向網址格式異常。"
+                    ) from exc
+                if is_logout_redirect_url(next_url):
+                    raise _ican_portal_sso_error(
+                        "URP 入口登入流程被導向至登出頁面，已停止跟隨。"
+                    )
+                if (
+                    self._is_interactive_sso_host(next_url)
+                    or not _is_ican_bootstrap_redirect_url(next_url)
+                ):
+                    raise _ican_portal_sso_error(
+                        "URP 入口登入流程被導向至未授權網址，已停止跟隨。"
+                    )
+                if _is_urp_login_url(next_url):
+                    raise _ican_portal_sso_error(
+                        "URP 入口登入流程仍要求登入，需要透過瀏覽器重新登入。"
+                    )
+                current = next_url
+                continue
+
+            if resp.status_code in (401, 403):
+                raise _ican_portal_sso_error("URP 入口登入流程需要重新透過瀏覽器登入。")
+            if resp.status_code >= 400:
+                raise _ican_portal_sso_error(
+                    f"URP 入口登入流程未成功建立新門戶會話（HTTP {resp.status_code}）。"
+                )
+            if self._looks_like_login_response(resp) or _has_visible_password_field(resp):
+                raise _ican_portal_sso_error(
+                    "URP 入口登入流程返回登入頁面，需要透過瀏覽器重新登入。"
+                )
+            if (resp.url.host or "").lower() == URP_HOST and len(resp.text) < JS_REDIRECT_STUB_MAX_CHARS:
+                sample = resp.text
+                content_type = resp.headers.get("content-type", "")
+                if not _looks_like_json_body(sample, content_type):
+                    raw_targets = list(
+                        _iter_resolved_js_redirect_targets(sample, str(resp.url))
+                    )
+                    if raw_targets:
+                        for target in raw_targets:
+                            if is_logout_redirect_url(target):
+                                raise _ican_portal_sso_error(
+                                    "URP IdentityLogin 的 JS 重導向指向登出頁面，已停止跟隨。"
+                                )
+                        for target in raw_targets:
+                            if self._is_interactive_sso_host(target) or not _is_urp_portal_url(target):
+                                raise _ican_portal_sso_error(
+                                    "URP IdentityLogin 的 JS 重導向目標不在允許的新門戶路徑內。"
+                                )
+                        if len(raw_targets) > 1:
+                            raise _ican_portal_sso_error(
+                                "URP IdentityLogin 返回多個不一致的 JS 重導向目標，已停止跟隨。"
+                            )
+                        current = raw_targets[0]
+                        continue
+            if resp.status_code != 200 or not _is_urp_portal_url(str(resp.url)):
+                raise _ican_portal_sso_error(
+                    "URP 入口登入流程未返回有效的新門戶頁面，需要透過瀏覽器重新登入。"
+                )
+            return resp
+        raise _ican_portal_sso_error("URP 入口登入流程重導向次數過多。")
+
+    def _bootstrap_ican_portal_session(self, client: httpx.Client) -> None:
+        """Open the Service Application app entry to seed URP NINJA portal cookies."""
+        tc = self._get_tronclass()
+        try:
+            app_url = tc.find_campus_app_url(_ICAN_PORTAL_APP_KEYWORDS)
+        except AppError as exc:
+            if exc.code == "not_authenticated":
+                raise _ican_portal_sso_error(
+                    "建立 URP 新門戶會話失敗：TronClass 或統一認證會話已過期。"
+                ) from exc
+            if exc.code == "needs_browser_sso" and "login-browser" not in (exc.hint or "").lower():
+                raise AppError(
+                    exc.code,
+                    exc.message,
+                    hint=_URP_SSO_HINT,
+                    details=exc.details,
+                ) from exc
+            raise
+        if not app_url:
+            raise AppError(
+                "urp_app_not_found",
+                "在 TronClass 應用中心找不到「服務申請」入口或啟動連結。",
+                hint=(
+                    "請執行 `cityu-tronclass-mcp login-browser` 重新登入，"
+                    "並確認帳號可在 TronClass 應用中心看到「服務申請」。"
+                ),
+            )
+        start_url = self._resolve_ican_bridge_url(app_url)
+        self._follow_ican_handoff_url(client, start_url)
+
+    def _follow_ican_url_once(
+        self,
+        client: httpx.Client,
+        url: str,
+        *,
+        max_hops: int,
+        allow_portal_bootstrap: bool,
+    ) -> httpx.Response:
+        current = url
+        for _ in range(max_hops):
+            if self._is_interactive_sso_host(current):
+                raise AppError(
+                    "needs_browser_sso",
+                    "URP 教務會話已過期並被重導向至微軟統一身份認證。",
+                    hint=_URP_SSO_HINT,
+                )
+            if not _is_ican_bootstrap_redirect_url(current):
+                raise _ican_portal_sso_error(
+                    "URP 新門戶被導向至登出或未授權網址，已停止跟隨。"
+                )
+            resp = self._request_get(client, current)
+
+            if 300 <= resp.status_code < 400:
+                loc = resp.headers.get("location", "")
+                loc = loc.strip() if isinstance(loc, str) else loc
+                if not loc:
+                    raise AppError(
+                        "urp_fetch_failed",
+                        f"讀取 URP 頁面失敗（HTTP {resp.status_code}，缺少 Location）。",
+                    )
+                if is_logout_redirect_url(loc):
+                    raise _ican_portal_sso_error("URP 會話被重導向至登出頁面，需要重新登入。")
+                if loc.startswith(":///"):
+                    loc = loc[1:]
+                try:
+                    next_url = urljoin(current, loc)
+                except ValueError as exc:
+                    raise AppError(
+                        "urp_fetch_failed",
+                        "讀取 URP 頁面失敗（重導向網址格式異常）。",
+                    ) from exc
+                if is_logout_redirect_url(next_url):
+                    raise _ican_portal_sso_error("URP 會話被重導向至登出頁面，需要重新登入。")
+                if self._is_interactive_sso_host(next_url):
+                    raise AppError(
+                        "needs_browser_sso",
+                        "URP 教務會話已過期並被重導向至微軟統一身份認證。",
+                        hint=_URP_SSO_HINT,
+                    )
+                if not _is_ican_bootstrap_redirect_url(next_url):
+                    raise _ican_portal_sso_error(
+                        "URP 新門戶被導向至未授權網址，已停止跟隨。"
+                    )
+                if _is_urp_login_url(next_url):
+                    if allow_portal_bootstrap:
+                        raise _IcanPortalLoginRequired()
+                    raise _ican_portal_sso_error(
+                        "URP 新門戶會話仍未建立，需要透過瀏覽器重新登入。"
+                    )
+                current = next_url
+                continue
+
+            if resp.status_code in (401, 403):
+                raise AppError(
+                    "needs_browser_sso",
+                    f"URP 會話已過期或無權限（HTTP {resp.status_code}），需要重新透過瀏覽器登入。",
+                    hint=_URP_SSO_HINT,
+                )
+            if resp.status_code >= 400:
+                raise AppError("urp_fetch_failed", f"讀取 URP 頁面失敗（HTTP {resp.status_code}）。")
+
+            if (resp.url.host or "").lower() == URP_HOST and len(resp.text) < JS_REDIRECT_STUB_MAX_CHARS:
+                sample = resp.text
+                content_type = resp.headers.get("content-type", "")
+                if not _looks_like_json_body(sample, content_type):
+                    raw_targets = list(
+                        _iter_resolved_js_redirect_targets(sample, str(resp.url))
+                    )
+                    if raw_targets:
+                        for target in raw_targets:
+                            if is_logout_redirect_url(target):
+                                raise _ican_portal_sso_error(
+                                    "URP 會話被重導向至登出頁面，需要重新登入。"
+                                )
+                        for target in raw_targets:
+                            if self._is_interactive_sso_host(target):
+                                raise AppError(
+                                    "needs_browser_sso",
+                                    "URP 教務會話已過期並被重導向至微軟統一身份認證。",
+                                    hint=_URP_SSO_HINT,
+                                )
+                            if not _is_ican_bootstrap_redirect_url(target):
+                                raise _ican_portal_sso_error(
+                                    "URP 新門戶被導向至未授權網址，已停止跟隨。"
+                                )
+                        if len(raw_targets) > 1:
+                            raise _ican_portal_sso_error(
+                                "URP 新門戶返回多個不一致的 JS 重導向目標，已停止跟隨。"
+                            )
+                        next_url = raw_targets[0]
+                        if _is_urp_login_url(next_url):
+                            if allow_portal_bootstrap:
+                                raise _IcanPortalLoginRequired()
+                            raise _ican_portal_sso_error(
+                                "URP 新門戶會話仍未建立，需要透過瀏覽器重新登入。"
+                            )
+                        current = next_url
+                        continue
+
+            if (resp.url.host or "").lower() == IDENTITY_HOST:
+                raise AppError(
+                    "needs_browser_sso",
+                    "CityU CAS 會話需重新透過瀏覽器登入，才能讀取 URP 教務資料。",
+                    hint=_URP_SSO_HINT,
+                )
+            if self._looks_like_login_response(resp) or _has_visible_password_field(resp):
+                if _is_urp_portal_url(str(resp.url)):
+                    if allow_portal_bootstrap:
+                        raise _IcanPortalLoginRequired()
+                    raise _ican_portal_sso_error(
+                        "URP 新門戶會話仍未建立，需要透過瀏覽器重新登入。"
+                    )
+                raise AppError(
+                    "needs_browser_sso",
+                    "URP 回傳登入頁面，會話已過期。",
+                    hint=_URP_SSO_HINT,
+                )
+            return resp
+        raise AppError("too_many_redirects", "開啟 URP 頁面時重導向次數過多。")
+
+    def _follow_ican_url(
+        self,
+        client: httpx.Client,
+        url: str,
+        *,
+        max_hops: int = 12,
+    ) -> httpx.Response:
+        """Follow an ICAN URL, bootstrapping once only after a URP login response."""
+        if not _is_ican_url(url):
+            return self._follow_urp_url(client, url, max_hops=max_hops)
+        try:
+            return self._follow_ican_url_once(
+                client,
+                url,
+                max_hops=max_hops,
+                allow_portal_bootstrap=True,
+            )
+        except _IcanPortalLoginRequired:
+            pass
+        self._bootstrap_ican_portal_session(client)
+        return self._follow_ican_url_once(
+            client,
+            url,
+            max_hops=max_hops,
+            allow_portal_bootstrap=False,
+        )

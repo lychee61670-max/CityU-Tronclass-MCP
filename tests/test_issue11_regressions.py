@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 from zipfile import ZipFile
 from zoneinfo import ZoneInfo
@@ -57,6 +58,15 @@ from cityu_tronclass_mcp.vault import (
     account_key_from_identifier,
     export_portable_session,
 )
+
+
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
 
 
 def test_p0_1_primo_camelcase_safe_keys_and_renewal_preview(isolated_env: Path) -> None:
@@ -323,7 +333,7 @@ def test_p0_4_confirmation_normalization_session_binding_and_pool_guard(isolated
         )
     )
     assert prev.is_error is False
-    tok = prev.structured_content["confirmation_token"]  # type: ignore[index]
+    tok = _tool_payload(prev)["confirmation_token"]
 
     booked = asyncio.run(
         srv.call_tool(
@@ -340,17 +350,17 @@ def test_p0_4_confirmation_normalization_session_binding_and_pool_guard(isolated
         )
     )
     assert booked.is_error is False
-    assert booked.structured_content["status"] == "submitted"  # type: ignore[index]
+    assert _tool_payload(booked)["status"] == "submitted"
 
     # renew_all loan set change invalidates token
     lib_prev = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
-    lib_tok = lib_prev.structured_content["confirmation_token"]  # type: ignore[index]
+    lib_tok = _tool_payload(lib_prev)["confirmation_token"]
     fake_lib.loans.append({"loan_id": "L3"})
     changed = asyncio.run(
         srv.call_tool("renew_library_loans", {"renew_all": True, "confirmation_token": lib_tok})
     )
     assert changed.is_error is True
-    assert changed.structured_content["error"]["code"] == "confirmation_mismatch"  # type: ignore[index]
+    assert _tool_payload(changed)["error"]["code"] == "confirmation_mismatch"
 
 
 def test_p0_5_chainer_keyring_rejection_and_isolated_home_host_key_protection(
@@ -649,6 +659,7 @@ def test_p1_3_and_p1_5_room_positive_confirmation_past_slots_and_brokered_gradua
     # Freeze Macau time to 2026-12-18 15:05 -> 10:00-11:00 on 2026-12-18 is in the past!
     fixed_afternoon = datetime(2026, 12, 18, 15, 5, tzinfo=ZoneInfo("Asia/Macau"))
     monkeypatch.setattr("cityu_tronclass_mcp.urp_rooms.macau_now", lambda: fixed_afternoon)
+    monkeypatch.setattr("cityu_tronclass_mcp.urp_services.macau_now", lambda: fixed_afternoon)
 
     room_mock = RoomMockServer()
     svc = UrpServicesClient(vault, rpm=6000, transport=httpx.MockTransport(room_mock.handler))

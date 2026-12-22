@@ -887,7 +887,7 @@ def test_p2_18_thesis_category_exact_match_and_js_json_hardening() -> None:
     assert extract_js_json_value("var x = InfinityLoop;", r"var x\s*=\s*", "fallback") == "fallback"
     assert extract_js_json_value("var x = NaN;", r"var x\s*=\s*", "fallback") == "fallback"
     assert extract_js_json_value("var x = -Infinity;", r"var x\s*=\s*", "fallback") == "fallback"
-    assert extract_js_json_value("var x = null;", r"var x\s*=\s*", "fallback") is None
+    assert extract_js_json_value("var x = null;", r"var x\s*=\s*", "fallback") == "fallback"
     assert extract_js_json_value("var x = 123abc;", r"var x\s*=\s*", "fallback") == "fallback"
     assert extract_js_json_value("var x = {\"a\": 1};", r"var x\s*=\s*", None) == {"a": 1}
 

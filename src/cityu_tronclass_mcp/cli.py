@@ -18,6 +18,7 @@ from .auth import KeycloakCasAuth
 from .browser_login import is_ephemeral_env, login_via_browser, maybe_warn_profile_risk
 from .calendar_public import fetch_calendar_index, read_calendar_pdf
 from .clients import SUPPORTED_CLIENTS, connect_client, read_bundled_skill_markdown
+from .config import resolve_paths
 from .diagnostics import check_latest_release, run_doctor
 from .download_links import validate_public_base_url
 from .errors import AppError
@@ -61,6 +62,14 @@ def _print_json(data: Any, *, file: Any = None) -> None:
 def _prompt_stderr(prompt: str) -> str:
     print(prompt, end="", file=sys.stderr, flush=True)
     return input()
+
+
+def _prompt_secret(prompt: str) -> str | None:
+    try:
+        return getpass.getpass(prompt)
+    except (EOFError, KeyboardInterrupt):
+        print("已取消。", file=sys.stderr)
+        return None
 
 
 def _write_private_text_atomic(path: Path, text: str) -> None:
@@ -347,11 +356,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     command = args.command or "serve"
 
-    vault = SessionVault()
-    auth = KeycloakCasAuth()
-
     try:
         if command == "serve":
+            vault = SessionVault()
             transport = getattr(args, "transport", "stdio")
             explicit_public_url = str(getattr(args, "public_url", "") or "").strip()
             if transport == "streamable-http" and not explicit_public_url:
@@ -368,6 +375,12 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 allow_local_download_server = False
                 ssl_configured = bool(args.ssl_certfile.strip() and args.ssl_keyfile.strip())
+                if "%" in args.host:
+                    raise AppError(
+                        "invalid_host",
+                        f"不支援帶 scope ID 的位址：{args.host}",
+                        hint="請使用不帶 %scope 的 IPv4、IPv6 或 localhost 位址。",
+                    )
                 loopback_bind = is_loopback_host(args.host)
                 if explicit_public_url:
                     try:
@@ -452,6 +465,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "setup":
+            if not 0 <= int(args.port) <= 65535:
+                raise AppError(
+                    "invalid_port",
+                    "Setup --port 必須介於 0 到 65535。",
+                    hint="請傳入有效埠號，例如 `--port 0` 或 `--port 8765`。",
+                )
+            vault = SessionVault()
+            auth = KeycloakCasAuth()
             run_setup_server(
                 vault=vault,
                 auth=auth,
@@ -461,8 +482,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "login":
+            vault = SessionVault()
+            login_epoch = vault.logout_epoch()
+            auth = KeycloakCasAuth()
             if args.cookie_stdin:
-                cookie_header = sys.stdin.read()
+                try:
+                    cookie_header = sys.stdin.read()
+                except UnicodeError as exc:
+                    raise AppError(
+                        "login_stdin_io_failed",
+                        "標準輸入的 Cookie 不是有效的 UTF-8 文字。",
+                        hint="請確認 Cookie 輸入為 UTF-8 編碼的文字。",
+                    ) from exc
+                except OSError as exc:
+                    raise AppError(
+                        "login_stdin_io_failed",
+                        "無法從標準輸入讀取 Cookie。",
+                        hint="請確認標準輸入可用後重試。",
+                    ) from exc
                 record = auth.import_cookie_header(cookie_header, verify=True)
             else:
                 if not args.legacy_password:
@@ -490,13 +527,21 @@ def main(argv: list[str] | None = None) -> int:
                     except (EOFError, KeyboardInterrupt):
                         print("已取消。", file=sys.stderr)
                         return 1
-                password = getpass.getpass("密碼（僅用於本次驗證，不會儲存）：")
+                password = _prompt_secret("密碼（僅用於本次驗證，不會儲存）：")
+                if password is None:
+                    return 1
                 record = auth.login_with_password(username, password)
-            save_preserving_library(vault, record)
+            save_preserving_library(
+                vault,
+                record,
+                expected_logout_epoch=login_epoch,
+            )
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 
         if command == "login-browser":
+            vault = SessionVault()
+            login_epoch = vault.logout_epoch()
             ephemeral = bool(args.ephemeral) or is_ephemeral_env()
             maybe_warn_profile_risk(ephemeral=ephemeral)
             record = login_via_browser(
@@ -505,11 +550,16 @@ def main(argv: list[str] | None = None) -> int:
                 include_urp_sso=not args.no_urp,
                 ephemeral=ephemeral,
             )
-            save_preserving_library(vault, record)
+            save_preserving_library(
+                vault,
+                record,
+                expected_logout_epoch=login_epoch,
+            )
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 
         if command == "login-library":
+            vault = SessionVault()
             ephemeral = bool(args.ephemeral) or is_ephemeral_env()
             maybe_warn_profile_risk(ephemeral=ephemeral)
             login_library_via_browser(
@@ -522,6 +572,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "logout":
+            vault = SessionVault()
             cleared = vault.clear(clear_cache=not args.keep_cache)
             _print_json(
                 {
@@ -534,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "status":
+            vault = SessionVault()
             status = vault.status(include_local_path=True)
             if "error" in status:
                 _print_json({"ok": False, **status})
@@ -553,11 +605,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "apps":
+            vault = SessionVault()
             tc = TronClassClient(TronClassHttpClient(vault))
             _print_json(tc.list_campus_apps())
             return 0
 
         if command == "probe":
+            vault = SessionVault()
             report = run_probe(TronClassHttpClient(vault))
             try:
                 out_path = Path(args.out).expanduser().resolve()
@@ -598,6 +652,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
         if command == "export-todos-ics":
+            vault = SessionVault()
             tc = TronClassClient(TronClassHttpClient(vault))
             todos_resp = tc.list_todos()
             ics_text, summary = build_todos_ics(
@@ -609,6 +664,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "timetable":
+            vault = SessionVault()
             urp = UrpTimetableClient(vault)
             _print_json(
                 urp.fetch_semester_timetable(
@@ -622,6 +678,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "export-timetable-ics":
+            vault = SessionVault()
             urp = UrpTimetableClient(vault)
             res = urp.fetch_semester_timetable(
                 academic_year=args.year,
@@ -650,11 +707,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "files":
+            vault = SessionVault()
             tc = TronClassClient(TronClassHttpClient(vault))
             _print_json(list_course_files(tc, args.course_id))
             return 0
 
         if command == "read-file":
+            vault = SessionVault()
             http_cli = TronClassHttpClient(vault)
             tc = TronClassClient(http_cli)
             _print_json(
@@ -673,14 +732,17 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "grades":
+            vault = SessionVault()
             _print_json(UrpServicesClient(vault).get_academic_records())
             return 0
 
         if command == "course-list":
+            vault = SessionVault()
             _print_json(UrpServicesClient(vault).get_course_selection_list())
             return 0
 
         if command == "attendance":
+            vault = SessionVault()
             tc = TronClassClient(TronClassHttpClient(vault))
             _print_json(
                 tc.get_course_attendance(
@@ -691,6 +753,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "tutoring":
+            vault = SessionVault()
             _print_json(
                 UrpServicesClient(vault).search_teacher_tutoring(
                     keyword=args.keyword,
@@ -703,10 +766,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "study-map":
+            vault = SessionVault()
             _print_json(UrpServicesClient(vault).get_study_map())
             return 0
 
         if command == "tuition":
+            vault = SessionVault()
             _print_json(
                 UrpServicesClient(vault).get_tuition_bills(
                     academic_year=args.year,
@@ -716,6 +781,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "rooms":
+            vault = SessionVault()
             urp_svc = UrpServicesClient(vault)
             if args.rooms_cmd == "availability":
                 _print_json(
@@ -816,6 +882,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
         if command == "doctor":
+            vault = SessionVault()
             _print_json(run_doctor(vault))
             return 0
 
@@ -824,13 +891,17 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "cache" and args.cache_cmd == "clear":
-            _print_json({"ok": True, **clear_all_caches(vault.paths)})
+            _print_json({"ok": True, **clear_all_caches(resolve_paths())})
             return 0
 
         if command == "export-session":
+            vault = SessionVault()
             passphrase = os.environ.get("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "").strip()
             if not passphrase:
-                passphrase = getpass.getpass("設定匯出口令（至少 8 字元）：")
+                prompted = _prompt_secret("設定匯出口令（至少 8 字元）：")
+                if prompted is None:
+                    return 1
+                passphrase = prompted
             bundle = export_portable_session(vault, passphrase)
             if args.out == "-":
                 print(bundle)
@@ -856,6 +927,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if command == "import-session":
+            vault = SessionVault()
+            import_epoch = vault.logout_epoch()
             if args.in_path == "-":
                 try:
                     bundle_text = sys.stdin.read()
@@ -901,9 +974,16 @@ def main(argv: list[str] | None = None) -> int:
                     ) from exc
                 passphrase = os.environ.get("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "").strip()
                 if not passphrase:
-                    passphrase = getpass.getpass("請輸入會話匯入口令：")
+                    prompted = _prompt_secret("請輸入會話匯入口令：")
+                    if prompted is None:
+                        return 1
+                    passphrase = prompted
             record = import_portable_session(bundle_text, passphrase)
-            save_preserving_library(vault, record)
+            save_preserving_library(
+                vault,
+                record,
+                expected_logout_epoch=import_epoch,
+            )
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 

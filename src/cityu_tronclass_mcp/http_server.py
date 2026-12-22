@@ -37,11 +37,15 @@ PUBLIC_DOWNLOAD_PATH_RE = re.compile(r"^/downloads/[A-Za-z0-9_-]{32,128}$")
 def is_loopback_host(host: str) -> bool:
     """Return True if `host` binds strictly to a loopback interface."""
     normalized = host.strip().lower().strip("[]").strip()
+    if not normalized or "%" in normalized:
+        return False
     if normalized == "localhost":
         return True
     try:
         address = ipaddress.ip_address(normalized)
     except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
         return False
     # Older CPython 3.11 patch releases report is_loopback=False for
     # IPv4-mapped IPv6 addresses, so unwrap the mapped IPv4 address explicitly.
@@ -133,29 +137,35 @@ def _format_ipv6_address(address: ipaddress.IPv6Address) -> str:
     packed = address.packed
     if packed[:12] == _IPV4_MAPPED_PREFIX:
         return f"::ffff:{ipaddress.IPv4Address(packed[12:])}"
-    return address.compressed
+    return ipaddress.IPv6Address(packed).compressed
 
 
 def _canonical_host_literal(raw_host: str) -> str:
     cleaned = raw_host.strip().lower().strip("[]").strip()
-    if not cleaned:
+    if not cleaned or "%" in cleaned:
         return ""
     try:
         parsed_ip = ipaddress.ip_address(cleaned)
     except ValueError:
         return cleaned
     if isinstance(parsed_ip, ipaddress.IPv6Address):
+        if parsed_ip.scope_id is not None:
+            return ""
         return f"[{_format_ipv6_address(parsed_ip)}]"
     return str(parsed_ip)
 
 
 def _is_unspecified_host(raw_host: str) -> bool:
     cleaned = raw_host.strip().lower().strip("[]").strip()
+    if "%" in cleaned:
+        return False
     if cleaned in {"", "*", "0.0.0.0", "::"}:
         return True
     try:
         address = ipaddress.ip_address(cleaned)
     except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
         return False
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         return address.ipv4_mapped.is_unspecified
@@ -215,6 +225,8 @@ def _parse_host_authority(raw_value: str) -> tuple[str, int | None] | None:
             ipv6 = ipaddress.IPv6Address(inner)
         except ValueError:
             return None
+        if ipv6.scope_id is not None:
+            return None
         host = f"[{_format_ipv6_address(ipv6)}]"
         if not rest:
             return host, None
@@ -261,7 +273,7 @@ def _parse_origin_authority(raw_value: str) -> tuple[str, str, int | None] | Non
     scheme = scheme_raw.lower()
     if scheme not in {"http", "https"}:
         return None
-    if not rest or any(ch in rest for ch in "/?#@\\"):
+    if not rest or any(ch in rest for ch in "/?#@\\%"):
         return None
     parsed = _parse_host_authority(rest)
     if parsed is None:
@@ -295,6 +307,12 @@ def _expand_host_patterns(raw_entry: str) -> list[_AuthorityPattern]:
     entry = raw_entry.strip().lower()
     if not entry:
         return []
+    if "%" in entry:
+        raise AppError(
+            "invalid_allowed_hosts",
+            f"IPv6 Host 不支援 scope_id：{raw_entry}",
+            hint="請移除 IPv6 %zone 後綴，例如使用 `[::1]` 或 `::ffff:127.0.0.1`。",
+        )
     if entry in {"*", "*:*"} or entry.startswith("*.") or (
         "*" in entry and not entry.endswith(":*")
     ):
@@ -314,6 +332,8 @@ def _expand_host_patterns(raw_entry: str) -> list[_AuthorityPattern]:
             ipv6 = ipaddress.IPv6Address(inner)
         except ValueError:
             raise AppError("invalid_allowed_hosts", f"IPv6 Host 格式無效：{raw_entry}") from None
+        if ipv6.scope_id is not None:
+            raise AppError("invalid_allowed_hosts", f"IPv6 Host 格式無效：{raw_entry}")
         host = f"[{_format_ipv6_address(ipv6)}]"
         rest = entry[bracket_end + 1 :]
         if not rest or rest == ":*":
@@ -329,6 +349,8 @@ def _expand_host_patterns(raw_entry: str) -> list[_AuthorityPattern]:
             ipv6 = ipaddress.IPv6Address(entry)
         except ValueError:
             raise AppError("invalid_allowed_hosts", f"IPv6 Host 格式無效：{raw_entry}") from None
+        if ipv6.scope_id is not None:
+            raise AppError("invalid_allowed_hosts", f"IPv6 Host 格式無效：{raw_entry}")
         host = f"[{_format_ipv6_address(ipv6)}]"
         return [_AuthorityPattern(host, None, True)]
     port: int | None = None
@@ -409,7 +431,7 @@ def parse_public_url(
     if not cleaned:
         return None
     if any(ord(ch) <= 0x20 or ord(ch) > 0x7E for ch in cleaned) or any(
-        marker in cleaned for marker in "?#"
+        marker in cleaned for marker in "?#%"
     ):
         raise AppError(
             "invalid_public_url",
@@ -621,6 +643,13 @@ def build_authenticated_http_app(
     allowed_hosts: Iterable[str] | None = None,
 ) -> Any:
     """Build Streamable HTTP ASGI app with default loopback auth and strict non-loopback guards."""
+    bind_host = str(host or "").strip().strip("[]").strip()
+    if "%" in bind_host:
+        raise AppError(
+            "invalid_host",
+            f"Host 格式無效（不支援 IPv6 scope_id）：{host}",
+            hint="請移除 IPv6 %zone 後綴，例如改用 `::1` 或 `::ffff:127.0.0.1`。",
+        )
     token = (auth_token or os.environ.get(HTTP_TOKEN_ENV, "")).strip()
     loopback = is_loopback_host(host)
 

@@ -68,7 +68,7 @@ def test_p2_21_study_map_ignores_hidden_and_script_unpublished_markers() -> None
     assert result["tables"] == [[["科目", "學分"], ["計量金融", "3"]]]
 
 
-def test_p2_21_study_map_visible_unpublished_marker_still_hides_tables() -> None:
+def test_p2_21_study_map_visible_marker_does_not_hide_real_tables() -> None:
     result = parse_study_map_html(
         """
         <div id="content">
@@ -81,9 +81,9 @@ def test_p2_21_study_map_visible_unpublished_marker_still_hides_tables() -> None
         </div>
         """
     )
-    assert result["published"] is False
-    assert result["message"] == "培養方案尚未發佈"
-    assert result["tables"] == []
+    assert result["published"] is True
+    assert result["message"] == "已取得培養方案內容"
+    assert result["tables"] == [[["科目", "學分"], ["計量金融", "3"]]]
 
 
 @pytest.mark.parametrize(

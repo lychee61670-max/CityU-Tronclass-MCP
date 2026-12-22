@@ -6,7 +6,7 @@ import math
 import re
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -27,7 +27,13 @@ from .http_client import (
     request_get_with_retry,
     request_post_with_retry,
 )
-from .privacy import is_sensitive_key, normalize_key_name, scrub_sensitive_fields
+from .privacy import (
+    STUDENT_UID_TOKEN_RE,
+    html_to_plain_text,
+    is_sensitive_key,
+    normalize_key_name,
+    scrub_sensitive_fields,
+)
 from .vault import SessionVault
 
 PRIMO_INST = "853CUM_INST"
@@ -578,13 +584,25 @@ def _primo_flag_indicates_failure(value: Any) -> bool:
     return False
 
 
+def _is_ascii_digits(value: str) -> bool:
+    """Return whether ``value`` is a non-empty string of ASCII decimal digits."""
+    return value.isascii() and value.isdigit()
+
+
+def _primo_numeric_hint(value: int | float) -> str:
+    """Render a numeric Primo status/code without converting ints through float."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
 def _primo_status_is_error_text(text: str) -> bool:
     normalized = " ".join(text.strip().casefold().split())
     if not normalized or normalized in _PRIMO_SUCCESS_STATUS_VALUES:
         return False
     if normalized in _PRIMO_ERROR_STATUS_VALUES:
         return True
-    if normalized.isdigit():
+    if _is_ascii_digits(normalized):
         number = int(normalized)
         return number != 0 and not (200 <= number <= 299)
     return _primo_text_matches_status_tokens(text, _PRIMO_ERROR_STATUS_TOKENS)
@@ -599,14 +617,14 @@ def _primo_status_error_hint(value: Any) -> tuple[bool, str, bool]:
     if isinstance(value, (int, float)):
         if value in (0, 1) or 200 <= value <= 299:
             return False, "", True
-        hint = str(int(value)) if float(value).is_integer() else str(value)
+        hint = _primo_numeric_hint(value)
         return True, hint, True
     if isinstance(value, str):
         text = value.strip()
         normalized = " ".join(text.casefold().split())
         if not normalized or normalized in _PRIMO_SUCCESS_STATUS_VALUES:
             return False, "", False
-        if normalized.isdigit():
+        if _is_ascii_digits(normalized):
             number = int(normalized)
             if number in (0, 1) or 200 <= number <= 299:
                 return False, "", True
@@ -633,19 +651,19 @@ def _primo_http_status_error_hint(value: Any) -> tuple[bool, str, bool]:
     if isinstance(value, (int, float)):
         if 200 <= value <= 299:
             return False, "", True
-        hint = str(int(value)) if float(value).is_integer() else str(value)
+        hint = _primo_numeric_hint(value)
         return True, hint, True
     if isinstance(value, str):
         text = value.strip()
         if not text:
             return False, "", False
-        if text.isdigit():
+        if _is_ascii_digits(text):
             if 200 <= int(text) <= 299:
                 return False, "", True
             return True, text, True
         normalized = " ".join(text.casefold().split())
         status_parts = normalized.split(" ", 1)
-        if len(status_parts[0]) == 3 and status_parts[0].isdigit():
+        if len(status_parts[0]) == 3 and _is_ascii_digits(status_parts[0]):
             code = int(status_parts[0])
             reason = status_parts[1] if len(status_parts) > 1 else ""
             if 200 <= code <= 299:
@@ -672,12 +690,12 @@ def _primo_generic_code_error_hint(value: Any) -> tuple[bool, str]:
     if isinstance(value, (int, float)):
         if value == 0 or 200 <= value <= 299:
             return False, ""
-        return True, str(int(value)) if float(value).is_integer() else str(value)
+        return True, _primo_numeric_hint(value)
     if isinstance(value, str):
         text = value.strip()
         if not text:
             return False, ""
-        if text.isdigit():
+        if _is_ascii_digits(text):
             number = int(text)
             if number == 0 or 200 <= number <= 299:
                 return False, ""
@@ -689,6 +707,17 @@ def _primo_generic_code_error_hint(value: Any) -> tuple[bool, str]:
             return True, normalized
         return False, ""
     return False, ""
+
+
+_PRIMO_ERROR_MESSAGE_KEYS = (
+    "errorMessage",
+    "errMessage",
+    "errMsg",
+    "message",
+    "detail",
+    "description",
+    "reason",
+)
 
 
 def _extract_primo_error_detail(value: Any) -> tuple[str, str]:
@@ -706,16 +735,7 @@ def _extract_primo_error_detail(value: Any) -> tuple[str, str]:
             "status",
             "error",
         )
-        _, raw_message = _pick_first_pair(
-            value,
-            "errorMessage",
-            "errMessage",
-            "errMsg",
-            "message",
-            "detail",
-            "description",
-            "reason",
-        )
+        _, raw_message = _pick_first_pair(value, *_PRIMO_ERROR_MESSAGE_KEYS)
         code = str(raw_code).strip() if raw_code not in (None, "") else ""
         message = str(raw_message).strip() if raw_message not in (None, "") else ""
         return code, message
@@ -810,7 +830,7 @@ def _primo_explicit_error_code_present(value: Any) -> bool:
             return False
         if re.fullmatch(r"0+(?:\.0+)?", normalized):
             return False
-        if normalized.isdigit():
+        if _is_ascii_digits(normalized):
             number = int(normalized)
             return number != 0 and not (200 <= number <= 299)
         return not _primo_text_is_negated_error_form(text)
@@ -854,15 +874,7 @@ def _primo_error_object_has_explicit_signal(value: dict[str, Any], *, depth: int
         found, code_value = _lookup_ci(value, code_key)
         if found and _primo_explicit_error_text(code_value):
             return True
-    for text_key in (
-        "errorMessage",
-        "errMessage",
-        "errMsg",
-        "message",
-        "detail",
-        "description",
-        "reason",
-    ):
+    for text_key in _PRIMO_ERROR_MESSAGE_KEYS:
         found, text_value = _lookup_ci(value, text_key)
         if found and _primo_errors_present(text_value):
             return True
@@ -878,10 +890,383 @@ def _primo_error_object_has_explicit_signal(value: dict[str, Any], *, depth: int
     return False
 
 
+_PRIMO_ERROR_MESSAGE_MAX_CHARS = 400
+_PRIMO_NAME_PROTECTED_WORDS = frozenset(
+    {
+        "account",
+        "active",
+        "already",
+        "allowed",
+        "are",
+        "authenticated",
+        "authorized",
+        "be",
+        "been",
+        "being",
+        "blocked",
+        "borrowed",
+        "can",
+        "cannot",
+        "could",
+        "denied",
+        "did",
+        "do",
+        "does",
+        "due",
+        "exceeded",
+        "exceeds",
+        "expired",
+        "fee",
+        "fees",
+        "fine",
+        "fines",
+        "had",
+        "has",
+        "have",
+        "in",
+        "inactive",
+        "is",
+        "library",
+        "limit",
+        "limits",
+        "loan",
+        "loans",
+        "logged",
+        "maximum",
+        "may",
+        "might",
+        "minimum",
+        "must",
+        "not",
+        "found",
+        "exists",
+        "off",
+        "on",
+        "out",
+        "overdue",
+        "please",
+        "quota",
+        "reached",
+        "renew",
+        "renewal",
+        "renewed",
+        "record",
+        "records",
+        "missing",
+        "required",
+        "returned",
+        "service",
+        "shall",
+        "should",
+        "suspended",
+        "user",
+        "was",
+        "were",
+        "will",
+        "would",
+        "auth",
+        "authentication",
+        "error",
+        "failed",
+        "false",
+        "forbidden",
+        "id",
+        "invalid",
+        "login",
+        "logout",
+        "name",
+        "no",
+        "number",
+        "ok",
+        "patron",
+        "reader",
+        "session",
+        "sign",
+        "signin",
+        "student",
+        "success",
+        "timeout",
+        "timed",
+        "token",
+        "true",
+        "unauthorized",
+        "unauthenticated",
+    }
+)
+_PRIMO_PII_VALUE_KEYS = frozenset(
+    normalize_key_name(key).replace("_", "")
+    for key in (
+        "patronId",
+        "patronName",
+        "patronNo",
+        "userId",
+        "userName",
+        "userCode",
+        "userNo",
+        "requesterId",
+        "requesterName",
+        "readerId",
+        "readerName",
+        "studentId",
+        "studentNo",
+        "studentNumber",
+        "studentName",
+        "displayName",
+        "fullName",
+        "chineseName",
+        "nameEn",
+        "nameZh",
+        "nameCn",
+        "loginName",
+        "preferredUsername",
+        "barcode",
+        "cardNo",
+        "accountId",
+        "identifier",
+        "email",
+        "phone",
+        "address",
+        "name",
+    )
+)
+_PRIMO_LABELED_ID_RE = re.compile(
+    r"(?P<label>"
+    r"學號|学号|學生編號|学生编号|"
+    r"Student\s*(?:No\.?|ID|Number)|"
+    r"Patron\s*(?:No\.?|ID|Number)|"
+    r"Reader\s*(?:No\.?|ID|Number)"
+    r")\s*[:：]\s*(?P<value>[^\s,.;，；|()\[\]{}\n\r]+)",
+    re.IGNORECASE,
+)
+_PRIMO_LABELED_NAME_STOPWORDS = frozenset(
+    {
+        "are",
+        "authenticated",
+        "authorized",
+        "be",
+        "been",
+        "being",
+        "blocked",
+        "can",
+        "cannot",
+        "contact",
+        "could",
+        "denied",
+        "did",
+        "do",
+        "does",
+        "expired",
+        "exceeded",
+        "failed",
+        "had",
+        "has",
+        "have",
+        "invalid",
+        "is",
+        "logged",
+        "might",
+        "must",
+        "no",
+        "not",
+        "please",
+        "reached",
+        "required",
+        "shall",
+        "should",
+        "suspended",
+        "was",
+        "were",
+        "without",
+    }
+)
+_PRIMO_LABELED_NAME_STOPWORD_PATTERN = (
+    "(?:" + "|".join(sorted(_PRIMO_LABELED_NAME_STOPWORDS)) + ")"
+)
+_PRIMO_LABELED_NAME_RE = re.compile(
+    r"(?P<label>"
+    r"(?i:學生姓名|学生姓名|中文姓名|英文姓名|姓名|"
+    r"Student\s*Name|Patron\s*Name|Reader\s*Name|User\s*Name|"
+    r"Full\s*Name|Display\s*Name|Chinese\s*Name|English\s*Name)|"
+    r"(?<![A-Za-z0-9_\s-])(?i:Name)"
+    r")\s*[:：]\s*(?P<value>"
+    r"[\u3400-\u9fff·•]{2,8}"
+    r"|[A-Za-z][A-Za-z.'’-]*"
+    rf"(?:\s+(?!{_PRIMO_LABELED_NAME_STOPWORD_PATTERN}\b)[A-Za-z][A-Za-z.'’-]*)*"
+    r")",
+    re.IGNORECASE,
+)
+_PRIMO_UNLABELED_NAME_RE = re.compile(
+    r"(?P<label>(?i:Patron|Student|Reader)|讀者|读者|用戶|用户|學生|学生)\s+"
+    r"(?P<value>"
+    r"[\u3400-\u9fff·•]{2,8}"
+    r"|[A-Za-z][A-Za-z.'’-]*"
+    r"(?:\s+[A-Za-z][A-Za-z.'’-]*){0,3}"
+    r")"
+)
+_PRIMO_EMAIL_RE = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+)
+
+
+def _primo_pii_scalars(value: Any) -> list[str]:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if (
+            2 <= len(cleaned) <= 128
+            and cleaned.casefold() not in {"none", "null", "undefined", "n/a"}
+        ):
+            return [cleaned]
+        return []
+    if isinstance(value, bool) or value is None:
+        return []
+    if isinstance(value, (int, float)):
+        text = str(value)
+        return [text] if len(text) >= 4 else []
+    if isinstance(value, (list, tuple)):
+        scalars: list[str] = []
+        for item in value[:20]:
+            scalars.extend(_primo_pii_scalars(item))
+        return scalars
+    return []
+
+
+def _collect_primo_pii_values(
+    value: Any,
+    *,
+    depth: int = 0,
+    found: set[str] | None = None,
+) -> set[str]:
+    if found is None:
+        found = set()
+    if depth > 5:
+        return found
+    if isinstance(value, dict):
+        for key, item in value.items():
+            key_str = str(key)
+            normalized = normalize_key_name(key_str)
+            if (
+                normalized in PRIMO_DROP_NORMALIZED
+                or normalized.replace("_", "") in _PRIMO_PII_VALUE_KEYS
+                or is_sensitive_key(key_str)
+            ):
+                for scalar in _primo_pii_scalars(item):
+                    found.add(scalar)
+            if isinstance(item, (dict, list, tuple)):
+                _collect_primo_pii_values(item, depth=depth + 1, found=found)
+    elif isinstance(value, (list, tuple)):
+        for item in value[:50]:
+            _collect_primo_pii_values(item, depth=depth + 1, found=found)
+    return found
+
+
+def _primo_is_auth_or_status_phrase(value: str) -> bool:
+    normalized = " ".join(value.casefold().split())
+    if not normalized:
+        return True
+    if normalized in _PRIMO_SUCCESS_STATUS_VALUES or normalized in _PRIMO_ERROR_STATUS_VALUES:
+        return True
+    if normalized.replace(" ", "_") in _PRIMO_AUTH_STATUS_TEXTS:
+        return True
+    return _primo_text_matches_status_tokens(value, _PRIMO_AUTH_MESSAGE_TOKENS)
+
+
+def _redact_primo_known_values(text: str, values: set[str]) -> str:
+    cleaned = text
+    for candidate in sorted(values, key=len, reverse=True):
+        if (
+            not candidate
+            or candidate.casefold() == "redacted"
+            or _primo_is_auth_or_status_phrase(candidate)
+        ):
+            continue
+        escaped = re.escape(candidate)
+        if re.fullmatch(r"[A-Za-z0-9_.@+-]+", candidate):
+            pattern = rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])"
+            cleaned = re.sub(pattern, "<redacted>", cleaned, flags=re.IGNORECASE)
+        else:
+            cleaned = re.sub(escaped, "<redacted>", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _replace_primo_labeled_pii(match: re.Match[str]) -> str:
+    return f"{match.group('label')}：<redacted>"
+
+
+def _replace_primo_unlabeled_name(match: re.Match[str]) -> str:
+    label = match.group("label")
+    value = match.group("value")
+    cjk_match = re.match(r"[\u3400-\u9fff·•]{2,8}", value)
+    if cjk_match:
+        return f"{label} <redacted>{value[cjk_match.end():]}"
+    words = list(re.finditer(r"[A-Za-z][A-Za-z.'’-]*", value))
+    selected: list[re.Match[str]] = []
+    for index, word_match in enumerate(words):
+        word = word_match.group(0)
+        key = word.casefold().strip(".'’-")
+        if key in _PRIMO_NAME_PROTECTED_WORDS:
+            if (
+                index == 0
+                and word[0].isupper()
+                and key in {"may", "will"}
+                and len(words) > 1
+            ):
+                next_key = words[1].group(0).casefold().strip(".'’-")
+                if next_key not in _PRIMO_NAME_PROTECTED_WORDS:
+                    selected.append(word_match)
+                    continue
+            break
+        selected.append(word_match)
+    if not selected:
+        return match.group(0)
+    if len(selected) == 1 and selected[0].group(0).casefold() in {"may", "will"}:
+        return match.group(0)
+    prefix_end = selected[-1].end()
+    return f"{label} <redacted>{value[prefix_end:]}"
+
+
+def _redact_primo_inline_pii(text: str, known_values: set[str]) -> str:
+    cleaned = _redact_primo_known_values(text, known_values)
+    cleaned = _PRIMO_LABELED_ID_RE.sub(_replace_primo_labeled_pii, cleaned)
+    cleaned = _PRIMO_LABELED_NAME_RE.sub(_replace_primo_labeled_pii, cleaned)
+    cleaned = STUDENT_UID_TOKEN_RE.sub("<redacted>", cleaned)
+    cleaned = _PRIMO_EMAIL_RE.sub("<redacted>", cleaned)
+    if _primo_is_auth_or_status_phrase(cleaned):
+        return cleaned
+    return _PRIMO_UNLABELED_NAME_RE.sub(_replace_primo_unlabeled_name, cleaned)
+
+
+def _sanitize_primo_error_message(
+    value: Any,
+    *,
+    payloads: tuple[dict[str, Any], ...] = (),
+) -> str:
+    if value is None:
+        return ""
+    raw = str(value).strip()
+    if not raw:
+        return ""
+    plain = html_to_plain_text(raw, max_chars=0)
+    cleaned = scrub_sensitive_fields(plain)
+    if not isinstance(cleaned, str):
+        cleaned = str(cleaned)
+    known_values: set[str] = set()
+    for mapping in payloads:
+        if isinstance(mapping, dict):
+            known_values.update(_collect_primo_pii_values(mapping))
+    cleaned = _redact_primo_inline_pii(cleaned, known_values)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return ""
+    if len(cleaned) > _PRIMO_ERROR_MESSAGE_MAX_CHARS:
+        cleaned = cleaned[: _PRIMO_ERROR_MESSAGE_MAX_CHARS - 3].rstrip() + "..."
+    return cleaned
+
+
 def _classify_primo_error_fields(
     payload: dict[str, Any],
     *,
     explicit_only: bool = False,
+    redaction_context: dict[str, Any] | None = None,
 ) -> tuple[bool, str, str]:
     """Classify error fields in one mapping.
 
@@ -889,6 +1274,9 @@ def _classify_primo_error_fields(
     account resources. It ignores ambiguous numeric status/code fields there
     and only honours explicit failure flags, auth/error strings, error lists
     and error objects carrying a concrete error message.
+
+    ``redaction_context`` optionally supplies the enclosing payload so nested
+    Primo error messages can redact known patron PII before being returned.
     """
     failed = False
     code = ""
@@ -1027,16 +1415,16 @@ def _classify_primo_error_fields(
     if not message and reply_text_found and reply_text not in (None, ""):
         message = str(reply_text).strip()
     if not message:
-        _, raw_message = _pick_first_pair(
-            payload,
-            "message",
-            "errorMessage",
-            "errMessage",
-            "errMsg",
-            "detail",
-        )
+        _, raw_message = _pick_first_pair(payload, *_PRIMO_ERROR_MESSAGE_KEYS)
         if raw_message not in (None, ""):
             message = str(raw_message).strip()
+    if message:
+        contexts = (
+            (payload,)
+            if redaction_context is None
+            else (payload, redaction_context)
+        )
+        message = _sanitize_primo_error_message(message, payloads=contexts)
     return True, code, message
 
 
@@ -1058,7 +1446,11 @@ def _classify_primo_error(payload: dict[str, Any]) -> tuple[bool, str, str]:
         not has_resource_key
         and normalized_keys <= _PRIMO_DATA_ERROR_ENVELOPE_KEYS
     )
-    return _classify_primo_error_fields(data, explicit_only=not envelope_only)
+    return _classify_primo_error_fields(
+        data,
+        explicit_only=not envelope_only,
+        redaction_context=payload,
+    )
 
 
 def _pick_first_pair(mapping: dict[str, Any], *keys: str) -> tuple[bool, Any]:
@@ -1260,6 +1652,19 @@ def _format_fine(item: Any) -> Any:
     return formatted
 
 
+def _safe_url_host(url: Any, *, base_url: str = "") -> str:
+    """Return a lowercased URL hostname, safely ignoring malformed URLs."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        target = urljoin(base_url, raw) if base_url else raw
+        parsed = urlparse(target)
+        return (parsed.hostname or "").lower()
+    except ValueError:
+        return ""
+
+
 class LibraryAccountClient:
     """Read/renew client for the authenticated Primo VE personal account."""
 
@@ -1364,7 +1769,11 @@ class LibraryAccountClient:
 
         if 300 <= resp.status_code < 400:
             location = str(resp.headers.get("location") or "")
-            loc_host = (urlparse(location).hostname or "").lower()
+            try:
+                base_url = str(resp.url)
+            except (RuntimeError, ValueError):
+                base_url = ""
+            loc_host = _safe_url_host(location, base_url=base_url)
             raise AppError(
                 "library_login_required",
                 "圖書館個人帳戶會話已過期，需要重新登入。",
@@ -1453,16 +1862,21 @@ class LibraryAccountClient:
             if isinstance(loans_node, dict)
             else (False, None)
         )
+        if not found_historic and isinstance(data, dict) and data is not loans_node:
+            found_historic, historic_value = _lookup_ci(data, "historicLoans")
         historic_loans_available = found_historic and _primo_truthy(historic_value)
+        raw_timezone: Any = (
+            _pick_first(loans_node, "timezone") if isinstance(loans_node, dict) else ""
+        )
+        if raw_timezone in (None, "") and isinstance(data, dict) and data is not loans_node:
+            raw_timezone = _pick_first(data, "timezone") or raw_timezone
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
             "loan_type": normalized,
             "count": len(loans),
             "has_more": has_more,
-            "timezone": scrub_sensitive_fields(
-                _pick_first(loans_node, "timezone") if isinstance(loans_node, dict) else ""
-            ),
+            "timezone": scrub_sensitive_fields(raw_timezone),
             "historic_loans_available": historic_loans_available,
             "has_alerts": _has_alerts_in(payload),
             "loans": loans,

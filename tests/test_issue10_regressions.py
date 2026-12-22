@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import struct
 import time
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -45,6 +47,15 @@ try:
     import fcntl
 except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
+
+
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
 
 
 def _seed_vault(vault: SessionVault, *, expires: int | None = None) -> None:
@@ -308,12 +319,12 @@ def test_server_write_tools_require_preview_confirmation_token(isolated_env: Pat
     )
     missing = asyncio.run(srv.call_tool("renew_library_loans", {"loan_id": "L1"}))
     assert missing.is_error is True
-    assert missing.structured_content["error"]["code"] == "confirmation_required"  # type: ignore[index]
+    assert _tool_payload(missing)["error"]["code"] == "confirmation_required"
     assert fake.calls == []
 
     preview = asyncio.run(srv.call_tool("preview_library_renewal", {"loan_id": "L1"}))
     assert preview.is_error is False
-    token = preview.structured_content["confirmation_token"]  # type: ignore[index]
+    token = _tool_payload(preview)["confirmation_token"]
     assert fake.calls == [("L1", False, False)]
 
     wrong = asyncio.run(
@@ -323,10 +334,10 @@ def test_server_write_tools_require_preview_confirmation_token(isolated_env: Pat
         )
     )
     assert wrong.is_error is True
-    assert wrong.structured_content["error"]["code"] == "confirmation_mismatch"  # type: ignore[index]
+    assert _tool_payload(wrong)["error"]["code"] == "confirmation_mismatch"
 
     preview2 = asyncio.run(srv.call_tool("preview_library_renewal", {"loan_id": "L1"}))
-    token2 = preview2.structured_content["confirmation_token"]  # type: ignore[index]
+    token2 = _tool_payload(preview2)["confirmation_token"]
     done = asyncio.run(
         srv.call_tool(
             "renew_library_loans",
@@ -334,7 +345,7 @@ def test_server_write_tools_require_preview_confirmation_token(isolated_env: Pat
         )
     )
     assert done.is_error is False
-    assert done.structured_content["status"] == "submitted"  # type: ignore[index]
+    assert _tool_payload(done)["status"] == "submitted"
     replay = asyncio.run(
         srv.call_tool(
             "renew_library_loans",
@@ -342,7 +353,7 @@ def test_server_write_tools_require_preview_confirmation_token(isolated_env: Pat
         )
     )
     assert replay.is_error is True
-    assert replay.structured_content["error"]["code"] == "confirmation_invalid"  # type: ignore[index]
+    assert _tool_payload(replay)["error"]["code"] == "confirmation_invalid"
 
 
 def test_http_bearer_rejects_non_ascii_and_duplicate_headers() -> None:
@@ -493,26 +504,43 @@ def test_probe_paths_and_text_redact_student_ids() -> None:
     assert "F2024001234" not in probe._sanitize_probe_text("F2024001234")
 
 
-def test_office_zip_declared_size_spoof_is_rejected(tmp_path: Path) -> None:
+def test_office_zip_declared_oversized_entry_is_rejected(tmp_path: Path) -> None:
     path = tmp_path / "spoof.docx"
-    # 1 MiB of zeros compresses tiny; patch declared file_size below actual.
     import zipfile
 
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("word/document.xml", b"0" * (2 * 1024 * 1024))
-    with zipfile.ZipFile(path, "a") as zf:
-        for info in zf.infolist():
-            info.file_size = 10
+        zf.writestr("word/document.xml", b"0" * 4096)
+    raw = bytearray(path.read_bytes())
+    local = raw.index(b"PK\x03\x04")
+    central = raw.index(b"PK\x01\x02")
+    oversized = materials.MAX_ARCHIVE_ENTRY_BYTES + 1
+    raw[local + 22 : local + 26] = struct.pack("<I", oversized)
+    raw[central + 24 : central + 28] = struct.pack("<I", oversized)
+    path.write_bytes(raw)
     with zipfile.ZipFile(path) as zf:
-        # Central-directory file_size is writable in Python; verify validation uses actual bytes.
-        if all(info.file_size == 10 for info in zf.infolist()):
-            with pytest.raises(AppError) as err:
-                materials._validate_office_archive(path)
-            assert err.value.code == "document_too_complex"
-        else:
-            # Some Python versions recompute size on close; validation must still succeed only when
-            # actual bytes are within limits.
-            materials._validate_office_archive(path)
+        assert zf.infolist()[0].file_size == oversized
+    with pytest.raises(AppError) as err:
+        materials._validate_office_archive(path)
+    assert err.value.code == "document_too_complex"
+
+
+def test_office_zip_declared_size_spoof_is_rejected_without_acceptance(tmp_path: Path) -> None:
+    path = tmp_path / "hidden-bomb.docx"
+    import zipfile
+
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", b"0" * (materials.MAX_ARCHIVE_ENTRY_BYTES + 1024))
+    raw = bytearray(path.read_bytes())
+    local = raw.index(b"PK\x03\x04")
+    central = raw.index(b"PK\x01\x02")
+    raw[local + 22 : local + 26] = struct.pack("<I", 10)
+    raw[central + 24 : central + 28] = struct.pack("<I", 10)
+    path.write_bytes(raw)
+    with zipfile.ZipFile(path) as zf:
+        assert zf.infolist()[0].file_size == 10
+    with pytest.raises(AppError) as err:
+        materials._validate_office_archive(path)
+    assert err.value.code in {"document_parse_failed", "document_too_complex"}
 
 
 def test_logout_and_cache_clear_include_agent_downloads(isolated_env: Path) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,15 @@ BOOKING_ARGS = {
     "room_id": "HLG101",
     "purpose": "自習",
 }
+
+
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
 
 
 def _seed_room_vault() -> SessionVault:
@@ -78,7 +88,7 @@ def test_p2_01_kwargs_only_duck_service_consumes_before_submit(
         srv.call_tool("preview_seminar_room_booking", BOOKING_ARGS)
     )
     assert preview.is_error is False
-    token = str(preview.structured_content["confirmation_token"])  # type: ignore[index]
+    token = str(_tool_payload(preview)["confirmation_token"])
 
     def _fail_consume(
         self: ConfirmationStore,
@@ -96,7 +106,7 @@ def test_p2_01_kwargs_only_duck_service_consumes_before_submit(
         )
     )
     assert failed.is_error is True
-    assert failed.structured_content["error"]["code"] == "confirmation_invalid"  # type: ignore[index]
+    assert _tool_payload(failed)["error"]["code"] == "confirmation_invalid"
     assert rooms.submit_calls == 0
 
 

@@ -43,11 +43,21 @@ ANN_ID_RE = re.compile(r"/announcement/(\d+)\.html(?:\?|$|#)", re.IGNORECASE)
 BRANCH_KEYWORDS = ("圖書館", "校區", "服務中心", "共享空間")
 BRANCH_SCHEDULE_START_RE = re.compile(
     r"(?:\s+|(?<=[）\)]))(?=(?:星期|週|周|每日|平日|週末|周末|公眾假期|公众假期|假期|上午|下午|早上|晚上|"
-    r"Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|\d{1,2}\s*[:：]\s*\d{2}))"
+    r"Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|"
+    r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b|\d{1,2}\s*[:：]\s*\d{2}))"
+)
+BRANCH_TIME_COLON_RE = re.compile(r"\d\s*[:：]\s*\d")
+BRANCH_WEEKDAY_COLON_PREFIX_RE = re.compile(
+    r"(?:(?:星期|週|周)[一二三四五六日天]?"
+    r"(?:\s*(?:至|到|及|、|-|–|—|~|～)\s*(?:星期|週|周)?[一二三四五六日天]?)?"
+    r"|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|"
+    r"Mon|Tue|Wed|Thu|Fri|Sat|Sun)|週末|周末)\s*$",
+    re.IGNORECASE,
 )
 SCHEDULE_PREFIX_RE = re.compile(
     r"^(?:星期|週|周|每日|平日|週末|周末|公眾假期|公众假期|假期|上午|下午|早上|晚上|"
-    r"Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|\d{1,2}\s*[:：]\s*\d{2})"
+    r"Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|"
+    r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b|\d{1,2}\s*[:：]\s*\d{2})"
 )
 HOURS_FOOTNOTE_RE = re.compile(
     r"^(?:[*＊※]|(?:註|注|備註|备注|以上|如有|說明|说明|所有)|(?i:note|footnote|remarks?)\b)"
@@ -74,6 +84,7 @@ HOURS_HEADER_LABELS = frozenset(
 HOURS_SCHEDULE_MARKER_RE = re.compile(
     r"(?:星期|週[一二三四五六日天]|周[一二三四五六日天]|每日|平日|週末|周末|公眾假期|公众假期|假期|"
     r"上午|下午|早上|晚上|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|"
+    r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b|"
     r"\d{1,2}\s*[:：]\s*\d{2})"
 )
 BRANCH_BLOCK_CHILD_TAGS = ("p", "h3", "h4", "li", "table")
@@ -171,6 +182,47 @@ def _is_branch_name(name: str) -> bool:
     return bool(core) and not _has_schedule_content(core)
 
 
+def _find_branch_colon(line: str) -> int:
+    """Locate a branch delimiter colon while ignoring clock and weekday colons."""
+    time_colon_positions = {
+        pos
+        for match in BRANCH_TIME_COLON_RE.finditer(line)
+        for pos in range(match.start(), match.end())
+        if line[pos] in ":："
+    }
+    for match in re.finditer(r"[:：]", line):
+        idx = match.start()
+        if idx in time_colon_positions:
+            continue
+        if BRANCH_WEEKDAY_COLON_PREFIX_RE.search(line[:idx]):
+            continue
+        return idx
+    return -1
+
+
+def _split_branch_heading(line: str) -> tuple[str, str] | None:
+    """Split a branch heading into location and optional schedule."""
+    colon_index = _find_branch_colon(line)
+    if colon_index >= 0:
+        name = line[:colon_index].strip()
+        hours = line[colon_index + 1 :].strip()
+        if _is_branch_name(name):
+            return name, hours
+
+    start_match = BRANCH_SCHEDULE_START_RE.search(line)
+    if start_match:
+        name = line[: start_match.start()].strip()
+        hours = line[start_match.end() :].strip()
+        if _is_branch_name(name):
+            return name, hours
+
+    if not _has_schedule_content(_branch_core_text(line)):
+        name = line.strip()
+        if _is_branch_name(name):
+            return name, ""
+    return None
+
+
 def _clean_str(value: Any) -> str:
     if value is None or isinstance(value, (dict, list, tuple, set, bool)):
         return ""
@@ -199,6 +251,17 @@ def _str_list(value: Any) -> list[str]:
     return [text] if text else []
 
 
+def _resolve_library_redirect(current: str, location: str) -> str:
+    try:
+        next_url = urljoin(current, location)
+        parsed = urlparse(next_url)
+        _ = parsed.hostname
+        _ = parsed.port
+    except ValueError as exc:
+        raise AppError("invalid_redirect", "圖書館服務重導向位址格式無效。") from exc
+    return next_url
+
+
 def _get_verified_library_response(
     url: str,
     *,
@@ -223,7 +286,10 @@ def _get_verified_library_response(
             ensure_allowed_url(
                 current, allowed_hosts=ALLOWED_LIBRARY_HOSTS, error_code="disallowed_library_host"
             )
-            host = (urlparse(current).hostname or LIBRARY_HOST).lower()
+            try:
+                host = (urlparse(current).hostname or LIBRARY_HOST).lower()
+            except ValueError as exc:
+                raise AppError("invalid_redirect", "圖書館服務重導向位址格式無效。") from exc
             limiter = get_shared_rate_limiter(host, rpm=30)
             breaker = get_shared_circuit_breaker(host)
             try:
@@ -235,6 +301,14 @@ def _get_verified_library_response(
                     circuit_breaker=breaker,
                 )
             except httpx.HTTPError as exc:
+                if (
+                    isinstance(exc, httpx.RemoteProtocolError)
+                    and "location header" in str(exc).lower()
+                ):
+                    raise AppError(
+                        "invalid_redirect",
+                        "圖書館服務重導向位址格式無效。",
+                    ) from exc
                 raise AppError(
                     "library_fetch_failed",
                     f"無法連線至澳門城市大學圖書館服務：{type(exc).__name__}",
@@ -242,9 +316,13 @@ def _get_verified_library_response(
 
             if 300 <= resp.status_code < 400:
                 loc = resp.headers.get("location", "")
+                loc = loc.strip() if isinstance(loc, str) else ""
                 if not loc:
-                    break
-                current = urljoin(current, loc)
+                    raise AppError(
+                        "missing_location",
+                        f"圖書館服務重導向回應缺少 Location（HTTP {resp.status_code}）。",
+                    )
+                current = _resolve_library_redirect(current, loc)
                 continue
             if resp.status_code >= 400:
                 raise AppError(
@@ -466,28 +544,9 @@ def parse_library_hours_html(html: str) -> dict[str, Any]:
         matched_branch = False
 
         if not is_schedule_prefixed and any(marker in line for marker in BRANCH_KEYWORDS):
-            colon_index = -1
-            for match in re.finditer(r"[:：]", line):
-                idx = match.start()
-                if 0 < idx < len(line) - 1 and line[idx - 1].isdigit() and line[idx + 1].isdigit():
-                    continue
-                colon_index = idx
-                break
-
-            name = ""
-            hours = ""
-            if colon_index >= 0:
-                name = line[:colon_index].strip()
-                hours = line[colon_index + 1 :].strip()
-            else:
-                start_match = BRANCH_SCHEDULE_START_RE.search(line)
-                if start_match:
-                    name = line[: start_match.start()].strip()
-                    hours = line[start_match.end() :].strip()
-                elif not _has_schedule_content(_branch_core_text(line)):
-                    name = line.strip()
-
-            if _is_branch_name(name):
+            split = _split_branch_heading(line)
+            if split is not None:
+                name, hours = split
                 _flush_branch()
                 current_branch = name
                 current_from_table = source == "table"
@@ -535,9 +594,14 @@ def parse_library_announcements_html(
 
     for link in soup.find_all("a", href=True):
         href = str(link.get("href") or "").strip()
-        abs_url = urljoin(source_url, href)
-        parsed = urlparse(abs_url)
-        if parsed.scheme != "https" or (parsed.hostname or "").lower() != LIBRARY_HOST:
+        try:
+            abs_url = urljoin(source_url, href)
+            parsed = urlparse(abs_url)
+            host = (parsed.hostname or "").lower()
+            _ = parsed.port
+        except ValueError:
+            continue
+        if parsed.scheme != "https" or host != LIBRARY_HOST:
             continue
         m = ANN_ID_RE.search(parsed.path)
         if not m:

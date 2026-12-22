@@ -43,6 +43,15 @@ from cityu_tronclass_mcp.vault import (
 )
 
 
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
+
+
 def _seed_vault(cookies: list[StoredCookie], **kwargs: Any) -> SessionVault:
     vault = SessionVault(config.resolve_paths())
     vault.save(
@@ -146,12 +155,12 @@ def test_renew_all_rejects_incomplete_previews_and_recovers_unused_token(
         fake.preview_payload = payload
         failed = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
         assert failed.is_error is True
-        assert failed.structured_content["error"]["code"] == "renewal_preview_incomplete"  # type: ignore[index]
+        assert _tool_payload(failed)["error"]["code"] == "renewal_preview_incomplete"
 
     fake.preview_payload = {"ok": True, "status": "preview", "loans": [{"loan_id": "L1"}]}
     preview = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
     assert preview.is_error is False
-    token = preview.structured_content["confirmation_token"]  # type: ignore[index]
+    token = _tool_payload(preview)["confirmation_token"]
 
     fake.preview_payload = {
         "ok": True,
@@ -163,7 +172,7 @@ def test_renew_all_rejects_incomplete_previews_and_recovers_unused_token(
         srv.call_tool("renew_library_loans", {"renew_all": True, "confirmation_token": token})
     )
     assert incomplete_submit.is_error is True
-    assert incomplete_submit.structured_content["error"]["code"] == "renewal_preview_incomplete"  # type: ignore[index]
+    assert _tool_payload(incomplete_submit)["error"]["code"] == "renewal_preview_incomplete"
     assert fake.submit_calls == 0
 
     # The token was not burned by the incomplete pre-submit read.
@@ -234,9 +243,9 @@ def test_domain_lineages_isolate_confirmations_and_minimal_profile(
         "purpose": "自習",
     }
     room_prev = asyncio.run(srv.call_tool("preview_seminar_room_booking", room_args))
-    room_token = room_prev.structured_content["confirmation_token"]  # type: ignore[index]
+    room_token = _tool_payload(room_prev)["confirmation_token"]
     lib_prev = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
-    lib_token = lib_prev.structured_content["confirmation_token"]  # type: ignore[index]
+    lib_token = _tool_payload(lib_prev)["confirmation_token"]
 
     record = vault.load()
     assert record is not None
@@ -263,10 +272,10 @@ def test_domain_lineages_isolate_confirmations_and_minimal_profile(
         )
     )
     assert stale_lib.is_error is True
-    assert stale_lib.structured_content["error"]["code"] == "confirmation_mismatch"  # type: ignore[index]
+    assert _tool_payload(stale_lib)["error"]["code"] == "confirmation_mismatch"
 
     fresh_lib = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
-    fresh_token = fresh_lib.structured_content["confirmation_token"]  # type: ignore[index]
+    fresh_token = _tool_payload(fresh_lib)["confirmation_token"]
     record = vault.load()
     assert record is not None
     vault.save(record.model_copy(update={"tronclass_lineage_id": "tc-B"}))
@@ -320,7 +329,7 @@ def test_room_booking_consume_timing_snapshot_filtering_and_lock(
     }
     preview = asyncio.run(srv.call_tool("preview_seminar_room_booking", args))
     assert preview.is_error is False
-    token = preview.structured_content["confirmation_token"]  # type: ignore[index]
+    token = _tool_payload(preview)["confirmation_token"]
 
     # A read-only precheck failure must not consume the valid confirmation token.
     mock.available_room_ids = ["HLG102"]
@@ -328,7 +337,7 @@ def test_room_booking_consume_timing_snapshot_filtering_and_lock(
         srv.call_tool("book_seminar_room", {**args, "confirmation_token": token})
     )
     assert failed.is_error is True
-    assert failed.structured_content["error"]["code"] == "room_unavailable"  # type: ignore[index]
+    assert _tool_payload(failed)["error"]["code"] == "room_unavailable"
     mock.available_room_ids = None
     done = asyncio.run(
         srv.call_tool("book_seminar_room", {**args, "confirmation_token": token})
@@ -338,7 +347,7 @@ def test_room_booking_consume_timing_snapshot_filtering_and_lock(
         srv.call_tool("book_seminar_room", {**args, "confirmation_token": token})
     )
     assert replay.is_error is True
-    assert replay.structured_content["error"]["code"] == "confirmation_invalid"  # type: ignore[index]
+    assert _tool_payload(replay)["error"]["code"] == "confirmation_invalid"
 
     # Unrelated historical rows without numeric prefixes must not poison the snapshot.
     mock2 = RoomMockServer()

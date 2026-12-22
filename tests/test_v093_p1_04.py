@@ -318,14 +318,11 @@ def test_p1_04_corrupted_vault_attach_and_save_use_same_cleaning_logic(
     assert saved[0].library_account_key == ""
     assert saved[0].library_lineage_id == ""
 
-    # A real corrupted session file is replaced with the cleaned record, not the raw one.
+    # A real damaged/unreadable session file must not be silently overwritten.
     real_vault = SessionVault(config.resolve_paths())
     real_vault.paths.session_file.parent.mkdir(parents=True, exist_ok=True)
     real_vault.paths.session_file.write_bytes(b"corrupted-token")
-    merged_real = save_preserving_library(real_vault, _conflict_record())
-    assert set(_cookies_by_domain(merged_real)) == {config.TRONCLASS_HOST, config.URP_HOST}
-    reloaded = real_vault.load()
-    assert reloaded is not None
-    assert set(_cookies_by_domain(reloaded)) == {config.TRONCLASS_HOST, config.URP_HOST}
-    assert reloaded.library_account_key == ""
-    assert reloaded.library_lineage_id == ""
+    with pytest.raises(AppError) as exc_info:
+        save_preserving_library(real_vault, _conflict_record())
+    assert exc_info.value.code in {"vault_key_missing", "vault_corrupted"}
+    assert real_vault.paths.session_file.read_bytes() == b"corrupted-token"
