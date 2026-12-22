@@ -451,6 +451,17 @@ def test_tc05_extract_document_text_supports_required_plain_text_formats(
     assert text == content
 
 
+def test_tc05_plain_text_normalizes_crlf_and_cr_line_endings(tmp_path: Path) -> None:
+    path = tmp_path / "courseware.txt"
+    path.write_bytes(b"heading\r\nsecond line\rthird line\n")
+
+    text, meta = materials.extract_document_text(path)
+
+    assert meta["supported_text"] is True
+    assert meta["format"] == "txt"
+    assert text == "heading\nsecond line\nthird line\n"
+
+
 @pytest.mark.parametrize(
     "next_statement",
     [

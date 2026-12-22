@@ -62,6 +62,8 @@ DEFAULT_USER_AGENT = (
 )
 _ACL_LOCK = threading.Lock()
 _ACL_APPLIED_DIRS: set[Path] = set()
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+_ORIGINAL_SUBPROCESS_POPEN = subprocess.Popen
 
 
 @dataclass(frozen=True)
@@ -128,12 +130,35 @@ def _apply_owner_only_permissions(
         target_str = str(dir_target)
         perm = f"{principal}:(OI)(CI)(F)"
         try:
-            completed = subprocess_module.run(
-                ["icacls", target_str, "/inheritance:r", "/grant:r", perm],
-                check=False,
-                capture_output=True,
-                timeout=10,
-            )
+            args = ["icacls", target_str, "/inheritance:r", "/grant:r", perm]
+            run = subprocess_module.run
+            if run is not _ORIGINAL_SUBPROCESS_RUN or subprocess_module is not subprocess:
+                completed = run(
+                    args,
+                    check=False,
+                    capture_output=True,
+                    timeout=10,
+                )
+            else:
+                process = _ORIGINAL_SUBPROCESS_POPEN(
+                    args,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
+                )
+                try:
+                    process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        process.kill()
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        process.communicate()
+                    completed = subprocess.CompletedProcess(args, returncode=-1)
+                else:
+                    completed = subprocess.CompletedProcess(
+                        args,
+                        returncode=process.returncode,
+                    )
         except (OSError, subprocess.SubprocessError):
             return False
         if completed.returncode != 0:

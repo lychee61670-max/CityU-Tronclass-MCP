@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import tomllib
 from pathlib import Path
 
@@ -11,7 +12,7 @@ import httpx
 import pytest
 
 import cityu_tronclass_mcp
-from cityu_tronclass_mcp import browser_login, cli, clients, diagnostics, ics_export
+from cityu_tronclass_mcp import browser_login, cli, clients, config, diagnostics, ics_export
 from cityu_tronclass_mcp.vault import SessionVault
 
 
@@ -80,6 +81,45 @@ def test_linux_config_paths_and_posix_permissions(tmp_path: Path, monkeypatch: p
     SessionVault._restrict_path_permissions(tmp_path)
     SessionVault._restrict_path_permissions(target)
     assert chmod_calls == [(tmp_path, 0o700), (target, 0o600)]
+
+
+def test_windows_acl_uses_real_popen_when_tests_patch_global_popen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    class FakeAclProcess:
+        returncode = 0
+
+        def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+            return b"", b""
+
+    class BrokenPopen:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            raise AssertionError("global subprocess.Popen monkeypatch leaked into ACL setup")
+
+    def fake_original_popen(args: list[str], **_kwargs: object) -> FakeAclProcess:
+        calls.append(list(args))
+        return FakeAclProcess()
+
+    monkeypatch.setattr(config.sys, "platform", "win32")
+    monkeypatch.setenv("USERNAME", "tester")
+    monkeypatch.setenv("USERDOMAIN", "TESTDOMAIN")
+    monkeypatch.setattr(config, "_ORIGINAL_SUBPROCESS_POPEN", fake_original_popen)
+    monkeypatch.setattr(config.subprocess, "Popen", BrokenPopen)
+
+    ok = config._apply_owner_only_permissions(
+        tmp_path,
+        applied_dirs=set(),
+        lock=threading.Lock(),
+        subprocess_module=config.subprocess,
+    )
+
+    assert ok is True
+    assert len(calls) == 1
+    assert calls[0][0] == "icacls"
+    assert calls[0][1] == str(tmp_path.resolve())
 
 
 def test_diagnostics_doctor_check_update_and_cli(

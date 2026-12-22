@@ -743,6 +743,7 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
     if ext in TEXT_EXTENSIONS:
         raw = file_path.read_bytes()
         decoded = _decode_text_bytes(raw)
+        decoded = decoded.replace("\r\n", "\n").replace("\r", "\n")
         decoded, truncated = _truncate_text(decoded)
         return decoded, {"supported_text": True, "format": ext.lstrip("."), "truncated": truncated}
 
