@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -19,6 +21,15 @@ from cityu_tronclass_mcp.http_client import TronClassHttpClient
 from cityu_tronclass_mcp.server import build_server
 from cityu_tronclass_mcp.tronclass import TronClassClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
+
+
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
 
 
 def _make_pdf(text: str = "P1-10 PDF content") -> bytes:
@@ -393,7 +404,7 @@ def test_p1_10_server_empty_name_fallback_resolves_pdf_extension(
             srv.call_tool("get_course_file_download_link", {"upload_id": 320, "course_id": 50})
         )
         assert issued.is_error is False
-        payload = issued.structured_content
+        payload = _tool_payload(issued)
         assert payload is not None
         # The listing/tool fallback name stays unchanged; only the download result gets the suffix.
         assert payload["filename"] == "upload_320"

@@ -118,14 +118,18 @@ def _client_config_path(client: str) -> Path | None:
 
 
 def _merge_serve_args(new_args: list[str], existing_args: Any) -> list[str]:
-    """Keep user-supplied flags (for example --profile minimal) after `serve`."""
+    """Keep user-supplied flags after the last existing `serve` subcommand."""
     if not isinstance(existing_args, list):
         return list(new_args)
     old = [str(item) for item in existing_args]
-    if "serve" not in old:
+    last_serve = -1
+    for index, item in enumerate(old):
+        if item == "serve":
+            last_serve = index
+    if last_serve < 0:
         return list(new_args)
-    preserved = old[old.index("serve") + 1 :]
-    return list(new_args) + preserved
+    preserved = old[last_serve + 1 :]
+    return [*new_args, *preserved]
 
 
 def _is_foreign_runner_command(cmd_base: str) -> bool:
@@ -159,6 +163,12 @@ def _ensure_compatible_existing_entry(existing_entry: Any, target: Path) -> None
         marker in combined
         for marker in ("cityu-tronclass-mcp", "cityu_tronclass_mcp", "cityu-mcp")
     )
+    if cmd_base in {"docker", "podman"}:
+        raise AppError(
+            "client_config_conflict",
+            f"現有 `cityu-tronclass` 使用 Docker/Podman 容器啟動設定（{raw_cmd}），"
+            f"為避免覆蓋容器參數或金鑰設定已中止 `--apply`：{target}",
+        )
     if _is_foreign_runner_command(cmd_base) and not looks_like_this_server:
         raise AppError(
             "client_config_conflict",

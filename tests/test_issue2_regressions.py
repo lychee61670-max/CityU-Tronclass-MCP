@@ -11,6 +11,7 @@ import tomllib
 from datetime import date
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -50,6 +51,15 @@ def _seed_session(vault: SessionVault, *, with_urp: bool = True) -> None:
     if with_urp:
         cookies.append(StoredCookie(name="ASP.NET_SessionId", value="urp", domain="urp.cityu.edu.mo"))
     vault.save(SessionRecord(cookies=cookies, auth_method="browser_sso"))
+
+
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
 
 
 def test_issue2_1_concurrent_materials_and_fresh_download_preservation(isolated_env: Path) -> None:
@@ -146,11 +156,11 @@ def test_issue2_2_and_15_portable_session_env_key_and_urp_status(
 
     # get_capabilities adds urp_note when logged in without URP
     srv = server.build_server(paths=config.resolve_paths(), vault=vault)
-    caps = asyncio.run(srv.call_tool("get_capabilities", {})).structured_content or {}
+    caps = _tool_payload(asyncio.run(srv.call_tool("get_capabilities", {})))
     assert "urp_note" not in caps  # because CITYU_TRONCLASS_MCP_VAULT_KEY was used to save with_urp=True above
 
     _seed_session(env_vault, with_urp=False)
-    caps_no_urp = asyncio.run(srv.call_tool("get_capabilities", {})).structured_content or {}
+    caps_no_urp = _tool_payload(asyncio.run(srv.call_tool("get_capabilities", {})))
     assert "urp_note" in caps_no_urp
 
 

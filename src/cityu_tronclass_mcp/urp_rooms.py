@@ -107,6 +107,143 @@ PURPOSE_MAP = {
 
 ROOM_CODE_RE = re.compile(r"^([A-Za-z]{1,5}\d{3,5}[A-Za-z]?)\s*(.*)$")
 COMPACT_TIME_RANGE_RE = re.compile(r"(?<!\d)(\d{3,4})\s*[-–~]\s*(\d{3,4})(?!\d)")
+BOOKING_TIME_STEP_MINUTES = 10
+
+BOOKING_NEUTRAL_TEXT_STRINGS = frozenset(
+    {
+        "0",
+        "0000",
+        "false",
+        "none",
+        "null",
+        "ok",
+        "okay",
+        "succeed",
+        "succeeded",
+        "success",
+        "successful",
+        "successfully",
+        "no error",
+        "no errors",
+        "no_error",
+        "no_errors",
+        "no-error",
+        "no-errors",
+        "error-free",
+        "error free",
+    }
+)
+
+BOOKING_ERROR_TEXT_KEYS = frozenset(
+    {
+        "message",
+        "messages",
+        "msg",
+        "msgs",
+        "title",
+        "titles",
+        "error",
+        "errors",
+        "errmsg",
+        "errmsgs",
+        "errormsg",
+        "errormsgs",
+        "errormessage",
+        "errormessages",
+        "errordetail",
+        "errordetails",
+        "errorinfo",
+        "errorinfos",
+        "errortext",
+        "errortexts",
+    }
+)
+
+BOOKING_EXPLICIT_ERROR_KEYS = frozenset(
+    {
+        "error",
+        "errors",
+        "errmsg",
+        "errmsgs",
+        "errormsg",
+        "errormsgs",
+        "errormessage",
+        "errormessages",
+        "errordetail",
+        "errordetails",
+        "errorinfo",
+        "errorinfos",
+        "errortext",
+        "errortexts",
+    }
+)
+
+
+def normalize_booking_key(key: Any) -> str:
+    """Normalize response flag/error key aliases (case, `_`, `-`, spaces)."""
+    if not isinstance(key, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", "", key.casefold())
+
+
+def is_booking_neutral_text(value: Any) -> bool:
+    """Return True for empty or neutral/success wording (case/space normalized)."""
+    if not isinstance(value, str):
+        return False
+    normalized = " ".join(value.strip().casefold().split())
+    if not normalized:
+        return True
+    return normalized.rstrip(".!。！") in BOOKING_NEUTRAL_TEXT_STRINGS
+
+
+def ceil_to_booking_step(
+    minutes: int,
+    *,
+    step: int = BOOKING_TIME_STEP_MINUTES,
+) -> int:
+    return ((minutes + step - 1) // step) * step
+
+
+def align_interval_to_booking_grid(
+    start: int,
+    end: int,
+    *,
+    step: int = BOOKING_TIME_STEP_MINUTES,
+) -> tuple[int, int] | None:
+    """Round an interval inward to the booking grid (ceil start, floor end)."""
+    aligned_start = ceil_to_booking_step(start, step=step)
+    aligned_end = (end // step) * step
+    if aligned_end <= aligned_start:
+        return None
+    return aligned_start, aligned_end
+
+
+def align_intervals_to_booking_grid(
+    intervals: list[tuple[int, int]],
+    *,
+    step: int = BOOKING_TIME_STEP_MINUTES,
+) -> list[tuple[int, int]]:
+    aligned_intervals: list[tuple[int, int]] = []
+    for start, end in intervals:
+        aligned = align_interval_to_booking_grid(start, end, step=step)
+        if aligned is not None:
+            aligned_intervals.append(aligned)
+    return aligned_intervals
+
+
+def current_bookable_cutoff(
+    moment: datetime,
+    *,
+    step: int = BOOKING_TIME_STEP_MINUTES,
+) -> int:
+    """First grid-aligned minute at/after `moment`, rounding seconds/microseconds up."""
+    total_microseconds = (
+        (moment.hour * 3600 + moment.minute * 60 + moment.second) * 1_000_000
+        + moment.microsecond
+    )
+    step_microseconds = step * 60 * 1_000_000
+    units = (total_microseconds + step_microseconds - 1) // step_microseconds
+    return min(1440, units * step)
 
 
 def macau_now() -> datetime:
@@ -158,6 +295,12 @@ def parse_booking_date(value: str) -> date:
 
 def parse_time_to_minutes(value: str) -> int:
     cleaned = str(value or "").strip()
+    if not cleaned.isascii():
+        raise AppError(
+            "invalid_time",
+            f"無法識別時間：{value}",
+            hint="請使用 24 小時制 HH:MM，例如 09:30。",
+        )
     match = re.fullmatch(r"(\d{1,2}):(\d{1,2})", cleaned)
     if not match:
         raise AppError(
@@ -412,7 +555,7 @@ def _parse_compact_time(raw: str) -> int | None:
     digits = raw.strip()
     if len(digits) == 3:
         digits = f"0{digits}"
-    if len(digits) != 4 or not digits.isdigit():
+    if len(digits) != 4 or not digits.isascii() or not digits.isdigit():
         return None
     hour, minute = int(digits[:2]), int(digits[2:])
     if hour == 24 and minute == 0:
@@ -510,7 +653,7 @@ def build_room_availability(
     open_windows = config.open_windows_for(day)
     past_block: list[tuple[int, int]] = []
     if current_minutes is not None and current_minutes > 0:
-        cutoff = min(1440, ((current_minutes + 9) // 10) * 10)
+        cutoff = min(1440, ceil_to_booking_step(current_minutes))
         if cutoff > 0:
             past_block = [(0, cutoff)]
     effective_open_windows = subtract_intervals(open_windows, past_block) if past_block else open_windows
@@ -526,7 +669,9 @@ def build_room_availability(
     available_rooms: list[dict[str, Any]] = []
     for room in rooms_for_campus(parsed_rooms, config.campus):
         busy = list(room.get("busy_intervals") or [])
-        free_all = subtract_intervals(effective_open_windows, busy)
+        free_all = align_intervals_to_booking_grid(
+            subtract_intervals(effective_open_windows, busy)
+        )
         free_bookable = [
             slot
             for slot in free_all
@@ -588,11 +733,11 @@ def build_venue_string(
 
 def parse_workflow_room_templates(html: str) -> dict[str, str]:
     """Resolve current seminar room template IDs from `/urp/ican/workflow`."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
     templates: dict[str, str] = {}
     for link in soup.find_all("a", href=True):
         href = str(link.get("href") or "")
-        match = re.search(r"templateId=(\d+)", href)
+        match = re.search(r"templateId=([0-9]+)", href)
         if not match:
             continue
         cell = link.find_parent("td")
@@ -615,12 +760,16 @@ def parse_workflow_room_templates(html: str) -> dict[str, str]:
                 if row is not None
                 else link.get_text(" ", strip=True)
             )
-        if "研討室" not in name and "Discussion Room" not in name:
+        folded = name.casefold()
+        if not any(
+            marker in folded
+            for marker in ("研討室", "研讨室", "討論室", "讨论室", "discussion room")
+        ):
             continue
-        if "氹仔" in name or "Taipa" in name:
-            templates["taipa"] = match.group(1)
-        elif "金龍" in name or "金龙" in name or "Golden Dragon" in name:
-            templates["golden_dragon"] = match.group(1)
+        if "氹仔" in name or "taipa" in folded:
+            templates.setdefault("taipa", match.group(1))
+        elif "金龍" in name or "金龙" in name or "golden dragon" in folded:
+            templates.setdefault("golden_dragon", match.group(1))
     return templates
 
 
@@ -674,7 +823,11 @@ def _field_category_link(field: dict[str, Any]) -> str | None:
     link = str(field.get("link") or "").strip()
     if not link or "customizedroomrental" not in link.lower():
         return None
-    parsed = urlparse(link)
+    try:
+        parsed = urlparse(link)
+        _ = parsed.port
+    except ValueError:
+        return None
     match = re.search(r"(?:^|&)category=([^&]*)", parsed.query, re.IGNORECASE)
     if not match:
         return None
@@ -862,30 +1015,24 @@ def _booking_error_value_text(value: Any) -> str:
             text
             for item in value
             for text in (_booking_error_value_text(item),)
-            if text
+            if text and not is_booking_neutral_text(text)
         ]
         return "；".join(parts)
     if isinstance(value, dict):
-        for key in (
-            "message",
-            "Message",
-            "errorMessage",
-            "ErrorMessage",
-            "error",
-            "Error",
-            "title",
-            "Title",
-            "msg",
-            "Msg",
-        ):
-            if key in value:
-                text = _booking_error_value_text(value.get(key))
-                if text:
-                    return text
+        has_message_alias = False
+        for key, item in value.items():
+            if normalize_booking_key(key) not in BOOKING_ERROR_TEXT_KEYS:
+                continue
+            has_message_alias = True
+            text = _booking_error_value_text(item)
+            if text and not is_booking_neutral_text(text):
+                return text
+        if has_message_alias:
+            return ""
         parts = []
         for key, item in value.items():
             text = _booking_error_value_text(item)
-            if text:
+            if text and not is_booking_neutral_text(text):
                 parts.append(f"{key}：{text}")
         return "；".join(parts)
     return ""
@@ -900,7 +1047,7 @@ def _booking_field_errors_text(
         parts: list[str] = []
         for key, value in errors.items():
             text = _booking_error_value_text(value)
-            if not text:
+            if not text or is_booking_neutral_text(text):
                 continue
             field_name = names_by_id.get(str(key)) or str(key)
             parts.append(f"{field_name}：{text}")
@@ -909,7 +1056,7 @@ def _booking_field_errors_text(
         parts = []
         for item in errors:
             text = _booking_error_value_text(item)
-            if not text:
+            if not text or is_booking_neutral_text(text):
                 continue
             field_key = ""
             if isinstance(item, dict):
@@ -957,17 +1104,19 @@ def extract_booking_error_message(
 
     if isinstance(payload, str):
         cleaned = html_to_plain_text(scrub_sensitive_fields(payload), max_chars=0)
+        if not cleaned or is_booking_neutral_text(cleaned):
+            return ""
         return _redacted_text(cleaned, redact_values=redact_values, max_chars=400)
     if isinstance(payload, dict):
         error_parts: list[str] = []
-        for error_key in ("errors", "Errors"):
-            if error_key not in payload:
+        for key, value in payload.items():
+            if normalize_booking_key(key) != "errors":
                 continue
             formatted = _booking_field_errors_text(
-                payload.get(error_key),
+                value,
                 names_by_id,
             )
-            if formatted:
+            if formatted and not is_booking_neutral_text(formatted):
                 error_parts.append(formatted)
         if error_parts:
             return _redacted_text(
@@ -975,33 +1124,24 @@ def extract_booking_error_message(
                 redact_values=redact_values,
                 max_chars=600,
             )
-        for key in (
-            "message",
-            "Message",
-            "error",
-            "Error",
-            "errorMessage",
-            "ErrorMessage",
-            "title",
-            "Title",
-            "msg",
-            "Msg",
-        ):
-            value = payload.get(key)
-            if isinstance(value, str) and value.strip():
-                cleaned = html_to_plain_text(scrub_sensitive_fields(value), max_chars=0)
-                return _redacted_text(cleaned, redact_values=redact_values, max_chars=400)
+        for key, value in payload.items():
+            normalized_key = normalize_booking_key(key)
+            if normalized_key not in BOOKING_ERROR_TEXT_KEYS or normalized_key == "errors":
+                continue
             text = _booking_error_value_text(value)
-            if text:
-                cleaned = html_to_plain_text(
-                    scrub_sensitive_fields(text),
-                    max_chars=0,
-                )
-                return _redacted_text(
-                    cleaned,
-                    redact_values=redact_values,
-                    max_chars=400,
-                )
+            if not text or is_booking_neutral_text(text):
+                continue
+            cleaned = html_to_plain_text(
+                scrub_sensitive_fields(text),
+                max_chars=0,
+            )
+            if not cleaned or is_booking_neutral_text(cleaned):
+                continue
+            return _redacted_text(
+                cleaned,
+                redact_values=redact_values,
+                max_chars=400,
+            )
     return ""
 
 

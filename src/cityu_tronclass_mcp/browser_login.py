@@ -42,6 +42,7 @@ from .http_client import (
     ensure_allowed_url,
     install_scoped_cookie_jar,
     is_login_redirect_url,
+    is_logout_redirect_url,
     is_valid_ascii_cookie,
 )
 from .tronclass import LOAD_APPS_UID_RE
@@ -245,30 +246,69 @@ def filter_allowed_cdp_cookies(
     return [winners[key][1] for key in key_order]
 
 
-def _cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, msg_id: int = 1) -> dict[str, Any]:
-    parsed = urlparse(ws_url)
-    host = (parsed.hostname or "").lower()
-    port = parsed.port
-    if parsed.scheme != "ws" or host not in {"127.0.0.1", "localhost"} or port is None:
-        raise AppError("invalid_cdp_target", "拒絕連接非本機的 Chrome 調試位址。")
+_CDP_TIMEOUT_SECONDS = 10.0
+_CDP_MAX_MESSAGES = 10_000
+_CDP_INVALID_TARGET_MESSAGE = "拒絕連接非本機的 Chrome 調試位址。"
 
-    timeout = 10
+
+def _cdp_remaining_time(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise AppError("cdp_error", "瀏覽器偵錯通道通訊逾時。")
+    return remaining
+
+
+def _set_ws_timeout(ws: Any, timeout: float) -> None:
+    setter = getattr(ws, "settimeout", None)
+    if callable(setter):
+        setter(timeout)
+
+
+def _cdp_call(
+    ws_url: str,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    msg_id: int = 1,
+) -> dict[str, Any]:
     # websocket-client falls back to HTTP_PROXY even when http_proxy_host=None.
     # Pass a pre-connected loopback socket so CDP traffic can never be routed
     # through an environment proxy.
     sock = None
     ws = None
     try:
-        sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        try:
+            parsed = urlparse(ws_url)
+            host = (parsed.hostname or "").lower()
+            port = parsed.port
+            if (
+                parsed.scheme.lower() != "ws"
+                or host not in {"127.0.0.1", "localhost"}
+                or port is None
+                or not (1 <= port <= 65535)
+            ):
+                raise AppError("invalid_cdp_target", _CDP_INVALID_TARGET_MESSAGE)
+        except AppError:
+            raise
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise AppError("invalid_cdp_target", _CDP_INVALID_TARGET_MESSAGE) from exc
+
+        deadline = time.monotonic() + _CDP_TIMEOUT_SECONDS
+        sock = socket.create_connection(
+            ("127.0.0.1", port),
+            timeout=_cdp_remaining_time(deadline),
+        )
         ws = websocket.create_connection(
             ws_url,
-            timeout=timeout,
+            timeout=_cdp_remaining_time(deadline),
             suppress_origin=True,
             socket=sock,
         )
         sock = None
+        _set_ws_timeout(ws, _cdp_remaining_time(deadline))
         ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
-        while True:
+        for _ in range(_CDP_MAX_MESSAGES):
+            _set_ws_timeout(ws, _cdp_remaining_time(deadline))
             raw = ws.recv()
             if not raw:
                 raise AppError("cdp_error", "瀏覽器偵錯通道回傳空訊息。")
@@ -280,8 +320,11 @@ def _cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *,
                 raise AppError("cdp_error", "瀏覽器偵錯通道回傳格式無效。")
             if payload.get("id") == msg_id:
                 return payload
+        raise AppError("cdp_error", "瀏覽器偵錯通道回傳過多事件。")
     except AppError:
         raise
+    except (websocket.WebSocketTimeoutException, TimeoutError) as exc:
+        raise AppError("cdp_error", "瀏覽器偵錯通道通訊逾時。") from exc
     except (websocket.WebSocketException, OSError, ValueError, TypeError) as exc:
         raise AppError("cdp_error", "瀏覽器偵錯通道通訊失敗。") from exc
     finally:
@@ -329,7 +372,12 @@ def _list_cdp_pages(port: int) -> list[dict[str, Any]]:
         ver_resp = client.get(f"http://127.0.0.1:{port}/json/version")
         if ver_resp.status_code != 200:
             return []
-        ver_data = ver_resp.json()
+        try:
+            ver_data = ver_resp.json()
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(ver_data, dict):
+            return []
         ua = str(ver_data.get("User-Agent") or "")
         if "Chrome" not in ua and "Edg" not in ua:
             return []
@@ -337,7 +385,10 @@ def _list_cdp_pages(port: int) -> list[dict[str, Any]]:
         resp = client.get(f"http://127.0.0.1:{port}/json/list")
         if resp.status_code != 200:
             return []
-        data = resp.json()
+        try:
+            data = resp.json()
+        except (TypeError, ValueError):
+            return []
         if not isinstance(data, list):
             return []
         return [item for item in data if isinstance(item, dict) and item.get("type") == "page"]
@@ -365,6 +416,8 @@ def _is_login_complete_tronclass_url(url: str) -> bool:
     cleaned = url.strip()
     if not cleaned:
         return False
+    if is_logout_redirect_url(cleaned):
+        return False
     try:
         parsed = urlparse(cleaned)
         if parsed.scheme.lower() != "https":
@@ -377,8 +430,6 @@ def _is_login_complete_tronclass_url(url: str) -> bool:
     if not path.startswith("/user/"):
         return False
     normalized_path = path.rstrip("/")
-    if normalized_path == "/user/logout" or normalized_path.startswith("/user/logout/"):
-        return False
     if normalized_path == "/user/login" or normalized_path.startswith("/user/login/"):
         return False
     return not is_login_redirect_url(cleaned)

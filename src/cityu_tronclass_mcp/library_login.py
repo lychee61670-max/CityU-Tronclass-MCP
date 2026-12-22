@@ -45,9 +45,11 @@ from .http_client import (
     request_get_with_retry,
 )
 from .library_account import (
+    _is_ascii_digits,
     _primo_errors_present,
     _primo_text_is_negated_error_form,
     _primo_text_matches_status_tokens,
+    _safe_url_host,
 )
 from .vault import (
     SessionRecord,
@@ -236,7 +238,7 @@ def _primo_status_text_indicates_error(value: str) -> bool:
         return False
     if text in _PRIMO_ERROR_STATUS_VALUES:
         return True
-    if text.isdigit():
+    if _is_ascii_digits(text):
         number = int(text)
         return number != 0 and not (200 <= number <= 299)
     return _primo_text_matches_status_tokens(value, _PRIMO_ERROR_STATUS_TOKENS)
@@ -247,10 +249,10 @@ def _primo_http_status_text_indicates_error(value: str) -> bool:
     normalized = " ".join(value.strip().casefold().split())
     if not normalized:
         return False
-    if normalized.isdigit():
+    if _is_ascii_digits(normalized):
         return not (200 <= int(normalized) <= 299)
     status_parts = normalized.split(" ", 1)
-    if len(status_parts[0]) == 3 and status_parts[0].isdigit():
+    if len(status_parts[0]) == 3 and _is_ascii_digits(status_parts[0]):
         code = int(status_parts[0])
         reason = status_parts[1] if len(status_parts) > 1 else ""
         if 200 <= code <= 299:
@@ -296,7 +298,7 @@ def _primo_status_value_is_explicit_success(value: object) -> bool:
             return False
         if text in _PRIMO_SUCCESS_STATUS_VALUES:
             return True
-        if text.isdigit():
+        if _is_ascii_digits(text):
             number = int(text)
             return number in (0, 1) or (200 <= number <= 299)
     return False
@@ -383,7 +385,7 @@ def _primo_payload_indicates_error(
         elif isinstance(code, str):
             text = code.strip()
             if text:
-                if text.isdigit():
+                if _is_ascii_digits(text):
                     if code_error_context:
                         number = int(text)
                         if number != 0 and not (200 <= number <= 299):
@@ -748,9 +750,19 @@ def attach_existing_library_cookies(
     return _merge_preserving_existing_library(existing, record)
 
 
-def save_preserving_library(vault: SessionVault, record: SessionRecord) -> SessionRecord:
+def save_preserving_library(
+    vault: SessionVault,
+    record: SessionRecord,
+    *,
+    expected_logout_epoch: str | None = None,
+) -> SessionRecord:
     """Atomically preserve existing Primo VE cookies while saving a refreshed session."""
     if hasattr(vault, "merge_and_save"):
+        if expected_logout_epoch is not None:
+            return vault.merge_and_save(
+                lambda existing: _merge_preserving_existing_library(existing, record),
+                expected_logout_epoch=expected_logout_epoch,
+            )
         return vault.merge_and_save(lambda existing: _merge_preserving_existing_library(existing, record))
     merged = attach_existing_library_cookies(vault, record)
     vault.save(merged)
@@ -758,7 +770,10 @@ def save_preserving_library(vault: SessionVault, record: SessionRecord) -> Sessi
 
 
 def _is_allowed_library_tab(url: str) -> bool:
-    return _is_allowed_cdp_tab_url(url)
+    try:
+        return _is_allowed_cdp_tab_url(url)
+    except ValueError:
+        return False
 
 
 def _verify_primo_cookies(cookies: list[StoredCookie]) -> bool:
@@ -853,9 +868,12 @@ def _select_library_page_ws(pages: list[dict[str, object]]) -> tuple[str, bool]:
     for page in pages:
         url = str(page.get("url") or "")
         ws_url = str(page.get("webSocketDebuggerUrl") or "")
-        parsed = urlparse(url)
-        host = (parsed.hostname or "").lower()
-        path = parsed.path or ""
+        try:
+            parsed = urlparse(url)
+            host = (parsed.hostname or "").lower()
+            path = parsed.path or ""
+        except ValueError:
+            continue
         if host == PRIMO_HOST:
             on_primo_page = True
             if ws_url and path.startswith("/discovery/account") and not primo_account_ws:
@@ -878,6 +896,7 @@ def login_library_via_browser(
     """Open a local browser for interactive Primo VE login and store encrypted cookies."""
     resolved_paths = paths or (vault.paths if vault is not None else resolve_paths())
     session_vault = vault or SessionVault(resolved_paths)
+    login_epoch = session_vault.logout_epoch()
     browser = find_system_browser(browser_path)
     port = _pick_free_port()
     profile_dir, cleanup_profile = _prepare_browser_profile(
@@ -931,7 +950,7 @@ def login_library_via_browser(
                 for page in pages:
                     page_url = str(page.get("url") or "")
                     if not _is_allowed_library_tab(page_url):
-                        host = urlparse(page_url).hostname or page_url
+                        host = _safe_url_host(page_url) or page_url
                         raise AppError(
                             "unexpected_browser_target",
                             f"偵測到登入瀏覽器開啟非預期頁面（{host}），為保護會話已中止。",
@@ -1015,7 +1034,10 @@ def login_library_via_browser(
                     update=updates
                 )
 
-            return session_vault.merge_and_save(_merge_login)
+            return session_vault.merge_and_save(
+                _merge_login,
+                expected_logout_epoch=login_epoch,
+            )
         finally:
             _cdp_close_browser(_get_cdp_browser_ws(port), latest_page_ws)
             _terminate_browser_tree(proc)

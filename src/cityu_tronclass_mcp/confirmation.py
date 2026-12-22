@@ -16,7 +16,9 @@ MAX_PENDING_CONFIRMATIONS = 64
 
 
 def _fingerprint(action: str, payload: str) -> str:
-    return hashlib.sha256(f"{action}\0{payload}".encode()).hexdigest()
+    return hashlib.sha256(
+        f"{action}\0{payload}".encode("utf-8", errors="surrogatepass")
+    ).hexdigest()
 
 
 def _token_digest(token: str) -> str:

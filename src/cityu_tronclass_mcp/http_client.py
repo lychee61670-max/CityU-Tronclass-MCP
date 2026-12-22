@@ -367,8 +367,22 @@ def get_circuit_breaker_status(*, ensure_defaults: bool = True) -> dict[str, dic
 
 
 LOGIN_PATH_CANDIDATES = frozenset({"/login", "/user/login", "/cas/login", "/auth/login"})
-_LOGOUT_PATH_RE = re.compile(r"(?:^|/)(?:log[_-]?out|sign[_-]?out)(?:[./;]|$)", re.IGNORECASE)
+_LOGOUT_PATH_RE = re.compile(
+    r"(?:^|/)(?:log|sign)[_-]?(?:out|off)(?:[./;]|$)",
+    re.IGNORECASE,
+)
 TRANSIENT_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def _decode_url_path_for_security(path: str) -> str:
+    """Decode percent-encoded path segments repeatedly before security checks."""
+    decoded = path or ""
+    for _ in range(3):
+        next_decoded = unquote(decoded).replace("\\", "/")
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+    return decoded
 
 
 def is_logout_redirect_url(url: str) -> bool:
@@ -377,7 +391,8 @@ def is_logout_redirect_url(url: str) -> bool:
         parsed = urlparse(url)
     except ValueError:
         return False
-    return bool(_LOGOUT_PATH_RE.search(parsed.path or ""))
+    path = _decode_url_path_for_security(parsed.path or "")
+    return bool(_LOGOUT_PATH_RE.search(path))
 
 
 _EXTERNAL_SSO_EXACT_HOSTS = frozenset({"login.microsoftonline.com", "login.live.com"})
@@ -668,11 +683,20 @@ def ensure_allowed_url(
     error_code: str = "disallowed_host",
 ) -> None:
     """Verify URL uses HTTPS and targets only allowlisted hosts and ports."""
+    if not isinstance(url, str) or url != url.strip() or any(
+        ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in url
+    ):
+        raise AppError(
+            error_code,
+            "URL 格式無效：不可包含前後空白或 ASCII 控制字元。",
+            hint="僅允許連線至已授權的澳門城市大學網域，且 URL 不可包含前後空白或控制字元。",
+        )
     try:
+        httpx.URL(url)
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
         port = parsed.port
-    except ValueError as exc:
+    except (httpx.InvalidURL, TypeError, ValueError) as exc:
         raise AppError(
             error_code,
             "URL 格式或埠號無效。",
@@ -836,7 +860,8 @@ def _login_heuristic_filename_suffix(name: str) -> str:
     if not raw:
         return ""
     if "://" in raw:
-        raw = urlparse(raw).path
+        with contextlib.suppress(ValueError):
+            raw = urlparse(raw).path
     raw = unquote(raw).replace("\\", "/")
     base = raw.rsplit("/", 1)[-1]
     if not base or "." not in base or (base.startswith(".") and base.count(".") == 1):
@@ -1027,7 +1052,12 @@ def stream_download_verified(
                         raise AppError(fetch_error_code, f"下載失敗（HTTP {resp.status_code}）。")
 
                     content_len = resp.headers.get("content-length")
-                    if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+                    if (
+                        content_len
+                        and content_len.isascii()
+                        and content_len.isdigit()
+                        and int(content_len) > max_bytes
+                    ):
                         raise AppError(size_error_code, f"檔案大小超過 {max_bytes // (1024 * 1024)} MB 上限。")
 
                     headers_lower = {str(k).lower(): str(v) for k, v in resp.headers.items()}

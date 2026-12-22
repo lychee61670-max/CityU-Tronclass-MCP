@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -11,6 +12,15 @@ from mcp.server.mcpserver.exceptions import ToolError
 from cityu_tronclass_mcp import server as server_mod
 from cityu_tronclass_mcp.config import resolve_paths
 from cityu_tronclass_mcp.vault import SessionVault
+
+
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
 
 
 class _FakeTronClass:
@@ -75,10 +85,10 @@ def test_acceptance_discussion_topic_call_tool_forwards_offset() -> None:
 
     first = asyncio.run(server.call_tool("get_discussion_topic", {"topic_id": 77}))
     assert first.is_error is False
-    assert first.structured_content is not None
-    assert first.structured_content["offset"] == 0
-    assert first.structured_content["limit"] == 100
-    assert first.structured_content["has_more"] is True
+    first_payload = _tool_payload(first)
+    assert first_payload["offset"] == 0
+    assert first_payload["limit"] == 100
+    assert first_payload["has_more"] is True
 
     second = asyncio.run(
         server.call_tool(
@@ -87,11 +97,11 @@ def test_acceptance_discussion_topic_call_tool_forwards_offset() -> None:
         )
     )
     assert second.is_error is False
-    assert second.structured_content is not None
-    assert second.structured_content["offset"] == 4
-    assert second.structured_content["limit"] == 2
-    assert second.structured_content["has_more"] is False
-    assert second.structured_content["replies"] == [{"id": 5, "content": "reply-5"}]
+    second_payload = _tool_payload(second)
+    assert second_payload["offset"] == 4
+    assert second_payload["limit"] == 2
+    assert second_payload["has_more"] is False
+    assert second_payload["replies"] == [{"id": 5, "content": "reply-5"}]
 
     assert fake_tronclass.calls == [
         {"topic_id": 77, "limit": 100, "offset": 0},

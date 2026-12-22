@@ -50,7 +50,34 @@ MAX_EXTRACTED_CHARS = 600_000
 MAX_ARCHIVE_ENTRIES = 2000
 MAX_ARCHIVE_ENTRY_BYTES = 40 * 1024 * 1024
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 80 * 1024 * 1024
-TEXT_EXTENSIONS = frozenset({".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm", ".py", ".sql", ".js", ".ts"})
+TEXT_EXTENSIONS = frozenset(
+    {
+        ".txt",
+        ".text",
+        ".md",
+        ".markdown",
+        ".mdown",
+        ".mkd",
+        ".csv",
+        ".tsv",
+        ".json",
+        ".xml",
+        ".html",
+        ".htm",
+        ".py",
+        ".sql",
+        ".js",
+        ".ts",
+        ".rst",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".properties",
+        ".log",
+    }
+)
 CONTENT_TYPE_EXTENSIONS: dict[str, str] = {
     "application/pdf": ".pdf",
     "application/x-pdf": ".pdf",
@@ -518,7 +545,7 @@ def _load_pptx_presentation() -> Any:
         raise AppError(
             "missing_optional_dependency",
             "解析 .pptx 簡報需要安裝 `cli-docs` 可選依賴（python-pptx）。",
-            hint='請執行 `pip install "cityu-tronclass-mcp[cli-docs]"` 或 `uv tool install "cityu-tronclass-mcp[cli-docs]"`。',
+            hint='請執行 `pip install python-docx python-pptx`，或在源碼目錄執行 `pip install -e ".[cli-docs]"`。',
         ) from exc
     return Presentation
 
@@ -530,7 +557,7 @@ def _load_docx_module() -> Any:
         raise AppError(
             "missing_optional_dependency",
             "解析 .docx 文件需要安裝 `cli-docs` 可選依賴（python-docx）。",
-            hint='請執行 `pip install "cityu-tronclass-mcp[cli-docs]"` 或 `uv tool install "cityu-tronclass-mcp[cli-docs]"`。',
+            hint='請執行 `pip install python-docx python-pptx`，或在源碼目錄執行 `pip install -e ".[cli-docs]"`。',
         ) from exc
     return docx
 
@@ -822,7 +849,7 @@ def _fetch_course_file_listing(
                     "size": up.get("size"),
                     "type": up.get("type") or "",
                     "allow_download": allow_dl,
-                    "downloadable": allow_dl is not False,
+                    "downloadable": allow_dl not in (False, 0),
                     "course_id": course_id,
                     "course_url": course_url,
                     "module_id": module_id or None,
@@ -1069,7 +1096,7 @@ def require_downloadable_upload(
             f"upload_id={upload_id} 不在課程 {course_id} 的可見附件清單中，已拒絕下載。",
             hint="請重新呼叫 list_course_files，確認 upload_id 與 course_id 是否配對。",
         )
-    if upload.get("allow_download") is False:
+    if upload.get("allow_download") in (False, 0):
         raise AppError(
             "download_not_allowed",
             f"該課件（upload_id={upload_id}）已被授課教師設為禁止下載（allow_download=false），已拒絕下載與快取。",
@@ -1123,7 +1150,11 @@ def _download_upload_to_staged_path(
             raise AppError("download_failed", f"下載課件失敗（HTTP {status_code}）。")
         else:
             content_len = headers_lower.get("content-length", "")
-            if content_len.isdigit() and int(content_len) > MAX_MATERIAL_BYTES:
+            if (
+                content_len.isascii()
+                and content_len.isdigit()
+                and int(content_len) > MAX_MATERIAL_BYTES
+            ):
                 raise AppError("file_too_large", "課件檔案超過 25 MB 下載上限。")
             total = 0
             head = bytearray()

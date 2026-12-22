@@ -8,6 +8,7 @@ import json
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import urlparse
 from zipfile import ZipFile
 
@@ -23,6 +24,15 @@ from cityu_tronclass_mcp.http_client import TronClassHttpClient, reset_shared_ra
 from cityu_tronclass_mcp.server import build_server
 from cityu_tronclass_mcp.tronclass import TronClassClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
+
+
+def _tool_payload(result: Any) -> dict[str, Any]:
+    assert result.structured_content is None
+    assert result.content
+    assert result.content[0].type == "text"
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict)
+    return payload
 
 
 def _seed_vault(vault: SessionVault) -> None:
@@ -108,7 +118,8 @@ def test_agent_download_link_flow_enforces_allow_download_and_is_single_use(isol
     token = "agent-download-test-token-123456"
     app = http_server.build_authenticated_http_app(srv, host="127.0.0.1", auth_token=token)
 
-    listing = asyncio.run(srv.call_tool("list_course_files", {"course_id": 50})).structured_content
+    listing_result = asyncio.run(srv.call_tool("list_course_files", {"course_id": 50}))
+    listing = _tool_payload(listing_result)
     assert listing is not None
     restricted = next(item for item in listing["files"] if item["upload_id"] == 201)
     assert restricted["downloadable"] is False
@@ -120,23 +131,21 @@ def test_agent_download_link_flow_enforces_allow_download_and_is_single_use(isol
         srv.call_tool("get_course_file_download_link", {"upload_id": 201, "course_id": 50})
     )
     assert denied.is_error is True
-    assert denied.structured_content is not None
-    assert denied.structured_content["error"]["code"] == "download_not_allowed"
+    assert _tool_payload(denied)["error"]["code"] == "download_not_allowed"
     assert blob_calls == []
 
     wrong_course = asyncio.run(
         srv.call_tool("get_course_file_download_link", {"upload_id": 201, "course_id": 51})
     )
     assert wrong_course.is_error is True
-    assert wrong_course.structured_content is not None
-    assert wrong_course.structured_content["error"]["code"] == "upload_not_found_in_course"
+    assert _tool_payload(wrong_course)["error"]["code"] == "upload_not_found_in_course"
     assert blob_calls == []
 
     issued = asyncio.run(
         srv.call_tool("get_course_file_download_link", {"upload_id": 202, "course_id": 50})
     )
     assert issued.is_error is False
-    payload = issued.structured_content
+    payload = _tool_payload(issued)
     assert payload is not None
     assert payload["requires_bearer_token"] is False
     assert payload["single_use"] is True
@@ -212,7 +221,7 @@ def test_download_link_rechecks_policy_when_agent_downloads(isolated_env: Path) 
         srv.call_tool("get_course_file_download_link", {"upload_id": 202, "course_id": 50})
     )
     assert issued.is_error is False
-    payload = issued.structured_content
+    payload = _tool_payload(issued)
     assert payload is not None
     path = urlparse(payload["download_url"]).path
 

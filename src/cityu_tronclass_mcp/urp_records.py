@@ -16,6 +16,9 @@ from .http_client import is_login_redirect_url
 from .privacy import sanitize_path_identifiers, scrub_sensitive_fields, strip_hidden_html
 from .urp_academic import (
     CLASS_SELECT_STEP_URL,
+    _html_cell_colspan,
+    _looks_like_table_header_label,
+    _TableCell,
     ensure_json_not_error_envelope,
     parse_course_selection_step,
     sanitize_student_text,
@@ -457,6 +460,121 @@ def parse_course_selection_html(html: str) -> dict[str, Any]:
     }
 
 
+STUDY_MAP_UNPUBLISHED_MARKERS = (
+    "尚未發佈",
+    "尚未发布",
+    "尚未公佈",
+    "尚未公布",
+    "暫未發佈",
+    "暂未发布",
+    "未發佈",
+    "未发布",
+)
+
+
+def _has_study_map_unpublished_marker(value: Any) -> bool:
+    text = " ".join(str(value or "").split())
+    return bool(text) and any(marker in text for marker in STUDY_MAP_UNPUBLISHED_MARKERS)
+
+
+_STUDY_MAP_PLACEHOLDER_LABELS = frozenset(
+    {
+        "培養方案",
+        "培养方案",
+        "學程",
+        "学程",
+        "課程",
+        "课程",
+        "科目",
+        "資料",
+        "资料",
+        "項目",
+        "项目",
+        "項目名稱",
+        "项目名称",
+        "名稱",
+        "名称",
+        "內容",
+        "内容",
+        "狀態",
+        "状态",
+        "備註",
+        "备注",
+    }
+)
+
+
+def _study_map_row_texts(row: list[tuple[str, bool]]) -> list[str]:
+    return [
+        text.strip()
+        for text, _ in row
+        if text and text.strip()
+    ]
+
+
+def _is_study_map_placeholder_row(
+    row: list[tuple[str, bool]],
+    *,
+    page_unpublished: bool,
+) -> bool:
+    texts = _study_map_row_texts(row)
+    if not texts:
+        return False
+    if all(_has_study_map_unpublished_marker(text) for text in texts):
+        return True
+    if not page_unpublished or not any(
+        _has_study_map_unpublished_marker(text) for text in texts
+    ):
+        return False
+    if len(texts) > 2:
+        return False
+    return all(
+        _has_study_map_unpublished_marker(text)
+        or text in _STUDY_MAP_PLACEHOLDER_LABELS
+        or _looks_like_table_header_label(text)
+        for text in texts
+    )
+
+
+def _is_study_map_unpublished_placeholder_table(
+    raw_rows: list[list[tuple[str, bool]]],
+    *,
+    page_unpublished: bool,
+) -> bool:
+    nonempty_rows = [
+        row for row in raw_rows if _study_map_row_texts(row)
+    ]
+    nonempty_texts = [
+        text
+        for row in nonempty_rows
+        for text in _study_map_row_texts(row)
+    ]
+    if not nonempty_texts:
+        return False
+    if all(_has_study_map_unpublished_marker(text) for text in nonempty_texts):
+        return True
+    if not page_unpublished:
+        return False
+    if len(nonempty_rows) == 1:
+        return all(
+            _has_study_map_unpublished_marker(text)
+            or text in _STUDY_MAP_PLACEHOLDER_LABELS
+            or _looks_like_table_header_label(text)
+            for text in nonempty_texts
+        )
+    first_row = nonempty_rows[0]
+    first_texts = _study_map_row_texts(first_row)
+    first_is_header = bool(first_texts) and (
+        all(is_th for _, is_th in first_row)
+        or all(_looks_like_table_header_label(text) for text in first_texts)
+    )
+    body_rows = nonempty_rows[1:] if first_is_header else nonempty_rows
+    return bool(body_rows) and all(
+        _is_study_map_placeholder_row(row, page_unpublished=True)
+        for row in body_rows
+    )
+
+
 def parse_study_map_html(html: str) -> dict[str, Any]:
     """Parse URP `/CollegeIntroduce/StudyMap` without exposing student name in `<title>`."""
     soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
@@ -469,29 +587,47 @@ def parse_study_map_html(html: str) -> dict[str, Any]:
         else ""
     )
 
-    unpublished = "尚未發佈" in text or "尚未发布" in text
     tables_data: list[list[list[str]]] = []
-    if not unpublished and content is not None:
+    page_unpublished = _has_study_map_unpublished_marker(text)
+    if content is not None:
         for tbl in content.find_all("table")[:10]:
             raw_rows: list[list[tuple[str, bool]]] = []
             for tr in _table_direct_rows(tbl):
                 cells = [
-                    (_cell_text_without_nested_tables(c), c.name == "th")
+                    _TableCell(
+                        _cell_text_without_nested_tables(c),
+                        c.name == "th",
+                        _html_cell_colspan(c),
+                    )
                     for c in tr.find_all(["th", "td"], recursive=False)
                 ]
                 if any(text for text, _ in cells):
                     raw_rows.append(cells)
-            if not raw_rows:
+            if not raw_rows or _is_study_map_unpublished_placeholder_table(
+                raw_rows,
+                page_unpublished=page_unpublished,
+            ):
                 continue
+            if page_unpublished:
+                raw_rows = [
+                    row
+                    for row in raw_rows
+                    if not _is_study_map_placeholder_row(
+                        row,
+                        page_unpublished=True,
+                    )
+                ]
+                if not raw_rows:
+                    continue
             rows_out = sanitize_table_cell_rows(raw_rows)
             if rows_out:
                 tables_data.append(rows_out)
 
-    published = not unpublished and bool(tables_data)
-    if unpublished:
-        message = "培養方案尚未發佈"
-    elif published:
+    published = bool(tables_data)
+    if published:
         message = "已取得培養方案內容"
+    elif page_unpublished:
+        message = "培養方案尚未發佈"
     else:
         message = "未能取得培養方案內容（頁面可能為空白或載入失敗）"
     return {

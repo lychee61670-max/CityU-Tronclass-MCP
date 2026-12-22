@@ -18,7 +18,23 @@ from cityu_tronclass_mcp.vault import SessionVault
 def test_version_matches_pyproject() -> None:
     pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    assert cityu_tronclass_mcp.__version__ == data["project"]["version"]
+    version = data["project"]["version"]
+    assert cityu_tronclass_mcp.__version__ == version
+
+    root = pyproject_path.parent
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert f"image: cityu-tronclass-mcp:{version}" in compose
+
+    lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+    locked_versions = [
+        package["version"]
+        for package in lock.get("package", [])
+        if package.get("name") == "cityu-tronclass-mcp"
+    ]
+    assert locked_versions == [version]
+
+    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"## [{version}]" in changelog
 
 
 def test_find_system_browser_cross_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

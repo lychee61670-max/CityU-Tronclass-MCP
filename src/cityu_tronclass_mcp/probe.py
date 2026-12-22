@@ -34,6 +34,17 @@ PROBE_IDENTITY_LABEL_RE = re.compile(
     r"student\s*(?:name|id|no)|full\s*name|user\s*(?:name|id|no))",
     re.IGNORECASE,
 )
+PROBE_KEY_NAME_ID_RE = re.compile(
+    r"^(?P<label>"
+    r"student[\s_-]*(?:name|id|no)|"
+    r"full[\s_-]*name|"
+    r"user[\s_-]*(?:name|id|no)"
+    r")[\s_-]+(?P<value>.+)$",
+    re.IGNORECASE,
+)
+PROBE_EMAIL_VALUE_RE = re.compile(
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+)
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -83,6 +94,15 @@ def _sanitize_probe_text(text: str, *, max_chars: int = 40) -> str:
     if PROBE_COLON_VALUE_RE.search(cleaned):
         cleaned = PROBE_COLON_VALUE_RE.sub(r"\1<redacted>", cleaned)
     return cleaned[:max_chars]
+
+
+def _sanitize_probe_key(key: Any) -> str:
+    key_text = str(key)
+    cleaned = _sanitize_probe_text(key_text, max_chars=120)
+    key_match = PROBE_KEY_NAME_ID_RE.match(cleaned) or PROBE_KEY_NAME_ID_RE.match(key_text)
+    if key_match:
+        cleaned = f"{key_match.group('label')}: <redacted>"
+    return PROBE_EMAIL_VALUE_RE.sub("<redacted>", cleaned)
 
 
 def _sso_probe_result(
@@ -167,10 +187,12 @@ def sanitize_structure(data: Any, *, max_depth: int = 6) -> Any:
             merged: dict[str, Any] = {}
             for item in sample_dicts:
                 for k, v in item.items():
-                    if k not in merged or merged[k] is None:
-                        merged[k] = (
+                    raw_key = str(k)
+                    safe_key = _sanitize_probe_key(raw_key)
+                    if safe_key not in merged or merged[safe_key] is None:
+                        merged[safe_key] = (
                             "<redacted>"
-                            if _is_sensitive_key(str(k))
+                            if _is_sensitive_key(raw_key)
                             else sanitize_structure(v, max_depth=max_depth - 1)
                         )
             return {"_type": "list", "count": len(data), "sample_item_schema": merged}
@@ -182,11 +204,12 @@ def sanitize_structure(data: Any, *, max_depth: int = 6) -> Any:
     if isinstance(data, dict):
         result: dict[str, Any] = {}
         for k, v in data.items():
-            key_str = str(k)
-            if _is_sensitive_key(key_str):
-                result[key_str] = "<redacted>"
+            raw_key = str(k)
+            safe_key = _sanitize_probe_key(raw_key)
+            if _is_sensitive_key(raw_key):
+                result[safe_key] = "<redacted>"
             else:
-                result[key_str] = sanitize_structure(v, max_depth=max_depth - 1)
+                result[safe_key] = sanitize_structure(v, max_depth=max_depth - 1)
         return result
     return f"<{type(data).__name__}>"
 
@@ -270,7 +293,15 @@ def probe_urp_timetable(http_client: TronClassHttpClient) -> dict[str, Any]:
         if resp.status_code == 200 and final_host == URP_HOST and len(resp.text) < 2000:
             js_redir = re.search(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]", resp.text)
             if js_redir:
-                next_url = urljoin(str(resp.url), js_redir.group(1))
+                try:
+                    next_url = urljoin(str(resp.url), js_redir.group(1))
+                    parsed_next = urlparse(next_url)
+                    _ = parsed_next.hostname
+                    _ = parsed_next.port
+                except ValueError:
+                    return _probe_fetch_error(
+                        AppError("invalid_redirect", "URP 課表重導向位址格式無效。")
+                    )
                 try:
                     resp = http_client.get_raw(
                         next_url,

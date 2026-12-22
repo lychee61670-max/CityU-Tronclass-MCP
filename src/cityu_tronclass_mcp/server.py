@@ -84,29 +84,39 @@ MINIMAL_PROFILE_DISABLED_TOOLS = frozenset(
 )
 _DEBUG_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+[^\s,;'\"}\]]+")
 _DEBUG_SENSITIVE_KEY_PATTERN = (
-    r"(?:[A-Za-z0-9_.-]*(?:token|secret|password|signature|authorization|cookie|vault[._-]?key)[A-Za-z0-9_.-]*"
+    r"(?:[A-Za-z0-9_.-]*(?:token|secret|password|passwd|passphrase|signature|authorization|cookie|vault[._-]?key)[A-Za-z0-9_.-]*"
     r"|(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*sig(?:[_-][A-Za-z0-9]+)*(?![A-Za-z0-9]))"
 )
 _DEBUG_QUOTED_RE = re.compile(
     rf"""(?ix)
-    (['"])({_DEBUG_SENSITIVE_KEY_PATTERN})\1
+    (b?)(['"])({_DEBUG_SENSITIVE_KEY_PATTERN})\2
     (\s*:\s*)
-    (['"])(.*?)\4
+    (b?)(['"])((?:\\.|(?!\6)[\s\S])*?)\6
     """
 )
 _DEBUG_ESCAPED_QUOTED_RE = re.compile(
     rf"""(?ix)
     (\\")({_DEBUG_SENSITIVE_KEY_PATTERN})\1
     (\s*:\s*)
-    (\\")(.*?)\4
+    (\\")([\s\S]*?)(?<!\\)\4
     """
 )
 _DEBUG_COOKIE_RE = re.compile(
-    r"(?im)((?:[A-Za-z0-9_-]*cookie[A-Za-z0-9_-]*)\s*[=:]\s*)(?:'[^']*'|\"[^\"]*\"|[^\r\n}]+)"
+    r"""(?im)((?:[A-Za-z0-9_-]*cookie[A-Za-z0-9_-]*)\s*[=:]\s*)"""
+    r"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\r\n}]+)"""
 )
 _DEBUG_KEY_VALUE_RE = re.compile(
-    rf"(?i)((?:{_DEBUG_SENSITIVE_KEY_PATTERN})\s*[=:]\s*)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;'\"}]+)"
+    rf"(?i)([bB]?['\"]?(?:{_DEBUG_SENSITIVE_KEY_PATTERN})['\"]?\s*[=:]\s*)"
+    r"""(?:[bB]?"(?:\\.|[^"\\])*"|[bB]?'(?:\\.|[^'\\])*'|[^\s,;'"}\]]+)"""
+)
+_DEBUG_BYTES_TUPLE_RE = re.compile(
+    rf"""(?ix)
+    (\(\s*)
+    ([bB])(['"])({_DEBUG_SENSITIVE_KEY_PATTERN})\3
+    (\s*,\s*)
+    ([bB]?)(['"])((?:\\.|(?!\7)[\s\S])*?)\7
+    (?=\s*[,)])
+    """
 )
 _DEBUG_DOWNLOAD_PATH_RE = re.compile(r"(?i)(/downloads/)[^/\s?#'\"]+")
 
@@ -128,7 +138,8 @@ SERVER_INSTRUCTIONS = (
 def _scrub_debug_text(text: str) -> str:
     cleaned = _DEBUG_SCHEME_RE.sub(r"\1 <redacted>", text)
     cleaned = _DEBUG_ESCAPED_QUOTED_RE.sub(r"\1\2\1\3\4<redacted>\4", cleaned)
-    cleaned = _DEBUG_QUOTED_RE.sub(r"\1\2\1\3\4<redacted>\4", cleaned)
+    cleaned = _DEBUG_QUOTED_RE.sub(r"\1\2\3\2\4\5\6<redacted>\6", cleaned)
+    cleaned = _DEBUG_BYTES_TUPLE_RE.sub(r"\1\2\3\4\3\5\6\7<redacted>\7", cleaned)
     cleaned = _DEBUG_COOKIE_RE.sub(r"\1<redacted>", cleaned)
     cleaned = _DEBUG_KEY_VALUE_RE.sub(r"\1<redacted>", cleaned)
     cleaned = _DEBUG_DOWNLOAD_PATH_RE.sub(r"\1<redacted>", cleaned)
@@ -168,10 +179,15 @@ def resolve_disabled_tools(
     return frozenset(requested)
 
 
-def _to_call_result(payload: dict[str, Any], *, is_error: bool) -> CallToolResult:
+def _to_call_result(
+    payload: dict[str, Any],
+    *,
+    is_error: bool,
+    structured_output: bool = False,
+) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
-        structured_content=payload,
+        structured_content=payload if structured_output and not is_error else None,
         is_error=is_error,
     )
 

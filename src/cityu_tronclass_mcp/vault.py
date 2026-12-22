@@ -28,6 +28,8 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from pydantic import BaseModel, Field, ValidationError
 
 from .config import (
+    _ACL_APPLIED_DIRS,
+    _ACL_LOCK,
     ALLOWED_SESSION_COOKIE_HOSTS,
     APP_NAME,
     BASE_URL,
@@ -36,6 +38,7 @@ from .config import (
     URP_HOST,
     VAULT_KEY_ENV,
     AppPaths,
+    _apply_owner_only_permissions,
     resolve_paths,
 )
 from .errors import AppError
@@ -45,8 +48,6 @@ MIN_ENV_KEY_LENGTH = 16
 _ENV_KEY_SALT = b"cityu-tronclass-mcp-env-key-v1"
 PORTABLE_BUNDLE_HEADER = "CITYU-MCP-SESSION-V1"
 _LOCKS_GUARD = threading.Lock()
-_ACL_LOCK = threading.Lock()
-_ACL_APPLIED_DIRS: set[Path] = set()
 
 
 class _VaultLockEntry:
@@ -811,42 +812,12 @@ class SessionVault:
 
     @staticmethod
     def _restrict_path_permissions(path: Path) -> bool:
-        if sys.platform == "win32":
-            resolved = path.resolve()
-            # Apply inheritable owner-only ACL once per directory; child files inherit automatically.
-            dir_target = resolved if path.is_dir() else resolved.parent
-            with _ACL_LOCK:
-                if dir_target in _ACL_APPLIED_DIRS or (not path.is_dir() and resolved in _ACL_APPLIED_DIRS):
-                    return True
-            username = os.environ.get("USERNAME", "").strip()
-            if not username:
-                with contextlib.suppress(OSError):
-                    username = os.getlogin()
-            domain = os.environ.get("USERDOMAIN", "").strip()
-            principal = f"{domain}\\{username}" if (domain and username and "\\" not in username) else username
-            if not principal:
-                return False
-            target_str = str(dir_target)
-            perm = f"{principal}:(OI)(CI)(F)"
-            try:
-                completed = subprocess.run(
-                    ["icacls", target_str, "/inheritance:r", "/grant:r", perm],
-                    check=False,
-                    capture_output=True,
-                    timeout=10,
-                )
-            except (OSError, subprocess.SubprocessError):
-                return False
-            if completed.returncode != 0:
-                return False
-            with _ACL_LOCK:
-                _ACL_APPLIED_DIRS.add(dir_target)
-            return True
-        try:
-            os.chmod(path, 0o700 if path.is_dir() else 0o600)
-        except OSError:
-            return False
-        return True
+        return _apply_owner_only_permissions(
+            path,
+            applied_dirs=_ACL_APPLIED_DIRS,
+            lock=_ACL_LOCK,
+            subprocess_module=subprocess,
+        )
 
     def save(self, record: SessionRecord) -> None:
         with self._locked():
@@ -942,13 +913,40 @@ class SessionVault:
                 hint="請執行 `cityu-tronclass-mcp logout` 清除會話後重新登入。",
             )
 
-    def merge_and_save(self, merger: Callable[[SessionRecord | None], SessionRecord]) -> SessionRecord:
-        """Atomically load any existing record (ignoring corruption), transform, and save under lock."""
+    def merge_and_save(
+        self,
+        merger: Callable[[SessionRecord | None], SessionRecord],
+        *,
+        expected_logout_epoch: str | None = None,
+    ) -> SessionRecord:
+        """Atomically load an existing record, transform, and save under lock.
+
+        Only a genuinely absent session file is treated as an empty vault. Vault
+        key/permission/corruption errors must propagate so a broken session is
+        never silently overwritten.
+        """
         with self._locked():
+            if (
+                expected_logout_epoch is not None
+                and self.logout_epoch() != expected_logout_epoch
+            ):
+                raise AppError(
+                    "login_superseded",
+                    "登出後已忽略先前的登入結果，請重新登入。",
+                )
             try:
-                existing = self.load()
-            except Exception:
+                session_stat = self.paths.session_file.lstat()
+            except FileNotFoundError:
                 existing = None
+            except OSError as exc:
+                raise AppError(
+                    "vault_permissions_failed",
+                    f"無法檢查檔案：{self.paths.session_file.name}",
+                ) from exc
+            else:
+                if not stat.S_ISREG(session_stat.st_mode):
+                    self._validate_regular_file(self.paths.session_file, allow_missing=False)
+                existing = self.load()
             merged = merger(existing)
             self.save(merged)
             return merged
@@ -966,7 +964,11 @@ class SessionVault:
             return True
 
     def clear(self, *, clear_cache: bool = True) -> bool:
-        with self._locked():
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                _cross_process_lock(self.paths.data_dir / ".browser-profile.lock")
+            )
+            stack.enter_context(self._locked())
             self._cached_key = None
             self._cached_key_stamp = None
             self._cached_record = None

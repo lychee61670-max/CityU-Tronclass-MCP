@@ -49,9 +49,14 @@ def _extract_doc_attachments(raw_html: str, *, base_url: str = REGISTRY_FORMS_UR
     explicit_title_urls: set[str] = set()
     for link in soup.find_all("a", href=True):
         href = str(link["href"]).strip()
-        abs_url = urljoin(base_url, href)
-        parsed = urlparse(abs_url)
-        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_REGISTRY_HOSTS:
+        try:
+            abs_url = urljoin(base_url, href)
+            parsed = urlparse(abs_url)
+            host = (parsed.hostname or "").lower()
+            _ = parsed.port
+        except ValueError:
+            continue
+        if parsed.scheme != "https" or host not in ALLOWED_REGISTRY_HOSTS:
             continue
         ext = Path(parsed.path).suffix.lower()
         if ext not in DOC_EXTENSIONS:
@@ -93,10 +98,24 @@ def parse_registry_post(post: dict[str, Any], *, include_full_content: bool = Fa
     title_raw = _rendered_field(post, "title")
     excerpt_raw = _rendered_field(post, "excerpt")
     content_raw = _rendered_field(post, "content")
+    raw_id = post.get("id")
+    if isinstance(raw_id, bool) or raw_id is None:
+        post_id = 0
+    else:
+        try:
+            post_id = int(raw_id)
+        except (TypeError, ValueError, OverflowError):
+            post_id = 0
     link = str(post.get("link") or "").strip()
+    if link:
+        ensure_allowed_url(
+            link,
+            allowed_hosts=ALLOWED_REGISTRY_HOSTS,
+            error_code="disallowed_registry_host",
+        )
 
     item: dict[str, Any] = {
-        "id": int(post.get("id") or 0),
+        "id": post_id,
         "date": str(post.get("date") or ""),
         "modified": str(post.get("modified") or ""),
         "title": _strip_html(title_raw),
@@ -110,6 +129,17 @@ def parse_registry_post(post: dict[str, Any], *, include_full_content: bool = Fa
         lines = [" ".join(line.split()) for line in soup.stripped_strings]
         item["content_text"] = "\n".join(line for line in lines if line)
     return item
+
+
+def _resolve_registry_redirect(current: str, location: str) -> str:
+    try:
+        next_url = urljoin(current, location)
+        parsed = urlparse(next_url)
+        _ = parsed.hostname
+        _ = parsed.port
+    except ValueError as exc:
+        raise AppError("invalid_redirect", "教務處網站重導向位址格式無效。") from exc
+    return next_url
 
 
 def _get_verified_registry(
@@ -147,6 +177,14 @@ def _get_verified_registry(
                     circuit_breaker=breaker,
                 )
             except httpx.HTTPError as exc:
+                if (
+                    isinstance(exc, httpx.RemoteProtocolError)
+                    and "location header" in str(exc).lower()
+                ):
+                    raise AppError(
+                        "invalid_redirect",
+                        "教務處網站重導向位址格式無效。",
+                    ) from exc
                 raise AppError(
                     "registry_fetch_failed",
                     f"無法連線至澳門城市大學教務處網站：{type(exc).__name__}",
@@ -154,9 +192,13 @@ def _get_verified_registry(
 
             if 300 <= resp.status_code < 400:
                 loc = resp.headers.get("location", "")
+                loc = loc.strip() if isinstance(loc, str) else ""
                 if not loc:
-                    break
-                current = urljoin(current, loc)
+                    raise AppError(
+                        "missing_location",
+                        f"教務處網站重導向回應缺少 Location（HTTP {resp.status_code}）。",
+                    )
+                current = _resolve_registry_redirect(current, loc)
                 continue
             return resp
 

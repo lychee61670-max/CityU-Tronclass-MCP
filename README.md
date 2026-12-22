@@ -399,7 +399,7 @@ cityu-tronclass-mcp serve \
 1. 先在本機執行 `cityu-tronclass-mcp login-library` 完成 Primo VE 登入。
 2. `get_library_account(section="summary"|"loans"|"requests"|"fines"|"blocks"|"all", loan_type="active"|"history", offset=1, bulk=50)` 查詢借閱、預約、罰款與限制訊息；資料較多時可用 `offset` 與 `bulk` 翻頁。
 3. `preview_library_renewal(loan_id="...")` 或 `preview_library_renewal(renew_all=True)` 檢查可續借項目並取得 `confirmation_token`，**不會提交**。
-4. 使用者確認後，以相同參數加上令牌呼叫 `renew_library_loans(...)`。`renewed_count` 只計算圖書館實際回傳 `renewed="Y"` 的項目；部分失敗會反映在 `not_renewed_count`。
+4. 使用者確認後，以相同參數加上令牌呼叫 `renew_library_loans(...)`。`renewed_count` 只計算圖書館實際回核准續借的項目（包括 `renewed` 與 `renewStatus` 成功狀態）；部分失敗會反映在 `not_renewed_count`。
 
 ### 學籍、論文與服務申請
 
@@ -451,7 +451,7 @@ cityu-tronclass-mcp serve \
 
 | 命令 | 說明 |
 | :--- | :--- |
-| `cityu-tronclass-mcp timetable [--scope week\|semester] [--week N] [--merge-gap 15]` | 取得 URP 課表 JSON |
+| `cityu-tronclass-mcp timetable [--scope semester\|week] [--week N] [--merge-gap 0]` | 取得 URP 課表 JSON（預設整學期；匯出工具預設合併 15 分鐘） |
 | `cityu-tronclass-mcp export-timetable-ics --out cityu-timetable.ics [--overwrite]` | 匯出整學期 URP 課表 `.ics` |
 | `cityu-tronclass-mcp export-todos-ics --out cityu-todos.ics [--reminder 60] [--overwrite]` | 匯出 TronClass 未完成作業 DDL `.ics` |
 | `cityu-tronclass-mcp calendar list` | 列出官方校曆 PDF |
@@ -462,7 +462,7 @@ cityu-tronclass-mcp serve \
 | 命令 | 說明 |
 | :--- | :--- |
 | `cityu-tronclass-mcp files <course_id>` | 列出課程附件位置、`upload_id` 與 `allow_download` |
-| `cityu-tronclass-mcp read-file <upload_id> --course-id <course_id>` | CLI 專用文字提取（`.docx`／`.pptx` 需安裝 `cityu-tronclass-mcp[cli-docs]`）；仍受 `allow_download` 限制 |
+| `cityu-tronclass-mcp read-file <upload_id> --course-id <course_id>` | CLI 專用文字提取（`.docx`／`.pptx` 需先執行 `pip install python-docx python-pptx`，或在原始碼環境執行 `pip install -e ".[cli-docs]"`）；仍受 `allow_download` 限制 |
 | `cityu-tronclass-mcp attendance <course_id> [--no-records]` | 查看 TronClass 原生出席率與每節點名紀錄 |
 | `cityu-tronclass-mcp grades` | 匯總 URP 歷年成績、學分與 GPA |
 | `cityu-tronclass-mcp course-list` | 查看 URP 選課清單 |
@@ -537,7 +537,7 @@ cityu-tronclass-mcp serve \
 | **登入與憑據** | MCP 工具不接受或回傳密碼、Cookie 或 Session Token。會話 Cookie 以 Fernet 加密保存於 `session.enc`，金鑰優先存於 OS Keyring；沒有 OS Keyring 時會以明文 `.vault.key` 存在 `session.enc` 旁，建議改用 `CITYU_TRONCLASS_MCP_VAULT_KEY` 注入金鑰。`browser-profile` 內含 Microsoft SSO，僅依賴系統帳號權限保護，不在加密範圍內，共用電腦建議使用 `--ephemeral`。 |
 | **課件下載** | `list_course_files` 僅提供檔案位置與下載權限；`get_course_file_download_link` 簽發 120 秒有效、限用一次的下載連結（上限 25 MB），由 Agent 自行下載，不接觸學校 Cookie。 |
 | **本機寫入** | `.ics` 匯出僅能寫入 `~/Downloads` 或 `CITYU_TRONCLASS_MCP_EXPORT_DIR`；不修改其他本機檔案。 |
-| **限速與快取** | TronClass／URP 各預設 120 RPM，公開站點 30 RPM；連續 3 次 HTTP 429／403 會熔斷 60 秒；清單快取 30 秒、章節快取 10 分鐘。 |
+| **限速與快取** | TronClass／URP 各預設 120 RPM，公開站點 30 RPM；連續 3 次 HTTP 429（或記錄到的限流 403）會熔斷 60 秒；清單快取 30 秒、章節快取 10 分鐘。 |
 | **遠端 HTTP** | 預設僅限本機使用並啟用 Bearer Token 驗證；非本機部署需明確配置高熵 Token、TLS 或受信任的反向代理。 |
 
 ### 會話與金鑰

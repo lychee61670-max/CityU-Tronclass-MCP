@@ -71,7 +71,7 @@ def parse_semver(version: str) -> tuple[int, ...]:
 
 def _prerelease_identifier_key(token: str) -> tuple[int, int | str]:
     """Normalize numeric, recognized, and arbitrary SemVer prerelease identifiers."""
-    if token.isdigit():
+    if token.isascii() and token.isdigit():
         return (0, int(token))
     label_key = _PRERELEASE_LABEL_KEY.get(token.lower())
     if label_key is not None:
@@ -238,15 +238,21 @@ def check_latest_release(
     update_available = _semver_sort_key(latest_ver) > _semver_sort_key(current_version)
     default_release_url = f"https://github.com/{GITHUB_REPO}/releases"
     raw_release_url = str(data.get("html_url") or "").strip()
-    parsed_release_url = urlparse(raw_release_url)
-    if (
-        raw_release_url.startswith("https://github.com/")
-        and parsed_release_url.scheme == "https"
-        and (parsed_release_url.hostname or "").lower() == "github.com"
-    ):
-        release_url = raw_release_url
-    else:
-        release_url = default_release_url
+    release_url = default_release_url
+    if raw_release_url:
+        try:
+            parsed_release_url = urlparse(raw_release_url)
+            parsed_release_port = parsed_release_url.port
+        except ValueError:
+            pass
+        else:
+            if (
+                raw_release_url.startswith("https://github.com/")
+                and parsed_release_url.scheme == "https"
+                and (parsed_release_url.hostname or "").lower() == "github.com"
+                and parsed_release_port is None
+            ):
+                release_url = raw_release_url
     return {
         "ok": True,
         "checked_at": datetime.now(UTC).isoformat(),

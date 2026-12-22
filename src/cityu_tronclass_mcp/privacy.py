@@ -214,9 +214,17 @@ _SENSITIVE_KEY_SUFFIXES = (
     "cell_phone",
     "cellphone",
     "telephone",
-    "extension",
     "office_extension",
     "contact_extension",
+    "phone_extension",
+    "tel_extension",
+    "telephone_extension",
+    "work_extension",
+    "business_extension",
+    "company_extension",
+    "direct_extension",
+    "internal_extension",
+    "home_extension",
     "office_ext",
     "contact_ext",
     "fax",
@@ -388,7 +396,7 @@ _HTML_TAG_NAME_PATTERN = (
     + r")"
 )
 _HTML_ATTR_NAME = r"[A-Za-z_:][\w:.-]*"
-_HTML_ATTR_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)"""
+_HTML_ATTR_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"'<>`]+)"""
 _HTML_ATTR_WITH_VALUE = rf"{_HTML_ATTR_NAME}\s*=\s*{_HTML_ATTR_VALUE}"
 # Real HTML boolean attributes remain valid on any tag, but arbitrary bare
 # words (for example `<i and j>` or `<em and b>`) must not be eaten as tags.
@@ -444,9 +452,18 @@ _STRICT_HTML_ATTR_PATTERN = (
     + r"|(?:data|aria)-[A-Za-z0-9_.:-]+(?=[\s/>])"
     + r")"
 )
+_HTML_DOCTYPE_PATTERN = (
+    r"<!DOCTYPE"
+    r"""(?:\s+(?:"[^"]*"|'[^']*'|\[(?:[^\[\]"']|"[^"]*"|'[^']*')*\]|[^\s<>"'[\]]+))*"""
+    r"\s*>"
+)
+_HTML_XML_ATTR_TOKEN = r"""(?:[^\s<>"'?]|"[^"]*"|'[^']*'|\?(?!>))+"""
+_HTML_XML_DECLARATION_PATTERN = rf"""<\?xml(?:\s+{_HTML_XML_ATTR_TOKEN})*\s*\?>"""
 HTML_TAG_RE = re.compile(
     rf"</{_HTML_TAG_NAME_PATTERN}\s*>"
-    rf"|<{_HTML_TAG_NAME_PATTERN}(?:\s+{_STRICT_HTML_ATTR_PATTERN})*\s*/?>",
+    rf"|<{_HTML_TAG_NAME_PATTERN}(?:\s+{_STRICT_HTML_ATTR_PATTERN})*\s*/?>"
+    rf"|{_HTML_DOCTYPE_PATTERN}"
+    rf"|{_HTML_XML_DECLARATION_PATTERN}",
     re.IGNORECASE,
 )
 _CPP_STD_TEMPLATE_RE = re.compile(
@@ -613,7 +630,13 @@ def html_to_plain_text(value: str, *, max_chars: int = 8000) -> str:
         for match in HTML_TAG_RE.finditer(text):
             between = text[cursor : match.start()]
             protected.append(between.replace("<", "&lt;").replace(">", "&gt;"))
-            protected.append(match.group(0))
+            tag_text = match.group(0)
+            if tag_text.startswith(("<!", "<?")):
+                # Declarations/PIs are markup metadata, not visible text, and
+                # omitting them avoids feeding an XML declaration to the HTML parser.
+                protected.append(" ")
+            else:
+                protected.append(tag_text)
             cursor = match.end()
         tail = text[cursor:].replace("<", "&lt;").replace(">", "&gt;")
         prepared = "".join(protected) + tail

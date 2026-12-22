@@ -12,22 +12,28 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-from . import urp_rooms as _urp_rooms
 from .config import URP_HOST
 from .errors import AppError
 from .http_client import is_login_redirect_url
 from .privacy import strip_hidden_html
 from .urp_base import UrpBaseClient
 from .urp_rooms import (
+    BOOKING_ERROR_TEXT_KEYS,
+    BOOKING_EXPLICIT_ERROR_KEYS,
+    BOOKING_NEUTRAL_TEXT_STRINGS,
     WEEKDAY_LABELS,
     RoomBookingConfig,
     RoomCampus,
+    align_intervals_to_booking_grid,
     build_room_availability,
     build_room_booking_payload,
     build_venue_string,
+    current_bookable_cutoff,
     extract_booking_error_message,
     extract_booking_html_error_message,
     format_minutes,
+    is_booking_neutral_text,
+    normalize_booking_key,
     normalize_purpose,
     normalize_room_identifier,
     parse_booking_date,
@@ -45,6 +51,7 @@ from .urp_workflows import (
     WORKFLOW_LIST_URL,
     WORKFLOW_MY_URL,
     WORKFLOW_NEW_URL,
+    has_visible_workflow_history_link,
     looks_like_workflow_list_page,
     parse_my_workflow_applications,
 )
@@ -85,17 +92,62 @@ def _has_new_confirmed_application(
     numeric_before = [
         int(number)
         for number in before.values()
-        if str(number).strip().isdigit()
+        if _is_ascii_digits(str(number).strip())
     ]
     max_before = max(numeric_before) if numeric_before else None
     for row_key in set(after) - set(before):
         number = str(after.get(row_key) or "").strip()
-        if not number.isdigit():
+        if not _is_ascii_digits(number):
             continue
         if max_before is not None and int(number) <= max_before:
             continue
         return True
     return False
+
+
+_BOOKING_TRUE_STRINGS = frozenset(
+    {"true", "1", "yes", "y", "ok", "success", "submitted", "succeed", "succeeded"}
+)
+_BOOKING_FALSE_STRINGS = frozenset(
+    {
+        "false",
+        "0",
+        "no",
+        "n",
+        "error",
+        "errors",
+        "failed",
+        "fail",
+        "failure",
+        "failures",
+        "rejected",
+        "reject",
+        "denied",
+        "ko",
+        "nok",
+        "ng",
+        "err",
+        "not ok",
+        "notok",
+        "not-ok",
+        "not_ok",
+        "canceled",
+        "cancelled",
+        "abort",
+        "aborted",
+        "unauthorized",
+        "forbidden",
+    }
+)
+_BOOKING_NONNUMERIC_TRUE_STRINGS = _BOOKING_TRUE_STRINGS - {"1"}
+_BOOKING_NEUTRAL_TEXT_STRINGS = BOOKING_NEUTRAL_TEXT_STRINGS
+_BOOKING_FLAG_KEYS = frozenset({"ok", "success", "issuccess", "result", "status"})
+_BOOKING_CODE_KINDS = {
+    "code": "code",
+    "errcode": "error_code",
+    "errorcode": "error_code",
+    "statuscode": "status_code",
+}
 
 
 def _booking_flag(value: Any) -> bool | None:
@@ -109,57 +161,25 @@ def _booking_flag(value: Any) -> bool | None:
             return True
         return None
     if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in {"true", "1", "yes", "y", "ok", "success", "submitted"}:
+        lowered = _booking_normalize_text(value)
+        if lowered in _BOOKING_TRUE_STRINGS:
             return True
-        if lowered in {"false", "0", "no", "n", "error", "failed", "fail", "rejected", "denied"}:
+        if lowered in _BOOKING_FALSE_STRINGS:
             return False
     return None
 
 
-_BOOKING_TRUE_STRINGS = frozenset({"true", "1", "yes", "y", "ok", "success", "submitted"})
-_BOOKING_FALSE_STRINGS = frozenset(
-    {"false", "0", "no", "n", "error", "failed", "fail", "rejected", "denied"}
-)
-_BOOKING_NONNUMERIC_TRUE_STRINGS = frozenset(
-    {"true", "yes", "y", "ok", "success", "submitted", "succeed", "succeeded"}
-)
-_BOOKING_NEUTRAL_TEXT_STRINGS = frozenset(
-    {
-        "0",
-        "0000",
-        "false",
-        "none",
-        "null",
-        "ok",
-        "okay",
-        "succeed",
-        "succeeded",
-        "success",
-        "successful",
-        "successfully",
-        "no error",
-        "no errors",
-        "no_error",
-        "no_errors",
-        "no-error",
-        "no-errors",
-        "error-free",
-        "error free",
-    }
-)
-
-
 def _booking_normalize_text(value: str) -> str:
-    return " ".join(value.strip().lower().split())
+    return " ".join(value.strip().casefold().split())
 
 
 def _booking_is_neutral_text(value: str) -> bool:
     """Return True for empty or neutral/success wording (case/space normalized)."""
-    normalized = _booking_normalize_text(value)
-    if not normalized:
-        return True
-    return normalized.rstrip(".!。！") in _BOOKING_NEUTRAL_TEXT_STRINGS
+    return is_booking_neutral_text(value)
+
+
+def _is_ascii_digits(value: str) -> bool:
+    return value.isascii() and value.isdigit()
 
 
 def _is_numeric_text(value: str) -> bool:
@@ -172,8 +192,8 @@ def _is_numeric_text(value: str) -> bool:
         return False
     whole, dot, fractional = cleaned.partition(".")
     if dot:
-        return whole.isdigit() and fractional.isdigit()
-    return whole.isdigit()
+        return _is_ascii_digits(whole) and _is_ascii_digits(fractional)
+    return _is_ascii_digits(whole)
 
 
 def _booking_is_numeric_scalar(value: Any) -> bool:
@@ -187,28 +207,41 @@ def _booking_is_numeric_scalar(value: Any) -> bool:
 
 def _booking_response_flag(key: str, value: Any) -> tuple[bool | None, bool]:
     """Interpret response flags and mark ambiguous numeric result/status values."""
-    if key in {"result", "Result", "status", "Status"}:
-        if isinstance(value, bool):
-            return value, False
-        if isinstance(value, (int, float)):
+    status_like = normalize_booking_key(key) in {"result", "status"}
+    if value is None:
+        return None, False
+    if isinstance(value, bool):
+        return value, False
+    if isinstance(value, (int, float)):
+        if status_like:
             return None, True
-        if isinstance(value, str):
-            cleaned = value.strip()
-            lowered = cleaned.lower()
+        if value == 0:
+            return False, False
+        if value == 1:
+            return True, False
+        return None, True
+    if isinstance(value, str):
+        cleaned = _booking_normalize_text(value)
+        if not cleaned:
+            return None, False
+        if status_like:
             if _is_numeric_text(cleaned):
                 return None, True
-            if lowered in _BOOKING_NONNUMERIC_TRUE_STRINGS:
+            if cleaned in _BOOKING_NONNUMERIC_TRUE_STRINGS:
                 return True, False
-            if lowered in _BOOKING_FALSE_STRINGS:
+            if cleaned in _BOOKING_FALSE_STRINGS:
                 return False, False
-            if not cleaned:
-                return None, False
-            # Unrecognized non-empty status/result strings (e.g. "conflict")
-            # must not be ignored: force /workflow/my verification instead of
-            # letting another success field or code=200 skip the check.
+            # Numeric and unrecognized non-empty status/result strings
+            # (e.g. "1", "conflict") must force /workflow/my verification.
             return None, True
-        return (None, True) if value is not None else (None, False)
-    return _booking_flag(value), False
+        if cleaned in _BOOKING_TRUE_STRINGS:
+            return True, False
+        if cleaned in _BOOKING_FALSE_STRINGS:
+            return False, False
+        # Any non-empty unknown value (including unknown numeric strings)
+        # must not let another success field or code=200 skip /workflow/my.
+        return None, True
+    return None, True
 
 
 def _booking_numeric_code(value: Any) -> int | None:
@@ -312,7 +345,40 @@ def _booking_error_field_present(value: Any) -> bool:
     return bool(value)
 
 
-_BOOKING_ERROR_MESSAGE_ALIASES = ("error_message", "errmsg", "errMsg")
+def _booking_error_field_has_real_error(value: Any) -> bool:
+    """Return True only when an error container carries non-neutral error content."""
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return not _booking_is_neutral_text(value)
+    if isinstance(value, (list, tuple, set)):
+        return any(_booking_error_field_has_real_error(item) for item in value)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            normalized_key = normalize_booking_key(key)
+            if normalized_key in _BOOKING_CODE_KINDS:
+                result, _ambiguous = _booking_code_result(
+                    _BOOKING_CODE_KINDS[normalized_key],
+                    item,
+                )
+                if result is False:
+                    return True
+                if result is True or item is None or item == 0:
+                    continue
+                return True
+            if normalized_key in _BOOKING_FLAG_KEYS:
+                flag, ambiguous = _booking_response_flag(normalized_key, item)
+                if flag is False or ambiguous:
+                    return True
+                continue
+            if _booking_error_field_has_real_error(item):
+                return True
+        return False
+    return bool(value)
 
 
 def _extract_booking_error_text(
@@ -321,7 +387,7 @@ def _extract_booking_error_text(
     *,
     redact_values: Any = (),
 ) -> str:
-    """Extract a JSON error message, including aliases handled locally."""
+    """Extract a JSON error message, scanning every normalized error alias."""
     message = extract_booking_error_message(
         response_text,
         fields,
@@ -335,12 +401,13 @@ def _extract_booking_error_text(
         return ""
     if not isinstance(payload, dict):
         return ""
-    for key in _BOOKING_ERROR_MESSAGE_ALIASES:
-        value = payload.get(key)
+    for key, value in payload.items():
+        if normalize_booking_key(key) not in BOOKING_ERROR_TEXT_KEYS:
+            continue
         if not _booking_error_field_present(value):
             continue
         extracted = extract_booking_error_message(
-            json.dumps({"message": value}, ensure_ascii=False),
+            json.dumps({key: value}, ensure_ascii=False),
             fields,
             redact_values=redact_values,
         )
@@ -352,8 +419,20 @@ def _extract_booking_error_text(
 def _is_room_login_redirect(url: str) -> bool:
     if is_login_redirect_url(url):
         return True
-    path = (urlparse(url).path or "").lower()
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port
+        path = (parsed.path or "").lower()
+    except ValueError:
+        return False
     return "/login" in path or "/signin" in path
+
+
+def _current_macau_now() -> datetime:
+    """Use the public URP services clock entry so tests and callers share one knob."""
+    from . import urp_services
+
+    return urp_services.macau_now()
 
 
 class UrpRoomBookingMixin(UrpBaseClient):
@@ -393,7 +472,13 @@ class UrpRoomBookingMixin(UrpBaseClient):
             location = resp.headers.get("location", "")
             if not location:
                 raise AppError("urp_fetch_failed", f"讀取研討室時刻表失敗（HTTP {resp.status_code}）。")
-            next_url = urljoin(page_url, location)
+            try:
+                next_url = urljoin(page_url, location)
+            except ValueError as exc:
+                raise AppError(
+                    "urp_fetch_failed",
+                    "讀取研討室時刻表失敗（重導向網址格式異常）。",
+                ) from exc
             if _is_room_login_redirect(next_url):
                 raise AppError(
                     "needs_browser_sso",
@@ -458,13 +543,16 @@ class UrpRoomBookingMixin(UrpBaseClient):
                         verify_client,
                         campus_key=campus_key,
                     )
-            resp = self._follow_urp_url(client, WORKFLOW_MY_URL)
+            resp = self._follow_ican_url(client, WORKFLOW_MY_URL)
             if resp.status_code != 200 or self._looks_like_login_response(resp):
                 return None
             if not looks_like_workflow_list_page(resp.text):
                 return None
+            applications = parse_my_workflow_applications(resp.text)
+            if not applications and has_visible_workflow_history_link(resp.text):
+                return None
             return self._application_snapshot(
-                parse_my_workflow_applications(resp.text),
+                applications,
                 campus_key=campus_key,
             )
         except Exception:
@@ -480,7 +568,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
         """List campuses' seminar rooms, busy/free slots, and availability for a requested slot."""
         campus_info = resolve_room_campus(campus)
         day = parse_booking_date(date)
-        now_dt = _urp_rooms.macau_now()
+        now_dt = _current_macau_now()
 
         start_raw = str(start_time or "").strip()
         end_raw = str(end_time or "").strip()
@@ -545,7 +633,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
 
             parsed_rooms = self._fetch_room_timetable(client, day)
 
-        current_minutes = now_dt.hour * 60 + now_dt.minute if day == now_dt.date() else None
+        current_cutoff = current_bookable_cutoff(now_dt) if day == now_dt.date() else None
         slot_valid_for_rules = True
         slot_message = ""
         requested_slot_info: dict[str, Any] | None = None
@@ -554,7 +642,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
             if requested_start % 10 != 0 or requested_end % 10 != 0:
                 slot_valid_for_rules = False
                 slot_message = "所選時間必須以 10 分鐘為步長（例如 10:00、10:10）。"
-            elif current_minutes is not None and requested_start < ((current_minutes + 9) // 10) * 10:
+            elif current_cutoff is not None and requested_start < current_cutoff:
                 slot_valid_for_rules = False
                 slot_message = "所選時段已過去，請選擇目前時間之後的 10 分鐘步長時段。"
             elif not any(
@@ -587,7 +675,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
             parsed_rooms,
             requested_start=requested_start if slot_valid_for_rules else None,
             requested_end=requested_end if slot_valid_for_rules else None,
-            current_minutes=current_minutes,
+            current_minutes=current_cutoff,
         )
         base_result.update(availability)
         if requested_slot_info is not None:
@@ -666,21 +754,21 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 "invalid_time_range",
                 "研討室預約時間必須以 10 分鐘為步長（例如 10:00、10:10）。",
             )
-        now_dt = _urp_rooms.macau_now()
+        now_dt = _current_macau_now()
+        is_today = day == now_dt.date()
+        current_cutoff = current_bookable_cutoff(now_dt) if is_today else None
         if day < now_dt.date():
             raise AppError(
                 "date_not_bookable",
                 "無法預約已過去的日期。",
                 hint="請選擇澳門時間今天或之後的可預約日期。",
             )
-        if day == now_dt.date():
-            now_minutes = now_dt.hour * 60 + now_dt.minute
-            if start_minutes < ((now_minutes + 9) // 10) * 10:
-                raise AppError(
-                    "past_time_slot",
-                    "無法預約當日已經過去的時段。",
-                    hint="請選擇目前澳門時間之後的可預約時段。",
-                )
+        if is_today and current_cutoff is not None and start_minutes < current_cutoff:
+            raise AppError(
+                "past_time_slot",
+                "無法預約當日已經過去的時段。",
+                hint="請選擇目前澳門時間之後的可預約時段。",
+            )
         purpose_value = normalize_purpose(purpose)
         normalized_room_id = normalize_room_identifier(room_id)
         if not normalized_room_id:
@@ -734,19 +822,16 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     hint="請先呼叫 get_seminar_room_availability 查詢可用房間與空閒時段。",
                 )
             effective_open_windows = open_windows
-            if day == now_dt.date() and (now_dt.hour or now_dt.minute):
-                cutoff = min(
-                    1440,
-                    ((now_dt.hour * 60 + now_dt.minute + 9) // 10) * 10,
+            if is_today and current_cutoff is not None and current_cutoff > 0:
+                effective_open_windows = subtract_intervals(
+                    open_windows,
+                    [(0, current_cutoff)],
                 )
-                if cutoff > 0:
-                    effective_open_windows = subtract_intervals(
-                        open_windows,
-                        [(0, cutoff)],
-                    )
-            free_intervals = subtract_intervals(
-                effective_open_windows,
-                list(matched_room.get("busy_intervals") or []),
+            free_intervals = align_intervals_to_booking_grid(
+                subtract_intervals(
+                    effective_open_windows,
+                    list(matched_room.get("busy_intervals") or []),
+                )
             )
             if not any(
                 start <= start_minutes and end_minutes <= end
@@ -789,7 +874,13 @@ class UrpRoomBookingMixin(UrpBaseClient):
                         "urp_fetch_failed",
                         f"確認研討室即時可用狀態失敗（HTTP {avail_resp.status_code}）。",
                     )
-                next_url = urljoin(ROOM_AVAILABLE_URL, location)
+                try:
+                    next_url = urljoin(ROOM_AVAILABLE_URL, location)
+                except ValueError as exc:
+                    raise AppError(
+                        "urp_fetch_failed",
+                        "確認研討室即時可用狀態失敗（重導向網址格式異常）。",
+                    ) from exc
                 if _is_room_login_redirect(next_url):
                     raise AppError(
                         "needs_browser_sso",
@@ -849,11 +940,11 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 api_room_name,
             )
 
-            list_resp = self._follow_urp_url(client, WORKFLOW_LIST_URL)
+            list_resp = self._follow_ican_url(client, WORKFLOW_LIST_URL)
             templates = parse_workflow_room_templates(list_resp.text)
             template_id = templates.get(campus_info.key) or campus_info.template_id
             form_url = f"{WORKFLOW_NEW_URL}?templateId={template_id}"
-            form_resp = self._follow_urp_url(client, form_url)
+            form_resp = self._follow_ican_url(client, form_url)
             form_info = parse_room_workflow_form(form_resp.text)
             if str(form_info.get("metadata_id") or "") != str(template_id):
                 raise AppError(
@@ -936,13 +1027,25 @@ class UrpRoomBookingMixin(UrpBaseClient):
         )
         if 300 <= status < 400:
             location = post_resp.headers.get("location", "")
-            next_url = urljoin(WORKFLOW_NEW_URL, location) if location else ""
-            parsed_next = urlparse(next_url)
             if not location:
                 raise AppError("urp_booking_failed", f"URP 回傳未預期的重導向（HTTP {status}）。")
+            try:
+                next_url = urljoin(WORKFLOW_NEW_URL, location)
+                parsed_next = urlparse(next_url)
+                _ = parsed_next.port
+                next_host = (parsed_next.hostname or "").lower()
+            except ValueError as exc:
+                raise AppError(
+                    "booking_result_unknown",
+                    f"URP 回傳的重新導向網址格式異常（HTTP {status}），無法確認預約申請是否已建立。",
+                    hint=(
+                        "切勿自動重試；請先呼叫 list_my_service_applications "
+                        "或到 URP「我發起的申請」檢查是否已產生新單號。"
+                    ),
+                ) from exc
             next_path = (parsed_next.path or "").lower()
             if (
-                (parsed_next.hostname or "").lower() != URP_HOST
+                next_host != URP_HOST
                 or is_login_redirect_url(next_url)
                 or "/login" in next_path
                 or "/signin" in next_path
@@ -1009,68 +1112,37 @@ class UrpRoomBookingMixin(UrpBaseClient):
             if json_valid and isinstance(parsed_body, dict):
                 flag_values: list[bool] = []
                 has_ambiguous_flag = False
-                for key in (
-                    "ok",
-                    "Ok",
-                    "OK",
-                    "success",
-                    "Success",
-                    "isSuccess",
-                    "IsSuccess",
-                    "result",
-                    "Result",
-                    "status",
-                    "Status",
-                ):
-                    if key not in parsed_body:
-                        continue
-                    flag, ambiguous = _booking_response_flag(key, parsed_body.get(key))
-                    if ambiguous:
-                        has_ambiguous_flag = True
-                    elif flag is not None:
-                        flag_values.append(flag)
-
                 code_failure = False
                 code_success = False
                 code_ambiguous = False
-                for key, kind in (
-                    ("code", "code"),
-                    ("Code", "code"),
-                    ("errorCode", "error_code"),
-                    ("ErrorCode", "error_code"),
-                    ("error_code", "error_code"),
-                    ("errcode", "error_code"),
-                    ("errCode", "error_code"),
-                    ("ErrCode", "error_code"),
-                    ("err_code", "error_code"),
-                    ("statusCode", "status_code"),
-                    ("StatusCode", "status_code"),
-                    ("status_code", "status_code"),
-                ):
-                    if key not in parsed_body:
-                        continue
-                    result, ambiguous = _booking_code_result(kind, parsed_body.get(key))
-                    if result is False:
-                        code_failure = True
-                    elif result is True:
-                        code_success = True
-                    elif ambiguous:
-                        code_ambiguous = True
-
-                error_present = any(
-                    _booking_error_field_present(parsed_body.get(key))
-                    for key in (
-                        "error",
-                        "Error",
-                        "errors",
-                        "Errors",
-                        "errorMessage",
-                        "ErrorMessage",
-                        "error_message",
-                        "errmsg",
-                        "errMsg",
-                    )
-                )
+                error_present = False
+                for raw_key, raw_value in parsed_body.items():
+                    normalized_key = normalize_booking_key(raw_key)
+                    if normalized_key in _BOOKING_FLAG_KEYS:
+                        flag, ambiguous = _booking_response_flag(
+                            normalized_key,
+                            raw_value,
+                        )
+                        if ambiguous:
+                            has_ambiguous_flag = True
+                        elif flag is not None:
+                            flag_values.append(flag)
+                    elif normalized_key in _BOOKING_CODE_KINDS:
+                        result, ambiguous = _booking_code_result(
+                            _BOOKING_CODE_KINDS[normalized_key],
+                            raw_value,
+                        )
+                        if result is False:
+                            code_failure = True
+                        elif result is True:
+                            code_success = True
+                        elif ambiguous:
+                            code_ambiguous = True
+                    elif (
+                        normalized_key in BOOKING_EXPLICIT_ERROR_KEYS
+                        and _booking_error_field_has_real_error(raw_value)
+                    ):
+                        error_present = True
                 if (
                     any(flag is False for flag in flag_values)
                     or error_present
