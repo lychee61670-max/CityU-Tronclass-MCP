@@ -528,8 +528,16 @@ def _make_setup_server(
     csrf_tokens = csrf_store or CsrfTokenStore()
     effective_setup_token = setup_token.strip() or secrets.token_urlsafe(24)
 
-    def _save_preserving_library(record: Any) -> None:
-        save_preserving_library(session_vault, record)
+    def _save_preserving_library(
+        record: Any,
+        *,
+        expected_logout_epoch: str | None = None,
+    ) -> Any:
+        return save_preserving_library(
+            session_vault,
+            record,
+            expected_logout_epoch=expected_logout_epoch,
+        )
 
     def _setup_token_ok(provided: str) -> bool:
         if not provided:
@@ -576,9 +584,11 @@ def _make_setup_server(
 
     def _commit_login(
         epoch: tuple[int, str],
-        record: Any,
+        record: Any = None,
         merger: Any | None = None,
-    ) -> None:
+        *,
+        expected_logout_epoch: str | None = None,
+    ) -> Any:
         with state_lock:
             locked = getattr(session_vault, "_locked", None)
             lock_context = locked() if callable(locked) else contextlib.nullcontext()
@@ -593,40 +603,18 @@ def _make_setup_server(
                     )
                 if merger is not None:
                     if hasattr(session_vault, "merge_and_save"):
-                        session_vault.merge_and_save(merger)
-                    else:
-                        _save_preserving_library(merger(None))
-                else:
-                    _save_preserving_library(record)
-
-    class _StagedLibraryVault:
-        """Capture library login writes so logout can cancel them before commit."""
-
-        def __init__(self, real_vault: Any) -> None:
-            self._real = real_vault
-            self.paths = getattr(real_vault, "paths", None)
-            self.merger: Any | None = None
-
-        def _load_existing(self) -> Any:
-            if not hasattr(self._real, "load"):
-                return None
-            try:
-                return self._real.load()
-            except Exception:
-                return None
-
-        def merge_and_save(self, merger: Any) -> Any:
-            self.merger = merger
-            return merger(self._load_existing())
-
-        def load(self) -> Any:
-            return self._load_existing()
-
-        def save(self, record: Any) -> None:
-            return None
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(self._real, name)
+                        return session_vault.merge_and_save(
+                            merger,
+                            expected_logout_epoch=expected_logout_epoch,
+                        )
+                    return _save_preserving_library(
+                        merger(None),
+                        expected_logout_epoch=expected_logout_epoch,
+                    )
+                return _save_preserving_library(
+                    record,
+                    expected_logout_epoch=expected_logout_epoch,
+                )
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 15
@@ -782,13 +770,24 @@ def _make_setup_server(
                     ephemeral = is_ephemeral_env()
                     vault_paths = getattr(session_vault, "paths", None)
                     maybe_warn_profile_risk(ephemeral=ephemeral, paths=vault_paths)
-                    staged = _StagedLibraryVault(session_vault)
-                    record = login_library_via_browser(
+
+                    def _commit_library_login(
+                        merger: Any,
+                        *,
+                        expected_logout_epoch: str | None = None,
+                    ) -> Any:
+                        return _commit_login(
+                            epoch,
+                            merger=merger,
+                            expected_logout_epoch=expected_logout_epoch,
+                        )
+
+                    login_library_via_browser(
                         ephemeral=ephemeral,
                         paths=vault_paths,
-                        vault=staged,  # type: ignore[arg-type]
+                        vault=session_vault,
+                        commit=_commit_library_login,
                     )
-                    _commit_login(epoch, record, merger=staged.merger)
                     self._send_json({"ok": True, "status": _safe_status()})
                     return
                 if self.path == "/api/login":
