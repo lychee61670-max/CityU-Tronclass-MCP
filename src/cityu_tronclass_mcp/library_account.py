@@ -1665,6 +1665,15 @@ def _safe_url_host(url: Any, *, base_url: str = "") -> str:
         return ""
 
 
+def _renew_result_unknown_error(message: str) -> AppError:
+    """Build the error for a non-idempotent renewal whose outcome is unknown."""
+    return AppError(
+        "library_renew_result_unknown",
+        message,
+        hint="請先重新查詢目前借閱清單確認狀態，勿立即重複續借。",
+    )
+
+
 class LibraryAccountClient:
     """Read/renew client for the authenticated Primo VE personal account."""
 
@@ -1789,6 +1798,11 @@ class LibraryAccountClient:
                 hint="請執行 `cityu-tronclass-mcp login-library` 重新登入 Primo VE。",
             )
         if resp.status_code >= 400:
+            if method == "POST" and resp.status_code in (502, 504):
+                raise _renew_result_unknown_error(
+                    f"圖書館續借服務暫時無法確認結果（HTTP {resp.status_code}），"
+                    "本次續借可能已處理。"
+                )
             raise AppError(
                 "library_fetch_failed",
                 f"圖書館系統回傳 HTTP {resp.status_code}。",
@@ -1796,8 +1810,16 @@ class LibraryAccountClient:
         try:
             payload = resp.json()
         except ValueError as exc:
+            if method == "POST":
+                raise _renew_result_unknown_error(
+                    "圖書館續借回應不是有效 JSON，無法確認續借是否成功。"
+                ) from exc
             raise AppError("invalid_json", "圖書館系統回傳非 JSON 資料。") from exc
         if not isinstance(payload, dict):
+            if method == "POST":
+                raise _renew_result_unknown_error(
+                    "圖書館續借回應格式異常，無法確認續借是否成功。"
+                )
             raise AppError(
                 "unexpected_upstream_schema",
                 "圖書館系統回傳格式異常（最外層不是 JSON 物件）。",
@@ -1816,6 +1838,10 @@ class LibraryAccountClient:
             )
         found_data, data = _lookup_ci(payload, "data")
         if not found_data or not isinstance(data, dict):
+            if method == "POST":
+                raise _renew_result_unknown_error(
+                    "圖書館續借回應缺少有效資料，無法確認續借是否成功。"
+                )
             raise AppError(
                 "unexpected_upstream_schema",
                 "圖書館系統回傳格式異常（缺少 data 物件）。",
