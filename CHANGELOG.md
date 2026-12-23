@@ -4,6 +4,12 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.9.5] - 2026-12-23
+
+### Issue #18 fixes (RC-1 & RC-2)
+- **Setup web library login**: Removed the stale `_StagedLibraryVault` proxy that rejected the `expected_logout_epoch` keyword and made `POST /api/login-library` fail with HTTP 500 after browser verification. `login_library_via_browser` now accepts a single optional commit callback, releases `.browser-profile.lock` before committing, and the setup page routes the final atomic merge through `_commit_login` with logout-epoch protection preserved. Added cross-layer regressions for successful login, concurrent logout (`login_superseded`), and corrupted-vault safety.
+- **Library renewal POST tri-state**: When a non-idempotent renewal `POST` receives gateway 502/504 or an unconfirmable 2xx response (non-JSON, non-object, or missing/invalid `data` after existing Primo error classification), it now returns `library_renew_result_unknown` with an explicit anti-retry hint instead of an ordinary read error. GET responses, 503/4xx/3xx/401/403 handling, and Primo parsers are unchanged. Added regression tests for `renew_loans` and `renew_all_loans`.
+
 ## [0.9.4.5] - 2026-12-22
 
 ### Full audit hardening (Issue #16 + Issue #12 residuals)

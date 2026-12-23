@@ -737,8 +737,29 @@ def test_p2_04_setup_web_passes_vault_paths_to_browser_login(
 
     def fake_login_library_via_browser(**kwargs: Any) -> SessionRecord:
         captured["library_paths"] = kwargs.get("paths")
-        captured["library_vault_paths"] = getattr(kwargs.get("vault"), "paths", None)
-        return _record()
+        library_vault = kwargs.get("vault")
+        captured["library_vault"] = library_vault
+        captured["library_vault_paths"] = getattr(library_vault, "paths", None)
+        commit = kwargs.get("commit")
+        captured["library_commit"] = commit
+        assert callable(commit)
+
+        def merger(_existing: Any) -> SessionRecord:
+            return SessionRecord(
+                cookies=[
+                    StoredCookie(
+                        name="JSESSIONID",
+                        value="library-committed-cookie",
+                        domain=config.PRIMO_HOST,
+                    )
+                ],
+                auth_method="browser_sso",
+            )
+
+        return commit(
+            merger,
+            expected_logout_epoch=vault.logout_epoch(),
+        )
 
     monkeypatch.setattr(setup_web, "login_via_browser", fake_login_via_browser)
     monkeypatch.setattr(setup_web, "login_library_via_browser", fake_login_library_via_browser)
@@ -746,6 +767,7 @@ def test_p2_04_setup_web_passes_vault_paths_to_browser_login(
     try:
         _status, auth_payload = _session_auth(opener, base, srv.setup_token)
         csrf = auth_payload["csrf_token"]
+        payloads: dict[str, dict[str, Any]] = {}
         for endpoint in ("/api/login-browser", "/api/login-library"):
             status, _headers, raw = _request(
                 opener,
@@ -759,9 +781,21 @@ def test_p2_04_setup_web_passes_vault_paths_to_browser_login(
                 },
             )
             assert status == 200, raw
+            payloads[endpoint] = json.loads(raw.decode("utf-8"))
         assert captured["browser_paths"] == custom_paths
         assert captured["library_paths"] == custom_paths
+        assert captured["library_vault"] is vault
         assert captured["library_vault_paths"] == custom_paths
+        assert callable(captured["library_commit"])
+        assert payloads["/api/login-library"]["status"]["library_session"] is True
+        reloaded = vault.load()
+        assert reloaded is not None
+        assert any(
+            cookie.name == "JSESSIONID"
+            and cookie.value == "library-committed-cookie"
+            and cookie.domain.lstrip(".").lower() == config.PRIMO_HOST
+            for cookie in reloaded.cookies
+        )
     finally:
         _stop_setup_server(srv, thread)
 

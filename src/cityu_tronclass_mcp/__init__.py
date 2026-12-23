@@ -1,3 +1,3 @@
 """CityU-Tronclass-MCP package."""
 
-__version__ = "0.9.4.5"
+__version__ = "0.9.5"

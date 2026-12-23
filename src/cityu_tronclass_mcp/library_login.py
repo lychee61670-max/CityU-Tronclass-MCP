@@ -9,6 +9,8 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
+from typing import Protocol
 from urllib.parse import urlparse
 
 import httpx
@@ -885,6 +887,17 @@ def _select_library_page_ws(pages: list[dict[str, object]]) -> tuple[str, bool]:
     return primo_account_ws or primo_any_ws or fallback_ws, on_primo_page
 
 
+class LibraryLoginCommit(Protocol):
+    """Commit a verified library login merger under the caller's locking rules."""
+
+    def __call__(
+        self,
+        merger: Callable[[SessionRecord | None], SessionRecord],
+        *,
+        expected_logout_epoch: str,
+    ) -> SessionRecord: ...
+
+
 def login_library_via_browser(
     *,
     timeout_seconds: int = 240,
@@ -892,8 +905,14 @@ def login_library_via_browser(
     ephemeral: bool | None = None,
     paths: AppPaths | None = None,
     vault: SessionVault | None = None,
+    commit: LibraryLoginCommit | None = None,
 ) -> SessionRecord:
-    """Open a local browser for interactive Primo VE login and store encrypted cookies."""
+    """Open a local browser for interactive Primo VE login and store encrypted cookies.
+
+    ``commit`` runs after the browser and its profile lock have been released. It
+    must atomically persist the merger with ``expected_logout_epoch`` enforced.
+    When omitted, the session vault's ``merge_and_save`` is used directly.
+    """
     resolved_paths = paths or (vault.paths if vault is not None else resolve_paths())
     session_vault = vault or SessionVault(resolved_paths)
     login_epoch = session_vault.logout_epoch()
@@ -905,6 +924,8 @@ def login_library_via_browser(
     )
     proc: subprocess.Popen[bytes] | None = None
     latest_page_ws = ""
+    verified_cookies: list[StoredCookie] = []
+    verified_library_key = ""
     lock_context = (
         contextlib.nullcontext()
         if cleanup_profile
@@ -933,8 +954,6 @@ def login_library_via_browser(
             proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
 
             deadline = time.monotonic() + max(30, timeout_seconds)
-            verified_cookies: list[StoredCookie] = []
-            verified_library_key = ""
             last_primo_cookies: list[StoredCookie] = []
             last_attempt_fp: tuple[tuple[str, str, str], ...] | None = None
             last_attempt_at = 0.0
@@ -1011,35 +1030,41 @@ def login_library_via_browser(
                     "等候圖書館 Primo VE 登入或會話驗證逾時，請重試。",
                     hint="請在開啟的瀏覽器視窗輸入 CityU 學號與 URP 密碼完成登入。",
                 )
-
-            def _merge_login(existing: SessionRecord | None) -> SessionRecord:
-                merged = merge_library_cookies(
-                    existing,
-                    verified_cookies,
-                    library_account_key=verified_library_key,
-                )
-                updates: dict[str, object] = {
-                    "login_lineage_id": new_login_lineage_id(),
-                    "library_lineage_id": new_login_lineage_id(),
-                }
-                if not (merged.tronclass_lineage_id or "").strip():
-                    has_tronclass_cookies = any(
-                        (cookie.domain or "").lstrip(".").lower() != PRIMO_HOST
-                        and (cookie.domain or "").lstrip(".").lower() != LIBRARY_CAS_HOST
-                        for cookie in merged.cookies
-                    )
-                    if has_tronclass_cookies and (merged.login_lineage_id or "").strip():
-                        updates["tronclass_lineage_id"] = merged.login_lineage_id
-                return merged.model_copy(
-                    update=updates
-                )
-
-            return session_vault.merge_and_save(
-                _merge_login,
-                expected_logout_epoch=login_epoch,
-            )
         finally:
             _cdp_close_browser(_get_cdp_browser_ws(port), latest_page_ws)
             _terminate_browser_tree(proc)
             if cleanup_profile:
                 _cleanup_temp_dir(str(profile_dir))
+
+    def _merge_login(existing: SessionRecord | None) -> SessionRecord:
+        merged = merge_library_cookies(
+            existing,
+            verified_cookies,
+            library_account_key=verified_library_key,
+        )
+        updates: dict[str, object] = {
+            "login_lineage_id": new_login_lineage_id(),
+            "library_lineage_id": new_login_lineage_id(),
+        }
+        if not (merged.tronclass_lineage_id or "").strip():
+            has_tronclass_cookies = any(
+                (cookie.domain or "").lstrip(".").lower() != PRIMO_HOST
+                and (cookie.domain or "").lstrip(".").lower() != LIBRARY_CAS_HOST
+                for cookie in merged.cookies
+            )
+            if has_tronclass_cookies and (merged.login_lineage_id or "").strip():
+                updates["tronclass_lineage_id"] = merged.login_lineage_id
+        return merged.model_copy(update=updates)
+
+    def _default_commit(
+        merger: Callable[[SessionRecord | None], SessionRecord],
+        *,
+        expected_logout_epoch: str,
+    ) -> SessionRecord:
+        return session_vault.merge_and_save(
+            merger,
+            expected_logout_epoch=expected_logout_epoch,
+        )
+
+    commit_fn = commit or _default_commit
+    return commit_fn(_merge_login, expected_logout_epoch=login_epoch)
