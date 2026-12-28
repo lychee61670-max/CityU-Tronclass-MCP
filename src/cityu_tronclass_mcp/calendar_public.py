@@ -43,11 +43,13 @@ _EVENING_TRACK_MARKERS = (
     "4段",
     "四段",
     "evening",
-    "4-term",
-    "4 term",
-    "4term",
-    "four-term",
-    "four term",
+)
+_EVENING_TRACK_PATTERN = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9])(?:4|four)\s*(?:[-‐‑‒–—―－_]\s*)?terms?(?![A-Za-z0-9])"
+    r"|(?<![0-9])[4四]\s*[學学]期制"
+    r")",
+    re.IGNORECASE,
 )
 _CALENDAR_MARKERS = ("校曆", "校历", "calendar")
 _CALENDAR_CACHE_LOCKS_GUARD = threading.Lock()
@@ -122,11 +124,17 @@ def _looks_like_calendar(text: str) -> bool:
     return any(marker in lowered for marker in _CALENDAR_MARKERS)
 
 
-def _classify_track(title: str) -> str:
+def _is_evening_track_title(title: str) -> bool:
     lowered = title.lower()
-    if any(marker in lowered for marker in _EVENING_TRACK_MARKERS):
+    return any(marker in lowered for marker in _EVENING_TRACK_MARKERS) or bool(
+        _EVENING_TRACK_PATTERN.search(title)
+    )
+
+
+def _classify_track(title: str) -> str:
+    if _is_evening_track_title(title):
         return "evening_4_term"
-    if _looks_like_calendar(lowered):
+    if _looks_like_calendar(title):
         return "regular"
     return "other"
 
@@ -145,13 +153,12 @@ def _calendar_title_score(title: str) -> int:
     """Rank calendar link titles so generic labels cannot lock richer titles."""
     if not title.strip():
         return -1
-    lowered = title.lower()
     score = 0
     if _extract_year(title):
         score += 2
     if _looks_like_calendar(title):
         score += 1
-    if any(marker in lowered for marker in _EVENING_TRACK_MARKERS):
+    if _is_evening_track_title(title):
         score += 2
     return score
 
