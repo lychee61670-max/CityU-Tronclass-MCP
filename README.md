@@ -149,34 +149,46 @@ pip install cityu_tronclass_mcp-*-py3-none-any.whl
 
 #### 從原始碼安裝
 
+先取得原始碼，然後在專案根目錄選用下列**一種**方式安裝和驗證。已有原始碼的使用者可直接進入專案目錄。
+
 ```bash
 git clone https://github.com/lychee61670-max/CityU-Tronclass-MCP.git
 cd CityU-Tronclass-MCP
-uv sync --extra dev
 ```
 
-或使用標準 `venv`：
+**uv（macOS、Linux、Windows）**
 
 ```bash
+uv sync --extra dev
+uv run --no-sync cityu-tronclass-mcp --version
+uv run --no-sync cityu-tronclass-mcp doctor
+```
+
+使用下列 `venv` 方式時，先確認第一行顯示的 Python 版本為 3.11 或以上，再建立環境。
+
+**venv（macOS、Linux）**
+
+```bash
+python3 --version
 python3 -m venv .venv
 ./.venv/bin/python -m pip install -e .
+./.venv/bin/cityu-tronclass-mcp --version
+./.venv/bin/cityu-tronclass-mcp doctor
 ```
 
-Windows PowerShell：
+**venv（Windows PowerShell）**
 
 ```powershell
-git clone https://github.com/lychee61670-max/CityU-Tronclass-MCP.git
-cd CityU-Tronclass-MCP
+python --version
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\cityu-tronclass-mcp.exe --version
+.\.venv\Scripts\cityu-tronclass-mcp.exe doctor
 ```
 
-安裝後即可使用 `cityu-tronclass-mcp` 命令。可先確認版本與本機環境：
+安裝後，`--version` 與 `doctor` 的 `version` 應與本專案 `pyproject.toml` 的 `[project].version` 一致。
 
-```bash
-cityu-tronclass-mcp --version
-cityu-tronclass-mcp doctor
-```
+> **後續命令也要使用同一環境。** 安裝不會自動切換目前終端的 `PATH`。直接輸入 `cityu-tronclass-mcp` 可能執行全域舊版，或找不到命令。可用 `command -v cityu-tronclass-mcp`（macOS、Linux）或 `Get-Command cityu-tronclass-mcp -All`（PowerShell）檢查。執行下文的 `login-browser`、`connect` 等命令時，請沿用上方的 `uv run --no-sync` 前綴或 `.venv` 執行檔路徑。
 
 #### Docker 部署
 
@@ -241,12 +253,23 @@ export CITYU_TRONCLASS_MCP_VAULT_KEY="$(python3 -c 'import secrets; print(secret
 
 ### 連接 AI 客戶端
 
+以 Codex 為例，執行 `cityu-tronclass-mcp connect codex` 預覽 stdio 設定。其他客戶端可將 `codex` 換成 `claude-desktop`、`claude-code` 或 `cursor`。**從原始碼安裝時，請按安裝方式選用下列一條命令。**
+
 ```bash
-cityu-tronclass-mcp connect claude-desktop --apply
-cityu-tronclass-mcp connect claude-code --apply
-cityu-tronclass-mcp connect cursor --apply
-cityu-tronclass-mcp connect codex --apply
+# uv
+uv run --no-sync cityu-tronclass-mcp connect codex
+# venv（macOS、Linux）
+./.venv/bin/cityu-tronclass-mcp connect codex
 ```
+
+```powershell
+# venv（Windows PowerShell）
+.\.venv\Scripts\cityu-tronclass-mcp.exe connect codex
+```
+
+1. 核對預覽中 `snippet.mcpServers.cityu-tronclass.command` 的絕對路徑是否指向本次安裝的執行檔。預覽不會寫入設定。
+2. 已連接的使用者可開啟 `target_path` 指向的設定檔，對照 `cityu-tronclass` 的 `command` 和 `args`。若尚未設定或仍指向舊版，在剛才的命令末尾加上 `--apply`，例如 `uv run --no-sync cityu-tronclass-mcp connect codex --apply`。
+3. 更新後請重新啟動 MCP 服務或完全退出並重開 AI 客戶端。在該客戶端呼叫 `get_capabilities`，確認回傳的 `version` 與上述 `--version` 一致。若仍是舊版，請檢查客戶端實際載入的設定檔和啟動路徑。
 
 `connect` 亦支援 `cherry-studio` 與 `generic`（僅輸出設定片段，不加 `--apply`）。直接執行 `cityu-tronclass-mcp` 時，預設以 stdio 模式啟動。
 
