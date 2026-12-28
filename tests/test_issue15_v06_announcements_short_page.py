@@ -87,8 +87,11 @@ def test_v06_short_pages_do_not_report_has_more(
 
     result = tc.list_announcements(course_id=0, page=page, page_size=page_size)
 
+    # A cold short page with no page_size can be a full page at a lower
+    # server cap. One check of page one is allowed, a repeated page is terminal.
     assert calls == [
-        {"page": str(page), "page_size": str(page_size), "conditions": "{}"}
+        {"page": str(n), "page_size": str(page_size), "conditions": "{}"}
+        for n in ([page, 1] if page > 1 else [1])
     ]
     assert result["count"] == expected_count
     assert result["has_more"] is False

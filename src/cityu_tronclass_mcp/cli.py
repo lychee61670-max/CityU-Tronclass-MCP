@@ -562,6 +562,12 @@ def main(argv: list[str] | None = None) -> int:
             vault = SessionVault()
             ephemeral = bool(args.ephemeral) or is_ephemeral_env()
             maybe_warn_profile_risk(ephemeral=ephemeral)
+            if sys.stderr.isatty():
+                print(
+                    "請在新開啟的瀏覽器登入圖書館。正在等候 Primo 個人帳戶驗證，完成後視窗會自動關閉。",
+                    file=sys.stderr,
+                    flush=True,
+                )
             login_library_via_browser(
                 timeout_seconds=args.timeout,
                 browser_path=args.browser_path,
@@ -598,9 +604,7 @@ def main(argv: list[str] | None = None) -> int:
                         hint="請執行 `cityu-tronclass-mcp login-browser` 完成登入後重試。",
                     )
                 tc = TronClassClient(TronClassHttpClient(vault))
-                semesters = tc.list_semesters()
-                status["verified_online"] = True
-                status["semester_count"] = semesters["count"]
+                status = tc.verify_session(include_local_path=True)
             _print_json({"ok": True, **status})
             return 0
 

@@ -298,8 +298,9 @@ def build_todos_ics(
     uid_counts: dict[str, int] = {}
 
     for item in todos:
-        raw_due = str(item.get("end_time") or item.get("due_date") or "").strip()
-        due_dt = _parse_iso_datetime(raw_due, tz)
+        due_dt = _parse_iso_datetime(str(item.get("end_time") or ""), tz)
+        if due_dt is None:
+            due_dt = _parse_iso_datetime(str(item.get("due_date") or ""), tz)
         if due_dt is None:
             skipped_without_due += 1
             continue

@@ -4,6 +4,20 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.9.6] - 2026-12-28
+
+### URP and TronClass
+- **Course selection (#20)**. Respect cell and label boundaries so names and student IDs do not leak into program or print-date fields. Omit ambiguous values.
+- **Grades (#22)**. Exclude pending grades in both simplified and traditional Chinese from GPA calculations while retaining genuine zero grades and total credits.
+- **Session status (#23)**. Report separate TronClass and URP states in the CLI, setup page and MCP. Offline checks distinguish stored sessions from online verification. A rejected session no longer appears logged in. Verification results are local to the running process, and legacy session flags can still be true for `unverified` sessions.
+- **TronClass results (#24)**. Handle inconsistent attendance totals and announcement page sizes. Reject conflicting course IDs on assignment and discussion responses and return a null course ID when unconfirmed. Calendar export falls back to `due_date` when `end_time` cannot be parsed.
+- **Teaching weeks (#25)**. Return the requested tutoring week and validate week start dates before filtering timetable results.
+
+### Library
+- **Renewals (#21)**. Bind confirmations to the library session and check each batch receipt against the confirmed loans. Ambiguous results return `library_renew_result_unknown` and require checking the loan list before retrying. Direct Python callers submitting a batch must pass `expected_loan_ids` from the preview. MCP tool arguments are unchanged.
+- **Fines and blocks (#26)**. Preserve summary balances and currency without counting details twice. An unknown balance is now null. Keep single block messages and ignore empty containers.
+- **Browser login**. Support Primo sessions that require authorization beyond cookies. Verify access against the private account API before saving the credentials in the encrypted vault.
+
 ## [0.9.5] - 2026-12-23
 
 ### Issue #18 fixes (RC-1 & RC-2)

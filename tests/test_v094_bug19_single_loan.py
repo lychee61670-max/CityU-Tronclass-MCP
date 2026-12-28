@@ -164,7 +164,7 @@ def test_bug19_renew_single_loan_object_works_for_one_and_all() -> None:
     assert one["all_renewed"] is True
     assert [loan["loan_id"] for loan in one["loans"]] == ["L1"]
 
-    every = client.renew_loans(renew_all=True, submit=True)
+    every = client.renew_loans(renew_all=True, submit=True, expected_loan_ids=["L1"])
     assert every["renewed_count"] == 1
     assert every["all_renewed"] is True
     assert [loan["loan_id"] for loan in every["loans"]] == ["L1"]

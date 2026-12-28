@@ -439,6 +439,32 @@ def _numeric_status_indicates_error(value: int | float) -> bool:
     return value < 0 or value >= 300
 
 
+def _envelope_denies_session(payload: dict[str, Any], depth: int = 0) -> bool:
+    """Identify explicit login rejection in an error envelope, never in profile or course rows."""
+    if depth > 5:
+        return False
+    for field, value in payload.items():
+        key = _explicit_normalize_key(field)
+        if key in {"data", "error", "errors", "response", "payload", "body", "result"}:
+            children = value[:50] if key == "errors" and isinstance(value, list) else [value]
+            for item in children:
+                if isinstance(item, dict) and _envelope_denies_session(item, depth + 1):
+                    return True
+                if key == "errors" and isinstance(item, str) and item.strip().casefold() == "invalid session":
+                    return True
+        if not isinstance(value, (str, int, float)):
+            continue
+        text = str(value).strip().casefold()
+        if key in {"authenticated", "isauthenticated"} and text in {"false", "0", "no"}:
+            return True
+        if key in _STATUS_CODE_KEYS or key in {"code", "status", "error", "errorcode", "errcode"}:
+            if text in {"not_authenticated", "unauthorized", "session expired"}:
+                return True
+            if text and text.split(maxsplit=1)[0] == "401":
+                return True
+    return False
+
+
 def _payload_indicates_error(
     payload: dict[str, Any],
     depth: int = 0,

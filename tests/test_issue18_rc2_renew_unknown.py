@@ -91,7 +91,7 @@ def test_renew_post_ambiguous_response_is_unknown(
 
     with pytest.raises(AppError) as exc_info:
         if renew_all:
-            client.renew_loans(renew_all=True, submit=True)
+            client.renew_loans(renew_all=True, submit=True, expected_loan_ids=["L1"])
         else:
             client.renew_loans(loan_id="L1", submit=True)
 

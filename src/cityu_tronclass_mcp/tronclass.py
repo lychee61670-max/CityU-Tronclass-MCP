@@ -244,6 +244,19 @@ def _declared_page_size(payload: dict[str, Any]) -> int | None:
     return None
 
 
+def _verified_course_id(requested: int, *sources: dict[str, Any]) -> int | None:
+    """Only attribute a result to a course when the response supplies its ID."""
+    verified = None
+    for source in sources:
+        course_id = _optional_nonnegative_int(source.get("course_id"))
+        if not course_id:
+            continue
+        if course_id != requested:
+            raise AppError("course_mismatch", "TronClass 回傳的課程與指定課程不一致，請核對課程及活動或分類 ID。")
+        verified = course_id
+    return verified
+
+
 def _effective_page_size(
     payload: dict[str, Any],
     *,
@@ -952,6 +965,14 @@ class TronClassClient:
             "semesters": _scrub_sensitive_fields(semesters),
         }
 
+    def verify_session(self, *, include_local_path: bool = False) -> dict[str, Any]:
+        """Report probe success only for the login that is still current."""
+        semesters = self.list_semesters()
+        status = self.http.vault.status(include_local_path=include_local_path)
+        if status.get("tronclass_state") != "verified":
+            raise AppError("auth_verify_failed", "無法核實目前的 TronClass 會話，請重新驗證。")
+        return {**status, "verified_online": True, "semester_count": semesters["count"]}
+
     def list_academic_years(self) -> dict[str, Any]:
         data, source_url = self.http.get_json("/api/my-academic-years")
         payload = _ensure_dict(data, "學年列表")
@@ -1141,13 +1162,21 @@ class TronClassClient:
             if exc.code != "not_found":
                 raise
             data, source_url = self.http.get_json(f"/api/activities/{activity_id}")
+        payload = _ensure_dict(data, "作業詳情")
         return {
             "ok": True,
             "trust": "external",
             "source_url": source_url,
             "fetched_at": _now_iso(),
-            "assignment": _scrub_sensitive_fields(_ensure_dict(data, "作業詳情"), strip_html_fields=True),
+            "course_id": _verified_course_id(course_id, payload),
+            "assignment": _scrub_sensitive_fields(payload, strip_html_fields=True),
         }
+
+    def _org_bulletins(self, page: int, page_size: int) -> tuple[Any, str]:
+        return self.http.get_json(
+            "/api/org-bulletin/bulletins",
+            params={"page": page, "page_size": page_size, "conditions": "{}"},
+        )
 
     def list_announcements(
         self,
@@ -1165,10 +1194,7 @@ class TronClassClient:
                 params={"conditions": conditions},
             )
         else:
-            data, source_url = self.http.get_json(
-                "/api/org-bulletin/bulletins",
-                params={"page": safe_page, "page_size": safe_size, "conditions": "{}"},
-            )
+            data, source_url = self._org_bulletins(safe_page, safe_size)
         payload = _ensure_dict(data, "公告列表")
         bulletins = payload.get("bulletins")
         if not isinstance(bulletins, list):
@@ -1218,7 +1244,22 @@ class TronClassClient:
                         page_records=None,
                     )
                 if valid_total is not None:
-                    consumed = (safe_page - 1) * effective_page_size + len(bulletins)
+                    consumed = (safe_page - 1) * effective_page_size + observed_count
+                    # If this could be a full page at a smaller server cap, the
+                    # requested or declared size alone cannot prove it is the last.
+                    if (
+                        safe_page > 1
+                        and cached_page_size is None
+                        and 0 < safe_page * observed_count < valid_total <= consumed
+                    ):
+                        first, _ = self._org_bulletins(1, safe_size)
+                        first_items = _ensure_dict(first, "公告列表").get("bulletins")
+                        if not isinstance(first_items, list):
+                            raise AppError("unexpected_upstream_schema", "TronClass 公告列表缺少 bulletins 陣列。")
+                        if first_items != bulletins and observed_count <= len(first_items) <= safe_size:
+                            with self._cache_lock:
+                                self._announcement_page_sizes[cache_key] = len(first_items)
+                            consumed = (safe_page - 1) * len(first_items) + observed_count
                     has_more = consumed < valid_total
                 else:
                     has_more = len(bulletins) >= effective_page_size
@@ -1550,7 +1591,7 @@ class TronClassClient:
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
-            "course_id": course_id,
+            "course_id": _verified_course_id(course_id, payload, result),
             "category_id": category_id,
             "activity_id": activity_id,
             "page": safe_page,
@@ -1734,6 +1775,8 @@ class TronClassClient:
         safe_page_size = max(1, min(page_size, MAX_ATTENDANCE_PAGE_SIZE))
 
         score_data, _ = self.http.get_json(f"/api/course/{course_id}/rollcall-score")
+        score = _ensure_dict(score_data, "出席分數")
+        score_count = _optional_nonnegative_int(score.get("rollcall_count")) or 0
         try:
             setting_data, _ = self.http.get_json(f"/api/course/{course_id}/rollcall/setting")
         except AppError as exc:
@@ -1778,13 +1821,14 @@ class TronClassClient:
                         f"TronClass 出席紀錄宣稱共 {declared_pages} 頁，超出安全上限。",
                     )
             candidate_total = _optional_nonnegative_int(records_payload.get("total"))
-            if candidate_total is not None:
+            # A total below the scored count cannot justify skipping declared pages.
+            if candidate_total is not None and candidate_total > 0:
                 if candidate_total > MAX_ATTENDANCE_RECORDS:
                     raise AppError(
                         "unexpected_upstream_schema",
                         f"TronClass 出席紀錄宣稱共 {candidate_total} 筆，超出安全上限。",
                     )
-                if declared_total is None or declared_total == 0:
+                if declared_total is None and candidate_total >= score_count:
                     declared_total = candidate_total
             if not page_records:
                 break
@@ -1827,7 +1871,7 @@ class TronClassClient:
         raw_records = _dedupe_rollcall_records(all_raw_records)
 
         attendance = build_course_attendance(
-            _ensure_dict(score_data, "出席分數"),
+            score,
             setting_data if isinstance(setting_data, dict) else {},
             raw_records,
             include_records=include_records,

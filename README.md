@@ -215,6 +215,17 @@ cityu-tronclass-mcp login-library
 cityu-tronclass-mcp status --verify
 ```
 
+`status --verify` 會查詢 TronClass 學期列表。一般 `status` 與 MCP 的 `get_capabilities` 只讀本機狀態。請查看 `auth.tronclass_state` 和 `auth.urp_state`（CLI 輸出省略 `auth.`）。
+
+| 狀態 | 含義 |
+| --- | --- |
+| `missing` | 沒有該系統的會話，單獨的語言偏好不算會話 |
+| `unverified` | 本機存有未過期的會話，尚未在此服務核驗 |
+| `verified` | 最近的學期驗證或 URP 受保護頁面查詢成功 |
+| `invalid` / `expired` | 伺服器已拒絕該會話或本機會話已過期，請重新執行 `login-browser` |
+
+線上結果只保留在目前服務的記憶體內，重啟或重新登入後需重新核驗。為相容既有客戶端，`logged_in` 與 `tronclass_session` 在 TronClass 為 `unverified` 或 `verified` 時均為真，`urp_session` 同理。圖書館使用獨立會話。
+
 日常維護：
 
 ```bash
@@ -613,7 +624,7 @@ cityu-tronclass-mcp serve --profile minimal
 
 ### 9. 為什麼圖書館個人帳戶工具提示尚未登入？
 
-圖書館 Primo VE 與 TronClass／URP 使用不同的會話 Cookie，請先在本機執行 `cityu-tronclass-mcp login-library` 完成登入。登入時會驗證 Primo 私人帳戶 API，不會只憑匿名頁面 Cookie 就判定成功。
+圖書館 Primo VE 與 TronClass／URP 使用不同的會話 Cookie，請先在本機執行 `cityu-tronclass-mcp login-library` 完成登入。請保持瀏覽器開啟，等候終端顯示 `"library_session": true`。程式會在 Primo 網頁讀取本次登入的授權資料，經私人帳戶 API 驗證後與 Cookie 一起加密儲存。授權資料僅用於 Primo 個人帳戶請求。
 
 ### 10. 出現 `vault_corrupted` 怎麼辦？
 

@@ -419,7 +419,7 @@ def test_p0_03_renew_case_and_underscore_insensitive_and_truthy() -> None:
     assert result["all_renewed"] is True
     assert result["loans"][0]["loan_id"] == "L1"
 
-    renew_all = client.renew_loans(renew_all=True, submit=True)
+    renew_all = client.renew_loans(renew_all=True, submit=True, expected_loan_ids=["L1", "L2"])
     assert renew_all["renewed_count"] == 2
     assert renew_all["all_renewed"] is True
     assert len(renew_all["loans"]) == 2
@@ -464,7 +464,7 @@ def test_p0_03_renew_all_stats_preserved() -> None:
         )
 
     client = LibraryAccountClient(vault, transport=httpx.MockTransport(handler))
-    result = client.renew_loans(renew_all=True, submit=True)
+    result = client.renew_loans(renew_all=True, submit=True, expected_loan_ids=["L1", "L2"])
     assert result["renewed_count"] == 1
     assert result["not_renewed_count"] == 1
     assert result["all_renewed"] is False

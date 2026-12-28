@@ -142,7 +142,7 @@ def test_v20_renew_all_mixed_verbose_success_counts_and_message() -> None:
         {"loanId": "L5", "title": "Five", "renewed": "N"},
     ]
     client, posted = _client_with_loans(loans, path="/myaccount/renew_all_loans")
-    result = client.renew_loans(renew_all=True, submit=True)
+    result = client.renew_loans(renew_all=True, submit=True, expected_loan_ids=["L1", "L2", "L3", "L4", "L5"])
     assert result["renewed_count"] == 3
     assert result["not_renewed_count"] == 2
     assert result["all_renewed"] is False
@@ -170,7 +170,7 @@ def test_v20_renew_all_all_verbose_success_message() -> None:
         {"loanId": "L2", "title": "Two", "renewed": "OK"},
     ]
     client, _ = _client_with_loans(loans, path="/myaccount/renew_all_loans")
-    result = client.renew_loans(renew_all=True, submit=True)
+    result = client.renew_loans(renew_all=True, submit=True, expected_loan_ids=["L1", "L2"])
     assert result["renewed_count"] == 2
     assert result["not_renewed_count"] == 0
     assert result["all_renewed"] is True
@@ -198,7 +198,7 @@ def test_v20_single_record_and_renew_status_work_together() -> None:
     one = client.renew_loans(loan_id="L1", submit=True)
     assert one["renewed_count"] == 1
     assert one["all_renewed"] is True
-    every = client.renew_loans(renew_all=True, submit=True)
+    every = client.renew_loans(renew_all=True, submit=True, expected_loan_ids=["L1"])
     assert every["renewed_count"] == 1
     assert every["all_renewed"] is True
 
@@ -217,7 +217,7 @@ def test_v20_renew_all_empty_result_still_unknown(data: dict[str, Any]) -> None:
 
     client = LibraryAccountClient(_seed_vault(), transport=httpx.MockTransport(handler))
     with pytest.raises(AppError) as exc_info:
-        client.renew_loans(renew_all=True, submit=True)
+        client.renew_loans(renew_all=True, submit=True, expected_loan_ids=["L1"])
     assert exc_info.value.code == "library_renew_result_unknown"
 
 

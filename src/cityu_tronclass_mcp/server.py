@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import hashlib
 import inspect
 import json
 import logging
@@ -53,7 +52,7 @@ from .urp_rooms import (
 )
 from .urp_services import UrpServicesClient
 from .urp_timetable import TimetableSession, UrpTimetableClient
-from .vault import SessionVault
+from .vault import SessionVault, session_identity_digest
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +121,7 @@ _DEBUG_DOWNLOAD_PATH_RE = re.compile(r"(?i)(/downloads/)[^/\s?#'\"]+")
 
 SERVER_INSTRUCTIONS = (
     "澳門城市大學（CityU Macau）TronClass、URP、圖書館、教務處與校曆 MCP 工具。"
-    "請先呼叫 get_capabilities 查看目前登入狀態與可用工具。"
+    "請先呼叫 get_capabilities 查看本機會話及可用工具。unverified 僅表示本機存有會話，invalid 或 expired 需重新登入。"
     "絕不在對話或工具參數中索取或接收學號密碼、Cookie 或 Token；"
     "若需要登入，請引導使用者在自己電腦執行 `cityu-tronclass-mcp login-browser`（推薦，微軟 SSO + Authenticator）"
     "或 `cityu-tronclass-mcp setup`；圖書館個人帳戶（借閱／續借）需由使用者另外執行 `cityu-tronclass-mcp login-library`。"
@@ -226,37 +225,7 @@ def build_server(
             record = session_vault.load()
         except Exception:
             record = None
-        if record is None:
-            return "anonymous"
-        normalized_domains = sorted({d.lower() for d in domains if d})
-        is_library = bool(normalized_domains) and all(
-            d == PRIMO_HOST.lower() or "primo" in d or "exlibrisgroup" in d
-            for d in normalized_domains
-        )
-        specific_lineage = (
-            (record.library_lineage_id or "").strip()
-            if is_library
-            else (record.tronclass_lineage_id or "").strip()
-        )
-        lineage = specific_lineage or (record.login_lineage_id or "").strip()
-        if lineage:
-            return f"lineage:{lineage}"
-        account_key = (
-            record.library_account_key if is_library else record.account_key
-        )
-        raw = json.dumps(
-            {
-                "account_hint": record.account_hint,
-                "account_key": (account_key or "").strip(),
-                "auth_method": record.auth_method,
-                "saved_at": record.saved_at,
-                "base_url": record.base_url,
-                "domains": normalized_domains,
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        return "legacy:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        return session_identity_digest(record, *domains)
 
     def _booking_fingerprint(
         campus: str,
@@ -287,7 +256,8 @@ def build_server(
     def _renewal_fingerprint(
         loan_id: str,
         renew_all: bool,
-        target_loan_ids: Iterable[str] | None = None,
+        target_loan_ids: Iterable[str] | None,
+        session: str,
     ) -> str:
         cleaned_id = loan_id.strip()
         targets = (
@@ -297,7 +267,7 @@ def build_server(
         )
         return json.dumps(
             {
-                "session": _session_identity_digest("cityumo.primo.exlibrisgroup.com"),
+                "session": session,
                 "loan_id": cleaned_id,
                 "renew_all": bool(renew_all),
                 "target_loan_ids": targets,
@@ -306,10 +276,10 @@ def build_server(
             sort_keys=True,
         )
 
-    def _renewal_precheck_fingerprint(loan_id: str, renew_all: bool) -> str:
+    def _renewal_precheck_fingerprint(loan_id: str, renew_all: bool, session: str) -> str:
         return json.dumps(
             {
-                "session": _session_identity_digest("cityumo.primo.exlibrisgroup.com"),
+                "session": session,
                 "loan_id": loan_id.strip(),
                 "renew_all": bool(renew_all),
             },
@@ -444,7 +414,11 @@ def build_server(
                 "或執行 `cityu-tronclass-mcp setup` 開啟本地私密設定頁；容器環境可使用 `export-session` / `import-session`。"
             ),
         }
-        if auth_status.get("logged_in") and not auth_status.get("urp_session"):
+        if auth_status.get("tronclass_state") in {"invalid", "expired"}:
+            payload["tronclass_note"] = "TronClass 會話已失效，請在本機執行 `cityu-tronclass-mcp login-browser`。"
+        if auth_status.get("urp_state") in {"invalid", "expired"} or (
+            auth_status.get("logged_in") and not auth_status.get("urp_session")
+        ):
             payload["urp_note"] = (
                 auth_status.get("urp_warning")
                 or "目前會話尚未包含 urp.cityu.edu.mo，URP 課表／成績工具需執行 `login-browser` 或匯入完整會話後才能使用。"
@@ -761,12 +735,15 @@ def build_server(
         renew_all: Annotated[bool, Field(description="是否預覽續借目前全部可續借館藏")] = False,
     ) -> dict[str, Any]:
         """預覽續借一筆（loan_id）或全部可續借館藏（renew_all=true）的內容並取得一次性確認令牌；不會提交續借。"""
+        session = _session_identity_digest(PRIMO_HOST)
         preview = lib_acct.renew_loans(loan_id=loan_id, renew_all=renew_all, submit=False)
+        if session != _session_identity_digest(PRIMO_HOST):
+            raise AppError("confirmation_mismatch", "預覽期間圖書館帳戶已變更，請重新預覽。")
         target_ids = _renew_all_target_ids(preview) if renew_all else []
         token_info = confirmations.issue(
             "renew_library_loans",
-            _renewal_fingerprint(loan_id, renew_all, target_ids),
-            precheck_payload=_renewal_precheck_fingerprint(loan_id, renew_all),
+            _renewal_fingerprint(loan_id, renew_all, target_ids, session),
+            precheck_payload=_renewal_precheck_fingerprint(loan_id, renew_all, session),
         )
         return {**preview, **token_info}
 
@@ -781,21 +758,26 @@ def build_server(
     ) -> dict[str, Any]:
         """續借 CityU 圖書館個人帳戶的一筆借閱（loan_id）或全部可續借項目（renew_all=true）。必須先呼叫 preview_library_renewal 並取得 confirmation_token；僅在用戶明確要求時提交；提交不自動重試。"""
         with renewal_lock:
+            session = _session_identity_digest(PRIMO_HOST)
             confirmations.ensure_present(
                 confirmation_token,
                 "renew_library_loans",
-                precheck_payload=_renewal_precheck_fingerprint(loan_id, renew_all),
+                precheck_payload=_renewal_precheck_fingerprint(loan_id, renew_all, session),
             )
             target_ids: list[str] | None = None
             if renew_all:
                 current_preview = lib_acct.renew_loans(loan_id=loan_id, renew_all=True, submit=False)
                 target_ids = _renew_all_target_ids(current_preview)
+                if session != _session_identity_digest(PRIMO_HOST):
+                    raise AppError("confirmation_mismatch", "確認期間圖書館帳戶已變更，請重新預覽。")
             confirmations.consume(
                 confirmation_token,
                 "renew_library_loans",
-                _renewal_fingerprint(loan_id, renew_all, target_ids),
+                _renewal_fingerprint(loan_id, renew_all, target_ids, session),
             )
-            return lib_acct.renew_loans(loan_id=loan_id, renew_all=renew_all)
+            if renew_all:
+                return lib_acct.renew_loans(renew_all=True, expected_loan_ids=target_ids, expected_session=session)
+            return lib_acct.renew_loans(loan_id=loan_id, expected_session=session)
 
     @tool(read=True, world=True, auth_required=False)
     def list_registry_notices(
@@ -949,8 +931,8 @@ def build_server(
             Field(description="搜尋範圍：my_teachers（本學期修課教師）或 all_teachers（全校教師）"),
         ] = "my_teachers",
         department_id: Annotated[str, Field(description="學院／系所代碼篩選")] = "",
-        monday_date: Annotated[str, Field(description="查詢週星期一日期（DD/MM/YYYY）；留空為本週")] = "",
-        friday_date: Annotated[str, Field(description="查詢週星期五日期（DD/MM/YYYY）；留空為本週")] = "",
+        monday_date: Annotated[str, Field(description="星期一（DD/MM/YYYY），未填則由同週星期五推算，皆空用預設週")] = "",
+        friday_date: Annotated[str, Field(description="星期五（DD/MM/YYYY），未填則由同週星期一推算，皆空用預設週")] = "",
     ) -> dict[str, Any]:
         """查詢 URP 教師輔導時間（Office Hours）。scope 可選 my_teachers（修課教師）或 all_teachers（全校教師）。"""
         return urp_svc.search_teacher_tutoring(

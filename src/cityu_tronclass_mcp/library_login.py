@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import json
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from urllib.parse import urlparse
 import httpx
 
 from .browser_login import (
+    _cdp_call,
     _cdp_close_browser,
     _cdp_get_cookies,
     _cleanup_temp_dir,
@@ -32,7 +34,6 @@ from .browser_login import (
 from .config import (
     ALLOWED_SESSION_COOKIE_HOSTS,
     BASE_URL,
-    DEFAULT_USER_AGENT,
     LIBRARY_CAS_HOST,
     PRIMO_HOST,
     PRIMO_VID,
@@ -49,6 +50,7 @@ from .http_client import (
 from .library_account import (
     _is_ascii_digits,
     _primo_errors_present,
+    _primo_headers,
     _primo_text_is_negated_error_form,
     _primo_text_matches_status_tokens,
     _safe_url_host,
@@ -213,7 +215,7 @@ _PRIMO_PAYLOAD_WRAPPER_KEYS = (
     "customer",
     "customers",
 )
-_PRIMO_IDENTITY_CACHE: dict[tuple[tuple[str, str, str, str], ...], str] = {}
+_PRIMO_IDENTITY_CACHE: dict[bytes, str] = {}
 _PRIMO_IDENTITY_LOCK = threading.Lock()
 
 
@@ -468,8 +470,12 @@ def _extract_primo_reader_id(payload: object) -> str:
 
 def _extract_reader_id_from_jwt_cookies(cookies: list[StoredCookie]) -> str:
     """Best-effort identity hint from JWT-shaped Primo cookies when settings API is unavailable."""
-    for cookie in cookies:
-        raw = str(cookie.value or "").strip()
+    return _reader_id_from_tokens([cookie.value for cookie in cookies])
+
+
+def _reader_id_from_tokens(tokens: list[str]) -> str:
+    for raw in tokens:
+        raw = raw.strip()
         parts = raw.split(".")
         if len(parts) != 3 or not parts[1]:
             continue
@@ -487,33 +493,26 @@ def _extract_reader_id_from_jwt_cookies(cookies: list[StoredCookie]) -> str:
     return ""
 
 
-def _primo_cookie_fingerprint(
-    cookies: list[StoredCookie],
-) -> tuple[tuple[str, str, str, str], ...]:
-    return tuple(
-        sorted(
-            (
-                (c.domain or "").lstrip(".").lower(),
-                c.name,
-                c.value,
-                c.path or "/",
-            )
-            for c in cookies
-        )
+def _primo_session_fingerprint(cookies: list[StoredCookie], access_token: str) -> bytes:
+    """Bind the identity cache to both credentials without retaining their raw values."""
+    values = sorted(
+        ((c.domain or "").lstrip(".").lower(), c.name, c.value, c.path or "/")
+        for c in cookies
     )
+    return hashlib.sha256(json.dumps([values, access_token]).encode("utf-8")).digest()
 
 
-def _remember_primo_identity(cookies: list[StoredCookie], reader_id: str) -> None:
+def _remember_primo_identity(cookies: list[StoredCookie], reader_id: str, *, access_token: str = "") -> None:
     key = account_key_from_identifier(reader_id) if reader_id else ""
-    fingerprint = _primo_cookie_fingerprint(cookies)
+    fingerprint = _primo_session_fingerprint(cookies, access_token)
     with _PRIMO_IDENTITY_LOCK:
         if len(_PRIMO_IDENTITY_CACHE) > 64:
             _PRIMO_IDENTITY_CACHE.clear()
         _PRIMO_IDENTITY_CACHE[fingerprint] = key
 
 
-def _cached_primo_identity(cookies: list[StoredCookie]) -> str:
-    fingerprint = _primo_cookie_fingerprint(cookies)
+def _cached_primo_identity(cookies: list[StoredCookie], *, access_token: str = "") -> str:
+    fingerprint = _primo_session_fingerprint(cookies, access_token)
     with _PRIMO_IDENTITY_LOCK:
         return _PRIMO_IDENTITY_CACHE.get(fingerprint, "")
 
@@ -553,6 +552,7 @@ def merge_library_cookies(
     new_cookies: list[StoredCookie],
     *,
     library_account_key: str = "",
+    library_access_token: str = "",
 ) -> SessionRecord:
     """Merge newly captured Primo VE cookies into the existing encrypted session record."""
     normalized_library_key = (library_account_key or "").strip()
@@ -587,6 +587,7 @@ def merge_library_cookies(
             account_hint="",
             base_url=BASE_URL,
             library_account_key=normalized_library_key,
+            library_access_token=library_access_token,
             login_lineage_id=new_login_lineage_id(),
         )
     existing_account_key = (existing.account_key or "").strip()
@@ -617,12 +618,14 @@ def merge_library_cookies(
                 "library_lineage_id": "",
                 "urp_warning": "",
                 "library_account_key": normalized_library_key,
+                "library_access_token": library_access_token,
             }
         )
     return existing.model_copy(
         update={
             "cookies": list(merged.values()),
             "library_account_key": normalized_library_key,
+            "library_access_token": library_access_token,
         }
     )
 
@@ -690,11 +693,13 @@ def _merge_preserving_existing_library(
                 update={
                     "cookies": safe_cookies,
                     "library_account_key": "",
+                    "library_access_token": "",
                     "library_lineage_id": "",
                 }
             )
         # A new import/login already carries newer Primo cookies; old local ones must not win.
         return incoming
+    incoming = incoming.model_copy(update={"library_access_token": ""})
     if existing is None:
         return incoming
     library_cookies = [
@@ -719,6 +724,7 @@ def _merge_preserving_existing_library(
         incoming,
         library_cookies,
         library_account_key=existing_key,
+        library_access_token=existing.library_access_token,
     )
     carry_updates: dict[str, object] = {}
     if not (merged.library_lineage_id or "").strip() and (existing.library_lineage_id or "").strip():
@@ -778,7 +784,27 @@ def _is_allowed_library_tab(url: str) -> bool:
         return False
 
 
-def _verify_primo_cookies(cookies: list[StoredCookie]) -> bool:
+def _primo_page_token(page_ws: str) -> str:
+    """Read only the Primo application's session token, with an in-page origin check."""
+    expression = (
+        f"location.origin === 'https://{PRIMO_HOST}' && location.pathname.startsWith('/discovery/')"
+        " ? sessionStorage.getItem('primoExploreJwt') : null"
+    )
+    try:
+        reply = _cdp_call(page_ws, "Runtime.evaluate", {"expression": expression, "returnByValue": True})
+        encoded = reply["result"]["result"].get("value")
+        if not isinstance(encoded, str):
+            return ""
+        token = json.loads(encoded)
+        if not isinstance(token, str):
+            return ""
+        _primo_headers(token)
+        return token
+    except (AppError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+
+
+def _verify_primo_cookies(cookies: list[StoredCookie], *, access_token: str = "") -> bool:
     """Confirm the captured Primo cookies access the private account, not an anonymous session."""
     now = time.time()
     primo_cookies = [
@@ -800,7 +826,7 @@ def _verify_primo_cookies(cookies: list[StoredCookie]) -> bool:
     try:
         with httpx.Client(
             cookies=jar,
-            headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"},
+            headers=_primo_headers(access_token),
             timeout=10.0,
             follow_redirects=False,
             verify=build_ssl_context(),
@@ -848,8 +874,11 @@ def _verify_primo_cookies(cookies: list[StoredCookie]) -> bool:
                 circuit_breaker=circuit_breaker,
             )
             if not reader_id:
-                reader_id = _extract_reader_id_from_jwt_cookies(primo_cookies)
-            _remember_primo_identity(cookies, reader_id)
+                reader_id = (
+                    _reader_id_from_tokens([access_token])
+                    if access_token else _extract_reader_id_from_jwt_cookies(primo_cookies)
+                )
+            _remember_primo_identity(cookies, reader_id, access_token=access_token)
             return True
     except (httpx.HTTPError, AppError):
         return False
@@ -926,6 +955,7 @@ def login_library_via_browser(
     latest_page_ws = ""
     verified_cookies: list[StoredCookie] = []
     verified_library_key = ""
+    verified_token = ""
     lock_context = (
         contextlib.nullcontext()
         if cleanup_profile
@@ -957,6 +987,7 @@ def login_library_via_browser(
             last_primo_cookies: list[StoredCookie] = []
             last_attempt_fp: tuple[tuple[str, str, str], ...] | None = None
             last_attempt_at = 0.0
+            last_token = ""
             verified = False
 
             while time.monotonic() < deadline:
@@ -1003,17 +1034,22 @@ def login_library_via_browser(
                     sorted((c.name, c.value, c.path) for c in candidate_cookies)
                 )
                 if candidate_cookies and on_primo_page:
+                    token = _primo_page_token(page_ws) if page_ws else ""
                     now_mono = time.monotonic()
                     retry_ready = (
-                        cookie_fp != last_attempt_fp
+                        token != last_token
+                        or cookie_fp != last_attempt_fp
                         or (now_mono - last_attempt_at) >= LIBRARY_VERIFY_RETRY_SECONDS
                     )
                     if retry_ready:
                         last_attempt_fp = cookie_fp
                         last_attempt_at = now_mono
-                        if _verify_primo_cookies(candidate_cookies):
+                        last_token = token
+                        auth = {"access_token": token} if token else {}
+                        if _verify_primo_cookies(candidate_cookies, **auth):
+                            verified_token = token
                             verified_cookies = candidate_cookies
-                            verified_library_key = _cached_primo_identity(candidate_cookies)
+                            verified_library_key = _cached_primo_identity(candidate_cookies, **auth)
                             verified = True
                             break
                 time.sleep(1.0)
@@ -1041,6 +1077,7 @@ def login_library_via_browser(
             existing,
             verified_cookies,
             library_account_key=verified_library_key,
+            library_access_token=verified_token,
         )
         updates: dict[str, object] = {
             "login_lineage_id": new_login_lineage_id(),

@@ -227,6 +227,8 @@ def test_p0_3_fingerprints_use_stable_lineage_not_rolling_cookies(isolated_env: 
             loan_id: str = "",
             renew_all: bool = False,
             submit: bool = True,
+            expected_loan_ids: list[str] | None = None,
+            expected_session: str | None = None,
         ) -> dict[str, Any]:
             self.calls.append((renew_all, submit))
             if not submit:
@@ -376,6 +378,8 @@ def test_p0_3_concurrent_renewal_does_not_reach_network_twice(isolated_env: Path
             loan_id: str = "",
             renew_all: bool = False,
             submit: bool = True,
+            expected_loan_ids: list[str] | None = None,
+            expected_session: str | None = None,
         ) -> dict[str, Any]:
             if not submit:
                 with self.lock:

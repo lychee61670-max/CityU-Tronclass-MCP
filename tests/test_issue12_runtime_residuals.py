@@ -311,10 +311,10 @@ def test_p2_5_setup_page_shows_three_session_states_and_clears_forms_in_finally(
     assert 'const CSRF = "csrf-test-token";' in html
 
     # Library-only sessions are distinguishable instead of a generic "not logged in".
-    assert 'id="status-badge" class="badge ok">已登入' in html
+    assert 'id="status-badge" class="badge ok">有本機會話' in html
     assert 'id="tronclass-badge" class="badge warn">TronClass：未登入' in html
     assert 'id="urp-badge" class="badge warn">URP：未登入' in html
-    assert 'id="library-badge" class="badge ok">圖書館：已登入' in html
+    assert 'id="library-badge" class="badge ok">圖書館：本機已儲存' in html
 
     refresh_start = html.index("function refreshMeta(st)")
     refresh_end = html.index("async function postForm")

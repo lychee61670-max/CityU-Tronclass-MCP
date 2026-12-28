@@ -34,7 +34,7 @@ from .privacy import (
     normalize_key_name,
     scrub_sensitive_fields,
 )
-from .vault import SessionVault
+from .vault import SessionVault, session_identity_digest
 
 PRIMO_INST = "853CUM_INST"
 PRIMO_LANG = "zh_TW"
@@ -1508,15 +1508,15 @@ def _extract_items(data: Any, candidate_keys: tuple[str, ...], *, depth: int = 0
         if isinstance(value, list):
             return value
         if isinstance(value, dict):
-            if any(_lookup_ci(value, nested_key)[0] for nested_key in candidate_keys):
+            # blockMessage can be either a collection or an individual message.
+            if any(isinstance(_lookup_ci(value, nested)[1], (list, dict)) for nested in candidate_keys):
                 return _extract_items(value, candidate_keys, depth=depth + 1)
-            only_collection_metadata = bool(value) and all(
-                normalize_key_name(str(nested_key)).replace("_", "") in _PRIMO_COLLECTION_META_KEYS
-                for nested_key in value
-            )
+            fields = {normalize_key_name(str(k)).replace("_", ""): v for k, v in value.items()}
+            only_collection_metadata = fields.keys() <= _PRIMO_COLLECTION_META_KEYS
             has_business_field = any(
-                normalize_key_name(str(nested_key)).replace("_", "") in _PRIMO_SINGLE_RECORD_KEYS
-                for nested_key in value
+                name in _PRIMO_SINGLE_RECORD_KEYS
+                and (name not in candidate_keys or (isinstance(field, str) and field.strip()))
+                for name, field in fields.items()
             )
             if value and not only_collection_metadata and has_business_field:
                 # Primo may return a single object where its list endpoint otherwise
@@ -1674,6 +1674,48 @@ def _renew_result_unknown_error(message: str) -> AppError:
     )
 
 
+def _validate_batch_receipt(loans: list[dict[str, Any]], expected_loan_ids: set[str]) -> None:
+    """Reject ambiguous rows before counting any of the confirmed renewals."""
+    seen: set[str] = set()
+    for loan in loans:
+        loan_id = _extract_loan_id(loan)
+        if not loan_id or loan_id in seen:
+            raise _renew_result_unknown_error("圖書館續借回應缺少借閱編號或編號重複，無法確認結果。")
+        seen.add(loan_id)
+        outcomes: dict[bool, Any] = {}
+        # Check every spelling, not only the first matching alias. A generic
+        # id is a fallback and may describe a different object than loanId.
+        for field, value in loan["details"].items():
+            key = normalize_key_name(field).replace("_", "")
+            if key == "loanid" and _normalize_loan_id(value) not in {"", loan_id}:
+                raise _renew_result_unknown_error("圖書館續借回應含有互相矛盾的借閱編號。")
+            if key not in {"renewed", "renewstatus"} or value in (None, ""):
+                continue
+            if _primo_renewal_succeeded(value):
+                outcomes.setdefault(True, value)
+            elif str(value).strip().casefold() in {"n", "no", "false", "0", "failed", "denied"}:
+                outcomes.setdefault(False, value)
+            else:
+                raise _renew_result_unknown_error("圖書館回傳無法識別的續借狀態，無法確認結果。")
+        if len(outcomes) != 1:
+            raise _renew_result_unknown_error("圖書館續借回應缺少狀態或狀態互相矛盾，無法確認結果。")
+        # The validated alias may follow an empty one. Expose the same raw
+        # status that will be counted instead of resolving the aliases again.
+        loan["renewed"] = next(iter(outcomes.values()))
+    if seen != expected_loan_ids:
+        raise _renew_result_unknown_error("圖書館續借回應與已確認的借閱清單不符，無法確認全部續借結果。")
+
+
+def _primo_headers(access_token: str = "") -> dict[str, str]:
+    """Headers for the dedicated, non-redirecting Primo private account client."""
+    headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"}
+    if access_token:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", access_token):
+            raise AppError("library_login_required", "圖書館會話無效，請重新執行 login-library。")
+        headers["Authorization"] = f"Bearer {access_token}"
+    return headers
+
+
 class LibraryAccountClient:
     """Read/renew client for the authenticated Primo VE personal account."""
 
@@ -1710,7 +1752,7 @@ class LibraryAccountClient:
             )
         kwargs: dict[str, Any] = {
             "cookies": jar,
-            "headers": {"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"},
+            "headers": _primo_headers(record.library_access_token),
             "timeout": self.timeout,
             "follow_redirects": False,
             "verify": build_ssl_context(),
@@ -1728,6 +1770,7 @@ class LibraryAccountClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         retry: bool = True,
+        expected_session: str | None = None,
     ) -> tuple[Any, str]:
         url = f"{PRIMO_ACCOUNT_BASE}/{path.lstrip('/')}"
         ensure_allowed_url(url, allowed_hosts=PRIMO_ALLOWED_HOSTS, error_code="disallowed_library_host")
@@ -1735,6 +1778,11 @@ class LibraryAccountClient:
         if params:
             merged_params.update({k: v for k, v in params.items() if v is not None})
         record = self.vault.load()
+        # Check the exact record used to build this request, after token consumption.
+        if expected_session is not None and session_identity_digest(record, PRIMO_HOST) != expected_session:
+            raise AppError(
+                "confirmation_mismatch", "圖書館會話已變更，未提交續借。", hint="請重新預覽並確認續借項目。"
+            )
         with self._build_client_for_record(record) as client:
             sent_keys = collect_jar_keys(client.cookies)
             try:
@@ -1944,14 +1992,19 @@ class LibraryAccountClient:
         result = self._get_collection("fines", candidate_keys=("fine", "fines"))
         fines = [_format_fine(item) for item in (result.get("items") or [])]
         result["items"] = fines
-        balance = 0.0
-        for item in fines:
-            if not isinstance(item, dict):
-                continue
-            parsed, _ = _resolve_fine_amount(item)
-            if parsed is not None:
-                balance += parsed
-        result["total_fines"] = round(balance, 2)
+        # A summary may be the only balance supplied. Never add it to the details.
+        details = result["details"]
+        summary = _pick_first(details, "fines") if isinstance(details, dict) else None
+        balance = None
+        if isinstance(summary, dict):
+            balance, _ = _resolve_fine_amount(summary)
+            result["currency"] = _pick_first(summary, "currency")
+        if balance is None:
+            amounts = [
+                fine["amount"] for fine in fines if isinstance(fine, dict) and fine["amount"] is not None
+            ]
+            balance = sum(amounts) if amounts else None
+        result["total_fines"] = round(balance, 2) if balance is not None else None
         return result
 
     def get_blocks(self) -> dict[str, Any]:
@@ -2109,8 +2162,14 @@ class LibraryAccountClient:
         loan_id: str = "",
         renew_all: bool = False,
         submit: bool = True,
+        expected_loan_ids: list[str] | None = None,
+        expected_session: str | None = None,
     ) -> dict[str, Any]:
-        """Renew one loan or all renewable loans (explicit user request; no automatic retry)."""
+        """Renew one loan or all renewable loans without automatic retries.
+
+        Batch submissions require the confirmed preview's IDs in expected_loan_ids.
+        Only the caller knows which loans were approved, as Primo takes no ID list.
+        """
         cleaned_id = _normalize_loan_id(loan_id)
         if renew_all and cleaned_id:
             raise AppError("invalid_input", "請勿同時提供 loan_id 與 renew_all。")
@@ -2151,11 +2210,19 @@ class LibraryAccountClient:
                 "message": "已核對目前借閱狀態，尚未提交續借；請向使用者確認後再提供確認令牌提交。",
             }
         if renew_all:
+            confirmed_ids = {_normalize_loan_id(value) for value in expected_loan_ids or ()}
+            if not confirmed_ids or "" in confirmed_ids:
+                raise AppError(
+                    "library_renew_preview_incomplete",
+                    "缺少已確認的完整借閱編號清單，未提交全部續借請求。",
+                    hint="請先預覽並確認全部可續借項目。",
+                )
             payload, path = self._request(
                 "renew_all_loans",
                 method="POST",
                 json_body={"lang": PRIMO_LANG},
                 retry=False,
+                expected_session=expected_session,
             )
             action = "renew_all"
         else:
@@ -2164,19 +2231,15 @@ class LibraryAccountClient:
                 method="POST",
                 json_body={"id": cleaned_id, "lang": PRIMO_LANG},
                 retry=False,
+                expected_session=expected_session,
             )
             action = "renew_one"
         _, data = _lookup_ci(payload, "data")
         items_raw = _extract_items(data, ("loan", "loans"))
-        renewed_items = [loan for loan in (_format_loan(item) for item in items_raw) if loan]
+        renewed_items = [_format_loan(item) for item in items_raw]
         if renew_all:
+            _validate_batch_receipt(renewed_items, confirmed_ids)
             scoped_items = renewed_items
-            if not scoped_items:
-                raise AppError(
-                    "library_renew_result_unknown",
-                    "圖書館續借回應未包含任何借閱項目，無法確認全部續借結果。",
-                    hint="請先重新查詢目前借閱清單確認狀態，勿立即重複續借。",
-                )
         else:
             scoped_items = [
                 loan for loan in renewed_items if _extract_loan_id(loan) == cleaned_id
@@ -2190,7 +2253,7 @@ class LibraryAccountClient:
         renewed_ok = [
             loan
             for loan in scoped_items
-            if _primo_renewal_succeeded(_extract_renewal_status(loan))
+            if _primo_renewal_succeeded(loan["renewed"])
         ]
         not_renewed_count = len(scoped_items) - len(renewed_ok)
         return {

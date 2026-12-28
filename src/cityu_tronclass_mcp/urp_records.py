@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -190,8 +190,7 @@ def parse_academic_records_html(html: str) -> dict[str, Any]:
                 is_pending = (
                     not grade_clean
                     or grade_lower in {"--", "pending"}
-                    or "尚無成績" in grade_clean
-                    or "暂无成绩" in grade_clean
+                    or any(label in grade_clean for label in ("尚無成績", "尚无成绩", "暫無成績", "暂无成绩"))
                 )
                 if is_pending:
                     gpa = None
@@ -408,17 +407,29 @@ def parse_course_selection_html(html: str) -> dict[str, Any]:
     if table is None:
         raise AppError("urp_parse_error", "未能解析選科小表表格（#tblStepResultList）。")
 
-    rows = table.find_all("tr")
+    rows = _table_direct_rows(table)
     program_grade = ""
     printed_date = ""
     if rows:
-        meta_text = " ".join(rows[0].get_text(" ", strip=True).split())
-        prog_match = re.search(r"系級[:：]\s*(.+?)(?=\s*列印日期[:：]|$)", meta_text)
-        date_match = re.search(r"列印日期[:：]\s*(.+)$", meta_text)
-        if prog_match:
-            program_grade = prog_match.group(1).strip()
-        if date_match:
-            printed_date = date_match.group(1).strip()
+        for cell in rows[0].find_all(["th", "td"], recursive=False):
+            # Keep inline formatting together but never take a value from another
+            # line, layout table or cell. A line can contain several labels.
+            for nested in cell.find_all("table"):
+                nested.decompose()
+            for block in cell.find_all(["br", "p", "div"]):
+                block.insert_before("\n")
+                block.insert_after("\n")
+            for line in cell.get_text(" ").splitlines():
+                parts = re.split(r"(系級|列印日期)\s*[:：]", line)
+                for label, value in zip(parts[1::2], parts[2::2], strict=True):
+                    value = re.split(r"(?:學\s*生|学\s*生)?姓\s*名|[學学]\s*[號号]", value, maxsplit=1)[0]
+                    value = " ".join(value.split())
+                    if not value or re.search(r"[:：]", value) or sanitize_student_text(value) != value:
+                        continue
+                    if label == "系級":
+                        program_grade = value
+                    elif re.fullmatch(r"[0-9年月日./ -]+", value):
+                        printed_date = value
 
     courses: list[dict[str, Any]] = []
     total_credits = 0.0
@@ -847,6 +858,35 @@ def extract_sir_schedule_bootstrap(html: str) -> dict[str, Any]:
     }
 
 
+def _requested_tutoring_week(monday_date: str, friday_date: str) -> list[dict[str, str]]:
+    """Build a custom query's date labels without reusing the portal's default dates."""
+    if not monday_date and not friday_date:
+        return []
+    fmt = "%d/%m/%Y"
+    try:
+        monday = datetime.strptime(monday_date, fmt).date() if monday_date else None
+        friday = datetime.strptime(friday_date, fmt).date() if friday_date else None
+    except ValueError as exc:
+        raise AppError("invalid_date", "教師輔導日期需使用 DD/MM/YYYY 格式。") from exc
+    if (
+        (monday and monday.weekday() != 0)
+        or (friday and friday.weekday() != 4)
+        or (monday and friday and (friday - monday).days != 4)
+    ):
+        raise AppError("invalid_date_range", "教師輔導查詢需指定同一週的星期一與星期五。")
+    if monday is None:
+        assert friday is not None
+        monday = friday - timedelta(days=4)
+    # Preserve the supplied endpoints. URP does not pad inferred days or months.
+    supplied = [monday_date, "", "", "", friday_date]
+    week = []
+    for offset, name in enumerate("一二三四五"):
+        day = monday + timedelta(days=offset)
+        date_text = supplied[offset] or f"{day.day}/{day.month}/{day.year:04d}"
+        week.append({"WeekDayName": f"星期{name}", "Date": date_text})
+    return week
+
+
 class UrpRecordsMixin(UrpBaseClient):
     """Grades, course selection, study map, tuition bills, and teacher office-hours endpoints."""
 
@@ -1048,14 +1088,14 @@ class UrpRecordsMixin(UrpBaseClient):
                 )
             except httpx.HTTPError as exc:
                 raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
-        self._ensure_urp_session_response(resp, context="URP 選課階段資訊")
-        if resp.status_code >= 400:
-            raise AppError("urp_fetch_failed", f"讀取選課階段資訊失敗（HTTP {resp.status_code}）。")
-        try:
-            payload = resp.json()
-        except ValueError as exc:
-            raise AppError("invalid_json", "選課階段資訊回傳非 JSON 資料。") from exc
-        parsed = parse_course_selection_step(payload)
+            self._ensure_urp_session_response(resp, context="URP 選課階段資訊")
+            if resp.status_code >= 400:
+                raise AppError("urp_fetch_failed", f"讀取選課階段資訊失敗（HTTP {resp.status_code}）。")
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise AppError("invalid_json", "選課階段資訊回傳非 JSON 資料。") from exc
+            parsed = parse_course_selection_step(payload)
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
@@ -1074,34 +1114,24 @@ class UrpRecordsMixin(UrpBaseClient):
         if scope not in {"my_teachers", "all_teachers"}:
             raise AppError("invalid_scope", "scope 僅支援 `my_teachers` 或 `all_teachers`。")
 
+        requested_week = _requested_tutoring_week(monday_date.strip(), friday_date.strip())
         with self._session_client() as client:
             page_resp = self._open_campus_app(client, ("教師輔導時間查詢", "tutoring"))
             boot = extract_sir_schedule_bootstrap(page_resp.text)
-            raw_week_days = boot.get("week_days", [])
-            week_days = (
-                [item for item in raw_week_days if isinstance(item, dict)]
-                if isinstance(raw_week_days, list)
-                else []
-            )
+            week_days = boot["week_days"]
+            if requested_week:
+                english_names = {
+                    _scalar_text(day.get("WeekDayName")): _scalar_text(day.get("WeekDayEName"))
+                    for day in week_days
+                }
+                for day in requested_week:
+                    if name := english_names.get(day["WeekDayName"]):
+                        day["WeekDayEName"] = name
+                week_days = requested_week
+            dates = [value for item in week_days if (value := _scalar_text(item.get("Date")))]
             semester_info = boot.get("semester")
             if not isinstance(semester_info, dict):
                 semester_info = {}
-            default_mon = next(
-                (
-                    date_text
-                    for item in week_days
-                    if (date_text := _scalar_text(item.get("Date")))
-                ),
-                "",
-            )
-            default_fri = next(
-                (
-                    date_text
-                    for item in reversed(week_days)
-                    if (date_text := _scalar_text(item.get("Date")))
-                ),
-                "",
-            )
             seme_code = _scalar_text(semester_info.get("Semester")) or "10"
             seme_year = (
                 _scalar_text(boot.get("seme_year"))
@@ -1123,8 +1153,8 @@ class UrpRecordsMixin(UrpBaseClient):
                 "semester": seme_code,
                 "sirIdName": keyword.strip(),
                 "sdeptId": department_id.strip(),
-                "mondayDate": monday_date.strip() or default_mon,
-                "fridayDate": friday_date.strip() or default_fri,
+                "mondayDate": dates[0] if dates else "",
+                "fridayDate": dates[-1] if dates else "",
             }
             try:
                 api_resp = self._request_get(
@@ -1143,28 +1173,28 @@ class UrpRecordsMixin(UrpBaseClient):
             except ValueError as exc:
                 raise AppError("invalid_json", "教師輔導時間端點回傳非 JSON 資料。") from exc
 
-        if not isinstance(payload, dict):
-            raise AppError(
-                "urp_parse_error",
-                "URP 教師輔導時間端點回傳格式異常，無法確認查詢結果。",
-            )
-        ensure_json_not_error_envelope(payload, context="URP 教師輔導時間端點")
-        if "Sirs" not in payload and "TimePeriods" not in payload:
-            raise AppError(
-                "urp_parse_error",
-                "URP 教師輔導時間端點缺少 Sirs/TimePeriods 陣列，無法確認查詢結果。",
-            )
-        raw_sirs = payload.get("Sirs", [])
-        raw_periods = payload.get("TimePeriods", [])
-        if raw_sirs is None:
-            raw_sirs = []
-        if raw_periods is None:
-            raw_periods = []
-        if not isinstance(raw_sirs, list) or not isinstance(raw_periods, list):
-            raise AppError(
-                "urp_parse_error",
-                "URP 教師輔導時間端點回傳格式異常，無法確認查詢結果。",
-            )
+            if not isinstance(payload, dict):
+                raise AppError(
+                    "urp_parse_error",
+                    "URP 教師輔導時間端點回傳格式異常，無法確認查詢結果。",
+                )
+            ensure_json_not_error_envelope(payload, context="URP 教師輔導時間端點")
+            if "Sirs" not in payload and "TimePeriods" not in payload:
+                raise AppError(
+                    "urp_parse_error",
+                    "URP 教師輔導時間端點缺少 Sirs/TimePeriods 陣列，無法確認查詢結果。",
+                )
+            raw_sirs = payload.get("Sirs", [])
+            raw_periods = payload.get("TimePeriods", [])
+            if raw_sirs is None:
+                raw_sirs = []
+            if raw_periods is None:
+                raw_periods = []
+            if not isinstance(raw_sirs, list) or not isinstance(raw_periods, list):
+                raise AppError(
+                    "urp_parse_error",
+                    "URP 教師輔導時間端點回傳格式異常，無法確認查詢結果。",
+                )
         sirs = scrub_sensitive_fields(raw_sirs)
         periods = scrub_sensitive_fields(raw_periods)
         return {

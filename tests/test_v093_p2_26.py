@@ -141,7 +141,7 @@ def test_p2_26_renew_all_empty_post_result_is_unknown(data: dict[str, Any]) -> N
 
     client = LibraryAccountClient(_seed_vault(), transport=httpx.MockTransport(handler))
     with pytest.raises(AppError) as exc_info:
-        client.renew_loans(renew_all=True)
+        client.renew_loans(renew_all=True, expected_loan_ids=["L1"])
     assert exc_info.value.code == "library_renew_result_unknown"
     assert calls == ["POST"]
 
@@ -177,7 +177,7 @@ def test_p2_26_renew_all_single_object_result_preserves_counts(
         )
 
     client = LibraryAccountClient(_seed_vault(), transport=httpx.MockTransport(handler))
-    result = client.renew_loans(renew_all=True)
+    result = client.renew_loans(renew_all=True, expected_loan_ids=["L1"])
     assert (
         result["renewed_count"],
         result["not_renewed_count"],

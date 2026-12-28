@@ -170,6 +170,42 @@ class SessionRecord(BaseModel):
     tronclass_lineage_id: str = ""
     library_lineage_id: str = ""
     library_account_key: str = ""
+    library_access_token: str = Field(default="", repr=False)
+
+
+def session_identity_digest(record: SessionRecord | None, *domains: str) -> str:
+    """Stable confirmation binding for the login that owns the request cookies."""
+    if record is None:
+        return "anonymous"
+    normalized_domains = sorted({d.lower() for d in domains if d})
+    is_library = bool(normalized_domains) and all(
+        d == PRIMO_HOST.lower() or "primo" in d or "exlibrisgroup" in d
+        for d in normalized_domains
+    )
+    specific_lineage = (
+        (record.library_lineage_id or "").strip()
+        if is_library
+        else (record.tronclass_lineage_id or "").strip()
+    )
+    lineage = specific_lineage or (record.login_lineage_id or "").strip()
+    if lineage:
+        return f"lineage:{lineage}"
+    account_key = (
+        record.library_account_key if is_library else record.account_key
+    )
+    raw = json.dumps(
+        {
+            "account_hint": record.account_hint,
+            "account_key": (account_key or "").strip(),
+            "auth_method": record.auth_method,
+            "saved_at": record.saved_at,
+            "base_url": record.base_url,
+            "domains": normalized_domains,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return "legacy:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def new_login_lineage_id() -> str:
@@ -343,6 +379,8 @@ class SessionVault:
         self._lock = _get_vault_lock(self.paths.data_dir)
         self._keyring_account = _keyring_account_for(self.paths.data_dir)
         self._used_keyring_account: str | None = None
+        # Keep online observations local to this client, never in the portable vault.
+        self._session_checks: dict[tuple[str, str, str], bool] = {}
         self._cached_key: tuple[str, bytes] | None = None
         self._cached_key_stamp: tuple[Any, ...] | None = None
         self._cached_record: tuple[tuple[int, int, int], tuple[Any, ...], SessionRecord] | None = None
@@ -1094,6 +1132,38 @@ class SessionVault:
         except (OSError, UnicodeError):
             return "0"
 
+    @staticmethod
+    def _check_key(record: SessionRecord, host: str) -> tuple[str, str, str]:
+        # Library login and ordinary cookie refreshes preserve the campus lineage.
+        lineage = record.tronclass_lineage_id or record.login_lineage_id or record.saved_at
+        return host, lineage, record.account_key
+
+    def record_session_check(self, record: SessionRecord, host: str, *, valid: bool) -> None:
+        """Bind evidence to the login that sent the request, even if a new login raced it."""
+        key = self._check_key(record, host)
+        with self._lock.rlock:
+            self._session_checks.pop(key, None)
+            self._session_checks[key] = valid
+            if len(self._session_checks) > 8:
+                del self._session_checks[next(iter(self._session_checks))]
+
+    def _session_state(self, record: SessionRecord, host: str, cookies: list[StoredCookie]) -> str:
+        candidates = [
+            c for c in cookies
+            if c.domain.lstrip(".").lower() == host
+            and c.name.casefold() not in {"language", "lang", "ninja_lang", "locale", ".aspnetcore.culture"}
+        ]
+        if not candidates:
+            return "missing"
+        now = time.time()
+        if all(c.expires is not None and c.expires <= now for c in candidates):
+            return "expired"
+        with self._lock.rlock:
+            valid = self._session_checks.get(self._check_key(record, host))
+        if valid is None:
+            return "unverified"
+        return "verified" if valid else "invalid"
+
     def status(self, *, include_local_path: bool = False) -> dict[str, Any]:
         from .http_client import get_circuit_breaker_status, is_valid_ascii_cookie
 
@@ -1106,6 +1176,8 @@ class SessionVault:
         base: dict[str, Any] = {
             "logged_in": False,
             "tronclass_session": False,
+            "tronclass_state": "missing",
+            "urp_state": "missing",
             "auth_method": None,
             "account_hint": "",
             "saved_at": None,
@@ -1140,28 +1212,26 @@ class SessionVault:
             for c in record.cookies
             if c.name and c.value and is_valid_ascii_cookie(c.name, c.value)
         ]
-        tronclass_ready = any(
-            (c.domain or "").lstrip(".").lower() == TRONCLASS_HOST
-            and (c.expires is None or c.expires > now)
-            for c in valid_cookies
-        )
-        urp_ready = any(
-            (c.domain or "").lstrip(".").lower() == URP_HOST
-            and (c.expires is None or c.expires > now)
-            for c in valid_cookies
-        )
+        tc_state = self._session_state(record, TRONCLASS_HOST, valid_cookies)
+        urp_state = self._session_state(record, URP_HOST, valid_cookies)
+        tronclass_ready = tc_state in {"unverified", "verified"}
+        urp_ready = urp_state in {"unverified", "verified"}
         library_ready = any(
             (c.domain or "").lstrip(".").lower() == PRIMO_HOST
             and (c.expires is None or c.expires > now)
             for c in valid_cookies
         )
         urp_warning = record.urp_warning
-        if tronclass_ready and not urp_ready and not urp_warning:
+        if urp_state in {"invalid", "expired"}:
+            urp_warning = "URP 會話已失效，請執行 `cityu-tronclass-mcp login-browser` 重新登入。"
+        elif tronclass_ready and not urp_ready and not urp_warning:
             urp_warning = "目前會話僅含 TronClass Cookie（缺少 urp.cityu.edu.mo 會話），URP 課表/成績工具需要透過 `login-browser` 或 `import-session` 登入。"
         return {
             **base,
             "logged_in": tronclass_ready,
             "tronclass_session": tronclass_ready,
+            "tronclass_state": tc_state,
+            "urp_state": urp_state,
             "auth_method": record.auth_method,
             "account_hint": record.account_hint,
             "saved_at": record.saved_at,
@@ -1262,4 +1332,5 @@ def import_portable_session(bundle_text: str, passphrase: str) -> SessionRecord:
     }
     if not has_library:
         updates["library_account_key"] = ""
+        updates["library_access_token"] = ""
     return record.model_copy(update=updates)

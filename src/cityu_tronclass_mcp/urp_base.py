@@ -500,11 +500,61 @@ class UrpBaseClient:
         }
         if self._transport is not None:
             kwargs["transport"] = self._transport
+        # A redirect can be a normal part of the portal handshake. Only use
+        # terminal evidence, never an intermediate hop or a bare permission error.
+        last: httpx.Response | None = None
+
+        def observe(response: httpx.Response) -> None:
+            nonlocal last
+            last = response
+
         with httpx.Client(**kwargs) as client:  # type: ignore[arg-type]
+            client.event_hooks["response"].append(observe)
             try:
                 yield client
+            except AppError as exc:
+                if last is not None and (
+                    (exc.code == "needs_browser_sso" and self._session_rejected(last))
+                    or (exc.code == "urp_parse_error" and self._json_denies_session(last))
+                ):
+                    self.vault.record_session_check(record, URP_HOST, valid=False)
+                raise
+            else:
+                # Some submissions interpret their final response after leaving
+                # this context. A login page or redirect is never proof of success.
+                if last is not None and last.url.host == URP_HOST:
+                    if self._session_rejected(last):
+                        self.vault.record_session_check(record, URP_HOST, valid=False)
+                    elif last.status_code == 200 and last.request.method == "GET":
+                        self.vault.record_session_check(record, URP_HOST, valid=True)
             finally:
                 persist_cookie_jar_updates(self.vault, record, client.cookies.jar, sent_keys=sent_keys)
+
+    @staticmethod
+    def _json_denies_session(response: httpx.Response) -> bool:
+        """An explicit login rejection can arrive as a business error with HTTP 200."""
+        if response.url.host != URP_HOST or response.status_code != 200:
+            return False
+        try:
+            payload = response.json()
+        except ValueError:
+            return False
+        from .auth import _envelope_denies_session
+
+        return isinstance(payload, dict) and _envelope_denies_session(payload)
+
+    def _session_rejected(self, response: httpx.Response) -> bool:
+        if response.url.host not in {URP_HOST, IDENTITY_HOST}:
+            return False
+        if response.status_code == 401:
+            return True
+        if 300 <= response.status_code < 400:
+            location = response.headers.get("location", "").strip()
+            try:
+                return bool(location) and _is_login_target_url(urljoin(str(response.url), location))
+            except ValueError:
+                return False
+        return response.status_code == 200 and self._looks_like_login_response(response)
 
     @staticmethod
     def _is_interactive_sso_host(url: str) -> bool:

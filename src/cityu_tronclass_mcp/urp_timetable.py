@@ -808,13 +808,19 @@ class UrpTimetableClient(UrpBaseClient):
                     "invalid_week",
                     f"第 {target_week} 週不在目前學期的週次範圍內（共 {len(weeks)} 週）。",
                 )
+            # parse_week_list emits an ISO date or "" for an unparseable date.
+            # An undated candidate cannot safely be excluded by the range filter.
+            for wk in selected_weeks:
+                if not wk.start_date:
+                    raise AppError(
+                        "urp_parse_error",
+                        f"URP 週次清單第 {wk.week_number} 週缺少開始日期，無法確認課表對應週次。",
+                        hint="頁面格式可能已變更或登入已過期，請執行 `cityu-tronclass-mcp login-browser` 後重試。",
+                    )
             if range_start or range_end:
                 filtered_weeks: list[UrpWeekInfo] = []
                 for week in selected_weeks:
-                    try:
-                        week_start = date.fromisoformat(week.start_date)
-                    except ValueError:
-                        continue
+                    week_start = date.fromisoformat(week.start_date)
                     week_end = week_start + timedelta(days=6)
                     if range_start and week_end < range_start:
                         continue
@@ -831,12 +837,6 @@ class UrpTimetableClient(UrpBaseClient):
             all_sessions: list[TimetableSession] = []
             holidays_map: dict[str, str] = {}
             for wk in selected_weeks:
-                if not wk.start_date:
-                    raise AppError(
-                        "urp_parse_error",
-                        f"URP 週次清單第 {wk.week_number} 週缺少開始日期，無法確認課表對應週次。",
-                        hint="頁面格式可能已變更或登入已過期，請執行 `cityu-tronclass-mcp login-browser` 後重試。",
-                    )
                 if _rendered_schedule_first_date(soup) != wk.start_date:
                     soup = self._postback(client, page_url, soup, event_target=wk.event_target)
                     rendered_date = _rendered_schedule_first_date(soup)

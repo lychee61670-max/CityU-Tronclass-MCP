@@ -151,19 +151,25 @@ def _render_page(
     hint = html.escape(str(status.get("account_hint") or "未設定"))
     method = html.escape(str(status.get("auth_method") or "-"))
     saved_at = html.escape(str(status.get("saved_at") or "-"))
-    badge = "已登入" if any_connected else "未登入"
+    labels = {
+        "unverified": "未驗證",
+        "verified": "最近驗證成功",
+        "invalid": "已失效，請重新登入",
+        "expired": "已過期，請重新登入",
+        "missing": "未登入",
+    }
+    badge = "有本機會話" if any_connected else "未登入"
     badge_cls = "ok" if any_connected else "warn"
-    tronclass_badge = (
-        "ok" if tronclass_connected else "warn",
-        "已登入" if tronclass_connected else "未登入",
-    )
-    urp_badge = (
-        "ok" if urp_connected else "warn",
-        "已登入" if urp_connected else "未登入",
-    )
+
+    def campus_badge(state: str | None, active: bool) -> tuple[str, str]:
+        text = labels.get(state or "", "未驗證" if active else "未登入")
+        return ("ok" if state == "verified" else "warn", text)
+
+    tronclass_badge = campus_badge(status.get("tronclass_state"), tronclass_connected)
+    urp_badge = campus_badge(status.get("urp_state"), urp_connected)
     library_badge = (
         "ok" if library_connected else "warn",
-        "已登入" if library_connected else "未登入",
+        "本機已儲存" if library_connected else "未登入",
     )
 
     return f"""<!DOCTYPE html>
@@ -233,7 +239,7 @@ def _render_page(
         <div>儲存時間：<strong id="saved_at">{saved_at}</strong></div>
       </div>
       <div class="row">
-        <button id="verify-btn" type="button" class="secondary">測試目前會話</button>
+        <button id="verify-btn" type="button" class="secondary">驗證 TronClass 會話</button>
         <button id="logout-btn" type="button" class="danger">清除本地會話與金鑰</button>
       </div>
       <div id="global-msg" class="msg"></div>
@@ -306,10 +312,13 @@ def _render_page(
       }});
       showMsg("global-msg", ok, message);
     }}
-    function setSessionBadge(id, label, active) {{
+    const sessionLabels = {json.dumps(labels, ensure_ascii=False)};
+    function setSessionBadge(id, label, active, state) {{
       const el = document.getElementById(id);
-      el.className = "badge " + (active ? "ok" : "warn");
-      el.textContent = label + "：" + (active ? "已登入" : "未登入");
+      const ready = state === "verified" || (id === "library-badge" && active);
+      el.className = "badge " + (ready ? "ok" : "warn");
+      const local = id === "library-badge" ? "本機已儲存" : "未驗證";
+      el.textContent = label + "：" + (sessionLabels[state] || (active ? local : "未登入"));
     }}
     function refreshMeta(st) {{
       const data = st || {{}};
@@ -321,9 +330,9 @@ def _render_page(
       const anyActive = tronclassActive || urpActive || libraryActive;
       const badge = document.getElementById("status-badge");
       badge.className = "badge " + (anyActive ? "ok" : "warn");
-      badge.textContent = anyActive ? "已登入" : "未登入";
-      setSessionBadge("tronclass-badge", "TronClass", tronclassActive);
-      setSessionBadge("urp-badge", "URP", urpActive);
+      badge.textContent = anyActive ? "有本機會話" : "未登入";
+      setSessionBadge("tronclass-badge", "TronClass", tronclassActive, data.tronclass_state);
+      setSessionBadge("urp-badge", "URP", urpActive, data.urp_state);
       setSessionBadge("library-badge", "圖書館", libraryActive);
       document.getElementById("hint").textContent = data.account_hint || "未設定";
       document.getElementById("method").textContent = data.auth_method || "-";
@@ -455,7 +464,7 @@ def _render_page(
     }}
     async function verifySession() {{
       const res = await postForm("/api/verify", {{}});
-      showMsg("global-msg", res.ok, res.ok ? ("會話有效！學期數量：" + res.semester_count) : (res.error?.message || "驗證失敗"));
+      showMsg("global-msg", res.ok, res.ok ? ("TronClass 會話有效！學期數量：" + res.semester_count) : (res.error?.message || "驗證失敗"));
       if (res.status) refreshMeta(res.status);
     }}
     async function logoutSession() {{
@@ -824,12 +833,12 @@ def _make_setup_server(
                     return
                 if self.path == "/api/verify":
                     client = TronClassClient(TronClassHttpClient(session_vault))
-                    semesters = client.list_semesters()
+                    verified = client.verify_session()
                     self._send_json(
                         {
                             "ok": True,
-                            "semester_count": semesters["count"],
-                            "status": _safe_status(),
+                            "semester_count": verified["semester_count"],
+                            "status": verified,
                         }
                     )
                     return

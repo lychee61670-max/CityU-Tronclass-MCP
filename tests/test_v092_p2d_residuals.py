@@ -248,7 +248,7 @@ def test_p2_26_renew_all_empty_item_object_is_unknown() -> None:
     )
     assert _format_loan({}) == {}
     with pytest.raises(AppError) as exc_info:
-        client.renew_loans(renew_all=True)
+        client.renew_loans(renew_all=True, expected_loan_ids=["L1"])
     assert exc_info.value.code == "library_renew_result_unknown"
     assert calls == ["POST"]
 

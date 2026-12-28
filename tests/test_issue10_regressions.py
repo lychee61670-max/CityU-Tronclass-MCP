@@ -303,6 +303,7 @@ def test_server_write_tools_require_preview_confirmation_token(isolated_env: Pat
             loan_id: str = "",
             renew_all: bool = False,
             submit: bool = True,
+            expected_session: str | None = None,
         ) -> dict:
             self.calls.append((loan_id, renew_all, submit))
             if not submit:

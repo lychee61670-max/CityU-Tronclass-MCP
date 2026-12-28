@@ -129,6 +129,8 @@ def test_renew_all_rejects_incomplete_previews_and_recovers_unused_token(
             loan_id: str = "",
             renew_all: bool = False,
             submit: bool = True,
+            expected_loan_ids: list[str] | None = None,
+            expected_session: str | None = None,
         ) -> dict[str, Any]:
             if not submit:
                 return dict(self.preview_payload)
@@ -207,6 +209,8 @@ def test_domain_lineages_isolate_confirmations_and_minimal_profile(
             loan_id: str = "",
             renew_all: bool = False,
             submit: bool = True,
+            expected_loan_ids: list[str] | None = None,
+            expected_session: str | None = None,
         ) -> dict[str, Any]:
             if not submit:
                 return {

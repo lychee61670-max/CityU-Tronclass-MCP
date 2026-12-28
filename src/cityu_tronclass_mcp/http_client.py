@@ -1448,7 +1448,9 @@ class TronClassHttpClient:
             raise _not_authenticated_error()
         return record
 
-    def _check_403_reason(self, client: httpx.Client, request_url: str) -> AppError:
+    def _check_403_reason(
+        self, client: httpx.Client, request_url: str, record: SessionRecord
+    ) -> AppError:
         """Disambiguate session expiry from resource-level 403 permission denials."""
         path = urlparse(request_url).path
         if path == "/api/my-semesters":
@@ -1462,7 +1464,7 @@ class TronClassHttpClient:
                 circuit_breaker=self.circuit_breaker,
                 record_403=False,
             )
-            if probe.status_code == 200 and self._probe_confirms_session(probe):
+            if self._observe_session(record, probe):
                 if path.startswith("/api/forum/categories/"):
                     return AppError(
                         "forbidden",
@@ -1473,24 +1475,52 @@ class TronClassHttpClient:
         return _not_authenticated_error("HTTP 403")
 
     @staticmethod
-    def _probe_confirms_session(probe: httpx.Response) -> bool:
+    def _semester_probe_state(probe: httpx.Response) -> str:
         if probe.status_code != 200:
-            return False
+            return "unverified"
         content_type = probe.headers.get("content-type", "").lower()
         if "text/html" in content_type:
-            return False
+            return "unverified"
         try:
             payload = probe.json()
         except ValueError:
-            return False
+            return "unverified"
         if not isinstance(payload, dict):
-            return False
+            return "unverified"
         # Imported lazily to avoid a circular import: auth depends on http_client.
-        from .auth import _looks_like_semester_payload, _payload_indicates_error
+        from .auth import _envelope_denies_session, _looks_like_semester_payload, _payload_indicates_error
 
         if _payload_indicates_error(payload):
+            return "invalid" if _envelope_denies_session(payload) else "error"
+        return "verified" if _looks_like_semester_payload(payload) else "unverified"
+
+    @staticmethod
+    def _probe_confirms_session(probe: httpx.Response) -> bool:
+        return TronClassHttpClient._semester_probe_state(probe) == "verified"
+
+    def _observe_session(self, record: SessionRecord, response: httpx.Response) -> bool:
+        """Record decisive signals and return whether this was a successful semester probe."""
+        host = response.url.host
+        if host not in {TRONCLASS_HOST, URP_HOST}:
             return False
-        return _looks_like_semester_payload(payload)
+        if response.status_code == 401:
+            self.vault.record_session_check(record, host, valid=False)
+        elif 300 <= response.status_code < 400:
+            location = response.headers.get("location", "").strip()
+            with contextlib.suppress(ValueError):
+                if location and is_login_redirect_url(urljoin(str(response.url), location)):
+                    self.vault.record_session_check(record, host, valid=False)
+        elif host == TRONCLASS_HOST and response.url.path == "/api/my-semesters":
+            state = self._semester_probe_state(response)
+            if state == "invalid":
+                self.vault.record_session_check(record, host, valid=False)
+                raise _not_authenticated_error("學期列表回傳未認證狀態")
+            if state == "error":
+                raise AppError("auth_verify_failed", "學期列表回傳錯誤，無法驗證 TronClass 會話。")
+            if state == "verified":
+                self.vault.record_session_check(record, host, valid=True)
+                return True
+        return False
 
     def get_raw(
         self,
@@ -1544,6 +1574,8 @@ class TronClassHttpClient:
                         hint="請檢查本機網路或學校 TronClass 服務是否可達。",
                     ) from exc
 
+                if not allow_identity_redirect or response.status_code == 401:
+                    self._observe_session(record, response)
                 if 300 <= response.status_code < 400:
                     if not follow_redirects:
                         persist_cookie_jar_updates(
@@ -1568,7 +1600,7 @@ class TronClassHttpClient:
                 if response.status_code == 401:
                     raise _not_authenticated_error("HTTP 401")
                 if response.status_code == 403:
-                    raise self._check_403_reason(client, str(response.url))
+                    raise self._check_403_reason(client, str(response.url), record)
 
                 persist_cookie_jar_updates(self.vault, record, client.cookies.jar, sent_keys=sent_keys)
                 return response
@@ -1610,10 +1642,12 @@ class TronClassHttpClient:
                 self.rate_limiter.wait()
                 try:
                     with client.stream("GET", target_url) as resp:
+                        if resp.status_code == 401 or 300 <= resp.status_code < 400:
+                            self._observe_session(record, resp)
                         if resp.status_code == 401:
                             raise _not_authenticated_error("HTTP 401")
                         if resp.status_code == 403:
-                            raise self._check_403_reason(client, str(resp.url))
+                            raise self._check_403_reason(client, str(resp.url), record)
                         self.circuit_breaker.record_status(resp.status_code)
                         headers_lower = {str(k).lower(): str(v) for k, v in resp.headers.items()}
                         yield resp.status_code, headers_lower, str(resp.url), resp.iter_bytes
