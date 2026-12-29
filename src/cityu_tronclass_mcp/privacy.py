@@ -595,6 +595,7 @@ def sanitize_path_identifiers(path: str) -> str:
             break
         cleaned = decoded
     cleaned = cleaned.split("?", 1)[0].split("#", 1)[0]
+    cleaned = re.sub(r";[^/]*", "", cleaned)
     cleaned = USER_PATH_SEGMENT_RE.sub(r"/\1/{uid}", cleaned)
     cleaned = STUDENT_UID_TOKEN_RE.sub("{uid}", cleaned)
     path_text = cleaned
@@ -616,8 +617,17 @@ def html_to_plain_text(value: str, *, max_chars: int = 8000) -> str:
     """
     if not value:
         return ""
-    text = re.sub(r"<!--[\s\S]*?-->", "", value)
-    text = re.sub(r"<!--[\s\S]*$", "", text)
+    parts = []
+    cursor = 0
+    while (start := value.find("<!--", cursor)) >= 0:
+        parts.append(value[cursor:start])
+        end = value.find("-->", start + 4)
+        if end < 0:
+            break
+        cursor = end + 3
+    else:
+        parts.append(value[cursor:])
+    text = "".join(parts)
     # Preserve C++ standard-library template expressions such as
     # `std::vector<link>` whose argument happens to share an HTML tag name.
     text = _CPP_STD_TEMPLATE_RE.sub(

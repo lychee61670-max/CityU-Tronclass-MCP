@@ -71,7 +71,7 @@ def test_capabilities_tracks_rejection_and_recovery_without_network_or_vault_wri
     caps = call("get_capabilities")
     auth = caps["auth"]
     assert not auth["logged_in"] and not auth["tronclass_session"]
-    assert auth["urp_session"] and auth["library_session"]
+    assert auth["urp_session"]
     assert initial["tronclass_state"] == "unverified"
     assert auth["tronclass_state"] == "invalid"
     assert "login-browser" in caps["tronclass_note"]
@@ -132,7 +132,7 @@ def test_urp_login_failure_does_not_affect_other_subsystems(code, state):
         urp._follow_urp_url(client, f"https://{URP_HOST}/SirSchedule/Student/Index/")
     assert exc.value.code == "needs_browser_sso"
     status = vault.status()
-    assert status["logged_in"] and status["library_session"]
+    assert status["logged_in"]
     assert status["urp_session"] is (code == 403)
     assert status["urp_state"] == state
     if code != 403:

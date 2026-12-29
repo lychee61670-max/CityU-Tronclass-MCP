@@ -173,35 +173,35 @@ def test_srv04_valid_github_release_url_is_preserved() -> None:
 def test_srv05_fingerprint_encodes_lone_surrogates() -> None:
     payload = '{"loan_id":"\ud800"}'
     expected = hashlib.sha256(
-        f"renew_library_loans\0{payload}".encode("utf-8", errors="surrogatepass")
+        f"book_seminar_room\0{payload}".encode("utf-8", errors="surrogatepass")
     ).hexdigest()
-    assert confirmation._fingerprint("renew_library_loans", payload) == expected
+    assert confirmation._fingerprint("book_seminar_room", payload) == expected
 
 
 def test_srv05_confirmation_store_handles_lone_surrogates() -> None:
     store = confirmation.ConfirmationStore()
     payload = '{"loan_id":"\ud800"}'
     issued = store.issue(
-        "renew_library_loans",
+        "book_seminar_room",
         payload,
         precheck_payload="ok",
     )
     token = issued["confirmation_token"]
     store.ensure_present(
         token,
-        "renew_library_loans",
+        "book_seminar_room",
         precheck_payload="ok",
     )
     with pytest.raises(AppError) as mismatch:
         store.ensure_present(
             token,
-            "renew_library_loans",
+            "book_seminar_room",
             precheck_payload='{"loan_id":"\udfff"}',
         )
     assert mismatch.value.code == "confirmation_mismatch"
-    store.consume(token, "renew_library_loans", payload)
+    store.consume(token, "book_seminar_room", payload)
     with pytest.raises(AppError) as replay:
-        store.consume(token, "renew_library_loans", payload)
+        store.consume(token, "book_seminar_room", payload)
     assert replay.value.code == "confirmation_invalid"
 
 

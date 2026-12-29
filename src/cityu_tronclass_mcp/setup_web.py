@@ -25,12 +25,8 @@ from .auth import (
 from .browser_login import is_ephemeral_env, login_via_browser, maybe_warn_profile_risk
 from .errors import AppError
 from .http_client import TronClassHttpClient
-from .library_login import (
-    login_library_via_browser,
-    save_preserving_library,
-)
 from .tronclass import TronClassClient
-from .vault import SessionVault
+from .vault import SessionVault, save_login
 
 logger = logging.getLogger(__name__)
 CSRF_TOKEN_TTL_SECONDS = 600.0
@@ -146,8 +142,7 @@ def _render_page(
         else bool(status.get("logged_in"))
     )
     urp_connected = bool(status.get("urp_session"))
-    library_connected = bool(status.get("library_session"))
-    any_connected = tronclass_connected or urp_connected or library_connected
+    any_connected = tronclass_connected or urp_connected
     hint = html.escape(str(status.get("account_hint") or "未設定"))
     method = html.escape(str(status.get("auth_method") or "-"))
     saved_at = html.escape(str(status.get("saved_at") or "-"))
@@ -167,10 +162,6 @@ def _render_page(
 
     tronclass_badge = campus_badge(status.get("tronclass_state"), tronclass_connected)
     urp_badge = campus_badge(status.get("urp_state"), urp_connected)
-    library_badge = (
-        "ok" if library_connected else "warn",
-        "本機已儲存" if library_connected else "未登入",
-    )
 
     return f"""<!DOCTYPE html>
 <html lang="zh-Hant">
@@ -230,7 +221,6 @@ def _render_page(
       <div class="row" id="session-badges">
         <span id="tronclass-badge" class="badge {tronclass_badge[0]}">TronClass：{tronclass_badge[1]}</span>
         <span id="urp-badge" class="badge {urp_badge[0]}">URP：{urp_badge[1]}</span>
-        <span id="library-badge" class="badge {library_badge[0]}">圖書館：{library_badge[1]}</span>
       </div>
       <p>此頁面僅在本機 <code>127.0.0.1</code> 運行。帳號密碼與 Cookie 不會經過 AI Agent，僅在本地驗證並加密儲存會話。</p>
       <div class="meta">
@@ -252,15 +242,6 @@ def _render_page(
         <button id="browser-btn" type="button">啟動瀏覽器完成微軟 SSO 登入</button>
       </div>
       <div id="browser-msg" class="msg"></div>
-    </div>
-
-    <div class="card">
-      <h2>圖書館個人帳戶（Primo VE）</h2>
-      <p>如需查詢借閱、罰款或續借，可使用本機瀏覽器登入圖書館個人帳戶；Cookie 會併入同一個加密會話。</p>
-      <div class="row">
-        <button id="library-btn" type="button" class="secondary">登入圖書館個人帳戶</button>
-      </div>
-      <div id="library-msg" class="msg"></div>
     </div>
 
     <div class="card">
@@ -315,9 +296,9 @@ def _render_page(
     const sessionLabels = {json.dumps(labels, ensure_ascii=False)};
     function setSessionBadge(id, label, active, state) {{
       const el = document.getElementById(id);
-      const ready = state === "verified" || (id === "library-badge" && active);
+      const ready = state === "verified";
       el.className = "badge " + (ready ? "ok" : "warn");
-      const local = id === "library-badge" ? "本機已儲存" : "未驗證";
+      const local = "未驗證";
       el.textContent = label + "：" + (sessionLabels[state] || (active ? local : "未登入"));
     }}
     function refreshMeta(st) {{
@@ -326,14 +307,12 @@ def _render_page(
         ? Boolean(data.tronclass_session)
         : Boolean(data.logged_in);
       const urpActive = Boolean(data.urp_session);
-      const libraryActive = Boolean(data.library_session);
-      const anyActive = tronclassActive || urpActive || libraryActive;
+      const anyActive = tronclassActive || urpActive;
       const badge = document.getElementById("status-badge");
       badge.className = "badge " + (anyActive ? "ok" : "warn");
       badge.textContent = anyActive ? "有本機會話" : "未登入";
       setSessionBadge("tronclass-badge", "TronClass", tronclassActive, data.tronclass_state);
       setSessionBadge("urp-badge", "URP", urpActive, data.urp_state);
-      setSessionBadge("library-badge", "圖書館", libraryActive);
       document.getElementById("hint").textContent = data.account_hint || "未設定";
       document.getElementById("method").textContent = data.auth_method || "-";
       document.getElementById("saved_at").textContent = data.saved_at || "-";
@@ -435,20 +414,6 @@ def _render_page(
         document.getElementById("password").value = "";
       }}
     }}
-    async function startLibraryLogin() {{
-      const btn = document.getElementById("library-btn");
-      btn.disabled = true;
-      showMsg("library-msg", true, "已啟動圖書館登入視窗，請完成 CityU 登入…");
-      try {{
-        const res = await postForm("/api/login-library", {{}});
-        showMsg("library-msg", res.ok, res.ok ? "圖書館個人帳戶登入成功，會話已加密儲存！" : (res.error?.message || "登入失敗"));
-        if (res.status) refreshMeta(res.status);
-      }} catch (err) {{
-        showMsg("library-msg", false, "請求失敗：" + err);
-      }} finally {{
-        if (!SETUP_LOCKED) btn.disabled = false;
-      }}
-    }}
     async function submitCookie(e) {{
       e.preventDefault();
       const cookie_header = document.getElementById("cookie_header").value;
@@ -474,7 +439,6 @@ def _render_page(
           res.status.logged_in
           || res.status.tronclass_session
           || res.status.urp_session
-          || res.status.library_session
         )
       );
       const loggedOut = res.ok || (res.status && !anyActive);
@@ -499,7 +463,6 @@ def _render_page(
     document.getElementById("verify-btn").addEventListener("click", verifySession);
     document.getElementById("logout-btn").addEventListener("click", logoutSession);
     document.getElementById("browser-btn").addEventListener("click", startBrowserLogin);
-    document.getElementById("library-btn").addEventListener("click", startLibraryLogin);
     document.getElementById("cookie-form").addEventListener("submit", submitCookie);
     document.getElementById("password-form").addEventListener("submit", submitPassword);
   </script>
@@ -537,17 +500,6 @@ def _make_setup_server(
     csrf_tokens = csrf_store or CsrfTokenStore()
     effective_setup_token = setup_token.strip() or secrets.token_urlsafe(24)
 
-    def _save_preserving_library(
-        record: Any,
-        *,
-        expected_logout_epoch: str | None = None,
-    ) -> Any:
-        return save_preserving_library(
-            session_vault,
-            record,
-            expected_logout_epoch=expected_logout_epoch,
-        )
-
     def _setup_token_ok(provided: str) -> bool:
         if not provided:
             return False
@@ -570,7 +522,6 @@ def _make_setup_server(
                 "cookie_count": 0,
                 "urp_session": False,
                 "urp_warning": "",
-                "library_session": False,
                 "error": {"code": "vault_unavailable", "message": "無法讀取本地會話狀態。"},
             }
 
@@ -593,10 +544,7 @@ def _make_setup_server(
 
     def _commit_login(
         epoch: tuple[int, str],
-        record: Any = None,
-        merger: Any | None = None,
-        *,
-        expected_logout_epoch: str | None = None,
+        record: Any,
     ) -> Any:
         with state_lock:
             locked = getattr(session_vault, "_locked", None)
@@ -610,20 +558,7 @@ def _make_setup_server(
                         "login_superseded",
                         "登出後已忽略先前的登入結果，請重新登入。",
                     )
-                if merger is not None:
-                    if hasattr(session_vault, "merge_and_save"):
-                        return session_vault.merge_and_save(
-                            merger,
-                            expected_logout_epoch=expected_logout_epoch,
-                        )
-                    return _save_preserving_library(
-                        merger(None),
-                        expected_logout_epoch=expected_logout_epoch,
-                    )
-                return _save_preserving_library(
-                    record,
-                    expected_logout_epoch=expected_logout_epoch,
-                )
+                return save_login(session_vault, record, expected_logout_epoch=epoch[1] or None)
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 15
@@ -772,31 +707,6 @@ def _make_setup_server(
                     maybe_warn_profile_risk(ephemeral=ephemeral, paths=vault_paths)
                     record = login_via_browser(ephemeral=ephemeral, paths=vault_paths)
                     _commit_login(epoch, record)
-                    self._send_json({"ok": True, "status": _safe_status()})
-                    return
-                if self.path == "/api/login-library":
-                    epoch = _current_epoch()
-                    ephemeral = is_ephemeral_env()
-                    vault_paths = getattr(session_vault, "paths", None)
-                    maybe_warn_profile_risk(ephemeral=ephemeral, paths=vault_paths)
-
-                    def _commit_library_login(
-                        merger: Any,
-                        *,
-                        expected_logout_epoch: str | None = None,
-                    ) -> Any:
-                        return _commit_login(
-                            epoch,
-                            merger=merger,
-                            expected_logout_epoch=expected_logout_epoch,
-                        )
-
-                    login_library_via_browser(
-                        ephemeral=ephemeral,
-                        paths=vault_paths,
-                        vault=session_vault,
-                        commit=_commit_library_login,
-                    )
                     self._send_json({"ok": True, "status": _safe_status()})
                     return
                 if self.path == "/api/login":

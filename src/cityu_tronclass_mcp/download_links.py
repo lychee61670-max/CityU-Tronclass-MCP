@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
-from .config import ALLOWED_LIBRARY_HOSTS, PRIMO_HOST
 from .errors import AppError
 from .http_client import (
     TronClassHttpClient,
@@ -104,25 +103,13 @@ def validate_public_base_url(value: str, *, allow_insecure_http: bool = False) -
     return _validate_public_base_url(value, allow_insecure_http=allow_insecure_http)
 
 
-def _is_library_domain(host: str) -> bool:
-    normalized = host.strip().lower()
-    return normalized in ALLOWED_LIBRARY_HOSTS or normalized == PRIMO_HOST
-
-
 def _record_identity_for_scope(record: Any, scope: str) -> str:
     """Build a stable session identity bound to one ticket subsystem."""
-    if scope == "library":
-        lineage = (
-            (getattr(record, "library_lineage_id", "") or "").strip()
-            or (getattr(record, "login_lineage_id", "") or "").strip()
-        )
-        account = (getattr(record, "library_account_key", "") or "").strip()
-    else:
-        lineage = (
-            (getattr(record, "tronclass_lineage_id", "") or "").strip()
-            or (getattr(record, "login_lineage_id", "") or "").strip()
-        )
-        account = (getattr(record, "account_key", "") or "").strip()
+    lineage = (
+        (getattr(record, "tronclass_lineage_id", "") or "").strip()
+        or (getattr(record, "login_lineage_id", "") or "").strip()
+    )
+    account = (getattr(record, "account_key", "") or "").strip()
     if lineage or account:
         payload = json.dumps(
             {
@@ -542,14 +529,7 @@ class DownloadLinkBroker:
         resource_key: str = "",
     ) -> dict[str, Any]:
         """Issue a one-time brokered download URL wrapping an upstream authenticated link."""
-        parsed_external = urlparse(external_url)
-        external_host = (parsed_external.hostname or "").lower()
-        identity_scope = (
-            "library"
-            if _is_library_domain(external_host)
-            or any(_is_library_domain(host) for host in allowed_hosts)
-            else "tronclass"
-        )
+        identity_scope = "tronclass"
         session_identity = self._capture_session_identity(identity_scope)
         base_url = self._ensure_base_url()
         now = self._clock()
@@ -619,6 +599,8 @@ class DownloadLinkBroker:
                 if (time.time() - path.stat().st_mtime) >= ORPHAN_AGENT_DOWNLOAD_MAX_AGE_SECONDS:
                     path.unlink(missing_ok=True)
 
+        for path in self.cache_dir.glob(".dl_*.part"):
+            _unlink_if_stale(path)
         for path in list(self.cache_dir.glob(".agent_*.part")):
             match = AGENT_ORPHAN_UPLOAD_RE.match(path.name)
             if match:
@@ -718,10 +700,8 @@ class DownloadLinkBroker:
         if server is not None:
             server.shutdown()
             server.server_close()
-        if self.cache_dir.exists():
-            for pattern in (".agent_*.part", ".dl_*.part"):
-                for path in list(self.cache_dir.glob(pattern)):
-                    _unlink_quiet(path)
+        # Request handlers own live files. Other brokers share this directory.
+        self._purge_orphan_downloads()
 
 
 def register_download_broker(server: Any, broker: DownloadLinkBroker) -> None:

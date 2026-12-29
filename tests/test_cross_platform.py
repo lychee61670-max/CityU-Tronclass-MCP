@@ -105,6 +105,7 @@ def test_windows_acl_uses_real_popen_when_tests_patch_global_popen(
 
     monkeypatch.setattr(config.sys, "platform", "win32")
     monkeypatch.setenv("USERNAME", "tester")
+    monkeypatch.setattr(config, "windows_system_tool", lambda name: str(tmp_path / name))
     monkeypatch.setenv("USERDOMAIN", "TESTDOMAIN")
     monkeypatch.setattr(config, "_ORIGINAL_SUBPROCESS_POPEN", fake_original_popen)
     monkeypatch.setattr(config.subprocess, "Popen", BrokenPopen)
@@ -118,7 +119,7 @@ def test_windows_acl_uses_real_popen_when_tests_patch_global_popen(
 
     assert ok is True
     assert len(calls) == 1
-    assert calls[0][0] == "icacls"
+    assert calls[0][0] == str(tmp_path / "icacls.exe")
     assert calls[0][1] == str(tmp_path.resolve())
 
 

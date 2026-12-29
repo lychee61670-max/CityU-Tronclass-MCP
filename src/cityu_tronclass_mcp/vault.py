@@ -25,7 +25,7 @@ import keyring
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from .config import (
     _ACL_APPLIED_DIRS,
@@ -168,9 +168,11 @@ class SessionRecord(BaseModel):
     urp_warning: str = ""
     login_lineage_id: str = ""
     tronclass_lineage_id: str = ""
-    library_lineage_id: str = ""
-    library_account_key: str = ""
-    library_access_token: str = Field(default="", repr=False)
+
+    @field_validator("cookies")
+    @classmethod
+    def _drop_retired_cookies(cls, cookies: list[StoredCookie]) -> list[StoredCookie]:
+        return [c for c in cookies if c.domain.strip().lstrip(".").lower() != PRIMO_HOST]
 
 
 def session_identity_digest(record: SessionRecord | None, *domains: str) -> str:
@@ -178,21 +180,10 @@ def session_identity_digest(record: SessionRecord | None, *domains: str) -> str:
     if record is None:
         return "anonymous"
     normalized_domains = sorted({d.lower() for d in domains if d})
-    is_library = bool(normalized_domains) and all(
-        d == PRIMO_HOST.lower() or "primo" in d or "exlibrisgroup" in d
-        for d in normalized_domains
-    )
-    specific_lineage = (
-        (record.library_lineage_id or "").strip()
-        if is_library
-        else (record.tronclass_lineage_id or "").strip()
-    )
-    lineage = specific_lineage or (record.login_lineage_id or "").strip()
+    lineage = record.tronclass_lineage_id.strip() or record.login_lineage_id.strip()
     if lineage:
         return f"lineage:{lineage}"
-    account_key = (
-        record.library_account_key if is_library else record.account_key
-    )
+    account_key = record.account_key
     raw = json.dumps(
         {
             "account_hint": record.account_hint,
@@ -1134,7 +1125,7 @@ class SessionVault:
 
     @staticmethod
     def _check_key(record: SessionRecord, host: str) -> tuple[str, str, str]:
-        # Library login and ordinary cookie refreshes preserve the campus lineage.
+        # Ordinary cookie refreshes preserve the campus lineage.
         lineage = record.tronclass_lineage_id or record.login_lineage_id or record.saved_at
         return host, lineage, record.account_key
 
@@ -1184,7 +1175,6 @@ class SessionVault:
             "cookie_count": 0,
             "urp_session": False,
             "urp_warning": "",
-            "library_session": False,
             "key_backend": backend,
             "circuit_breakers": get_circuit_breaker_status(),
         }
@@ -1206,7 +1196,6 @@ class SessionVault:
             return {**base, "error": exc.to_result()["error"]}
         if record is None:
             return base
-        now = time.time()
         valid_cookies = [
             c
             for c in record.cookies
@@ -1216,11 +1205,6 @@ class SessionVault:
         urp_state = self._session_state(record, URP_HOST, valid_cookies)
         tronclass_ready = tc_state in {"unverified", "verified"}
         urp_ready = urp_state in {"unverified", "verified"}
-        library_ready = any(
-            (c.domain or "").lstrip(".").lower() == PRIMO_HOST
-            and (c.expires is None or c.expires > now)
-            for c in valid_cookies
-        )
         urp_warning = record.urp_warning
         if urp_state in {"invalid", "expired"}:
             urp_warning = "URP 會話已失效，請執行 `cityu-tronclass-mcp login-browser` 重新登入。"
@@ -1238,7 +1222,6 @@ class SessionVault:
             "cookie_count": len(valid_cookies),
             "urp_session": urp_ready,
             "urp_warning": urp_warning,
-            "library_session": library_ready,
         }
 
 
@@ -1262,6 +1245,21 @@ def _valid_session_cookies(cookies: list[StoredCookie]) -> list[StoredCookie]:
         domain = f".{host}" if domain_scoped else host
         valid.append(cookie.model_copy(update={"name": name, "domain": domain}))
     return valid
+
+
+def save_login(vault: SessionVault, record: SessionRecord, *, expected_logout_epoch: str | None) -> SessionRecord:
+    """Commit a fresh campus login without carrying forward older session data."""
+    cookies = {
+        (cookie.name, cookie.domain.lstrip("."), cookie.path or "/"): cookie
+        for cookie in _valid_session_cookies(record.cookies)
+    }
+    if not cookies:
+        raise AppError("invalid_session_bundle", "沒有可用的校園會話，請重新登入。")
+    fresh = record.model_copy(update={"cookies": list(cookies.values())})
+    if hasattr(vault, "merge_and_save"):
+        return vault.merge_and_save(lambda _: fresh, expected_logout_epoch=expected_logout_epoch)
+    vault.save(fresh)
+    return fresh
 
 
 def export_portable_session(vault: SessionVault, passphrase: str) -> str:
@@ -1318,19 +1316,9 @@ def import_portable_session(bundle_text: str, passphrase: str) -> SessionRecord:
             "會話套件不包含有效且未過期的 Cookie。",
         )
     lineage_id = new_login_lineage_id()
-    has_non_library = any(
-        cookie.domain.lstrip(".").lower() != PRIMO_HOST for cookie in valid_cookies
-    )
-    has_library = any(
-        cookie.domain.lstrip(".").lower() == PRIMO_HOST for cookie in valid_cookies
-    )
     updates: dict[str, Any] = {
         "cookies": valid_cookies,
         "login_lineage_id": lineage_id,
-        "tronclass_lineage_id": new_login_lineage_id() if has_non_library else "",
-        "library_lineage_id": new_login_lineage_id() if has_library else "",
+        "tronclass_lineage_id": new_login_lineage_id(),
     }
-    if not has_library:
-        updates["library_account_key"] = ""
-        updates["library_access_token"] = ""
     return record.model_copy(update=updates)

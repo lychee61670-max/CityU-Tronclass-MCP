@@ -18,14 +18,13 @@ from .auth import KeycloakCasAuth
 from .browser_login import is_ephemeral_env, login_via_browser, maybe_warn_profile_risk
 from .calendar_public import fetch_calendar_index, read_calendar_pdf
 from .clients import SUPPORTED_CLIENTS, connect_client, read_bundled_skill_markdown
-from .config import resolve_paths
+from .config import TRONCLASS_HOST, URP_HOST, resolve_paths
 from .diagnostics import check_latest_release, run_doctor
 from .download_links import validate_public_base_url
 from .errors import AppError
 from .http_client import TronClassHttpClient
 from .http_server import HTTP_TOKEN_ENV, build_authenticated_http_app, is_loopback_host
 from .ics_export import build_sessions_ics, build_todos_ics, write_ics_file
-from .library_login import login_library_via_browser, save_preserving_library
 from .library_public import (
     get_library_hours,
     list_library_announcements,
@@ -44,7 +43,13 @@ from .setup_web import run_setup_server
 from .tronclass import TronClassClient
 from .urp_services import UrpServicesClient
 from .urp_timetable import TimetableSession, UrpTimetableClient
-from .vault import SessionVault, export_portable_session, import_portable_session
+from .vault import (
+    SessionVault,
+    export_portable_session,
+    import_portable_session,
+    save_login,
+    session_identity_digest,
+)
 
 
 def _configure_utf8_stdio() -> None:
@@ -172,18 +177,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--ephemeral",
         action="store_true",
         help="Use a temporary browser profile instead of remembering Microsoft SSO",
-    )
-
-    ll_p = sub.add_parser(
-        "login-library",
-        help="Launch local browser to sign in to the CityU Library Primo VE personal account",
-    )
-    ll_p.add_argument("--timeout", type=int, default=240, help="Timeout in seconds (default 240)")
-    ll_p.add_argument("--browser-path", default="", help="Custom Edge/Chrome executable path")
-    ll_p.add_argument(
-        "--ephemeral",
-        action="store_true",
-        help="Use a temporary browser profile and delete it after login",
     )
 
     logout_p = sub.add_parser("logout", help="Clear encrypted local session, encryption keys, and material cache")
@@ -531,11 +524,7 @@ def main(argv: list[str] | None = None) -> int:
                 if password is None:
                     return 1
                 record = auth.login_with_password(username, password)
-            save_preserving_library(
-                vault,
-                record,
-                expected_logout_epoch=login_epoch,
-            )
+            save_login(vault, record, expected_logout_epoch=login_epoch)
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 
@@ -550,30 +539,7 @@ def main(argv: list[str] | None = None) -> int:
                 include_urp_sso=not args.no_urp,
                 ephemeral=ephemeral,
             )
-            save_preserving_library(
-                vault,
-                record,
-                expected_logout_epoch=login_epoch,
-            )
-            _print_json({"ok": True, "status": vault.status(include_local_path=True)})
-            return 0
-
-        if command == "login-library":
-            vault = SessionVault()
-            ephemeral = bool(args.ephemeral) or is_ephemeral_env()
-            maybe_warn_profile_risk(ephemeral=ephemeral)
-            if sys.stderr.isatty():
-                print(
-                    "請在新開啟的瀏覽器登入圖書館。正在等候 Primo 個人帳戶驗證，完成後視窗會自動關閉。",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            login_library_via_browser(
-                timeout_seconds=args.timeout,
-                browser_path=args.browser_path,
-                ephemeral=ephemeral,
-                vault=vault,
-            )
+            save_login(vault, record, expected_logout_epoch=login_epoch)
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 
@@ -798,6 +764,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
             if args.rooms_cmd == "book":
+                session = session_identity_digest(vault.load(), URP_HOST, TRONCLASS_HOST)
                 if not args.yes:
                     if not sys.stdin.isatty():
                         raise AppError(
@@ -812,6 +779,7 @@ def main(argv: list[str] | None = None) -> int:
                         end_time=args.end,
                         room_id=args.room,
                         purpose=args.purpose,
+                        expected_session=session,
                         submit=False,
                     )
                     print(
@@ -836,6 +804,7 @@ def main(argv: list[str] | None = None) -> int:
                         end_time=args.end,
                         room_id=args.room,
                         purpose=args.purpose,
+                        expected_session=session,
                         submit=True,
                     )
                 )
@@ -983,11 +952,7 @@ def main(argv: list[str] | None = None) -> int:
                         return 1
                     passphrase = prompted
             record = import_portable_session(bundle_text, passphrase)
-            save_preserving_library(
-                vault,
-                record,
-                expected_logout_epoch=import_epoch,
-            )
+            save_login(vault, record, expected_logout_epoch=import_epoch)
             _print_json({"ok": True, "status": vault.status(include_local_path=True)})
             return 0
 

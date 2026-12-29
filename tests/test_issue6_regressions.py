@@ -95,7 +95,10 @@ def test_setup_server_rotates_csrf_and_limits_password_failures(isolated_env: Pa
             self.calls += 1
             if password == "correct-password":
                 self.limiter.record_success()
-                return SimpleRecord()
+                return SessionRecord(
+                    auth_method="keycloak_cas",
+                    cookies=[StoredCookie(name="session", value="tc", domain="tronclass.cityu.edu.mo")],
+                )
             self.limiter.record_failure()
             raise AppError("invalid_credentials", "帳號或密碼錯誤。")
 
@@ -104,9 +107,6 @@ def test_setup_server_rotates_csrf_and_limits_password_failures(isolated_env: Pa
 
         def login_retry_after_seconds(self) -> int:
             return self.limiter.retry_after_seconds()
-
-    class SimpleRecord:
-        auth_method = "keycloak_cas"
 
     now = [0.0]
     vault = FakeVault()

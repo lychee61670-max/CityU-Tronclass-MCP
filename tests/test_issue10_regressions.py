@@ -29,7 +29,6 @@ from cityu_tronclass_mcp.http_client import (
     persist_cookie_jar_updates,
 )
 from cityu_tronclass_mcp.http_server import BearerTokenASGIApp
-from cityu_tronclass_mcp.library_account import LibraryAccountClient
 from cityu_tronclass_mcp.tronclass import TronClassClient
 from cityu_tronclass_mcp.urp_academic import (
     parse_survey_plans,
@@ -289,74 +288,6 @@ def test_confirmation_store_is_bound_single_use_and_expiring() -> None:
     assert expired.value.code == "confirmation_invalid"
 
 
-def test_server_write_tools_require_preview_confirmation_token(isolated_env: Path) -> None:
-    class FakeLibraryAccount:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, bool, bool]] = []
-
-        def get_account(self, *, section: str = "summary", loan_type: str = "active") -> dict:
-            return {"ok": True, "section": section}
-
-        def renew_loans(
-            self,
-            *,
-            loan_id: str = "",
-            renew_all: bool = False,
-            submit: bool = True,
-            expected_session: str | None = None,
-        ) -> dict:
-            self.calls.append((loan_id, renew_all, submit))
-            if not submit:
-                return {"ok": True, "status": "preview", "loans": [{"loan_id": loan_id}]}
-            return {"ok": True, "status": "submitted", "renewed_count": 1}
-
-    vault = SessionVault(resolve_paths())
-    _seed_vault(vault)
-    fake = FakeLibraryAccount()
-    srv = server_mod.build_server(
-        paths=resolve_paths(),
-        vault=vault,
-        library_account=fake,  # type: ignore[arg-type]
-    )
-    missing = asyncio.run(srv.call_tool("renew_library_loans", {"loan_id": "L1"}))
-    assert missing.is_error is True
-    assert _tool_payload(missing)["error"]["code"] == "confirmation_required"
-    assert fake.calls == []
-
-    preview = asyncio.run(srv.call_tool("preview_library_renewal", {"loan_id": "L1"}))
-    assert preview.is_error is False
-    token = _tool_payload(preview)["confirmation_token"]
-    assert fake.calls == [("L1", False, False)]
-
-    wrong = asyncio.run(
-        srv.call_tool(
-            "renew_library_loans",
-            {"loan_id": "L2", "confirmation_token": token},
-        )
-    )
-    assert wrong.is_error is True
-    assert _tool_payload(wrong)["error"]["code"] == "confirmation_mismatch"
-
-    preview2 = asyncio.run(srv.call_tool("preview_library_renewal", {"loan_id": "L1"}))
-    token2 = _tool_payload(preview2)["confirmation_token"]
-    done = asyncio.run(
-        srv.call_tool(
-            "renew_library_loans",
-            {"loan_id": "L1", "confirmation_token": token2},
-        )
-    )
-    assert done.is_error is False
-    assert _tool_payload(done)["status"] == "submitted"
-    replay = asyncio.run(
-        srv.call_tool(
-            "renew_library_loans",
-            {"loan_id": "L1", "confirmation_token": token2},
-        )
-    )
-    assert replay.is_error is True
-    assert _tool_payload(replay)["error"]["code"] == "confirmation_invalid"
-
-
 def test_http_bearer_rejects_non_ascii_and_duplicate_headers() -> None:
     called = False
 
@@ -418,37 +349,6 @@ def test_asgi_download_rejects_head_without_consuming_and_rate_limits(isolated_e
     broker.close()
 
 
-def test_library_rotation_persists_and_rejected_renewal_is_not_counted(
-    isolated_env: Path,
-) -> None:
-    vault = SessionVault(resolve_paths())
-    _seed_vault(vault)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/myaccount/renew_loans"):
-            return httpx.Response(
-                200,
-                headers={"Set-Cookie": f"JSESSIONID=rotated; Path=/; Domain={PRIMO_HOST}"},
-                json={
-                    "status": "ok",
-                    "data": {"loans": {"loan": [{"id": "L1", "title": "Book", "renewed": "N"}]}},
-                },
-            )
-        return httpx.Response(404)
-
-    client = LibraryAccountClient(vault, transport=httpx.MockTransport(handler))
-    result = client.renew_loans(loan_id="L1")
-    assert result["renewed_count"] == 0
-    assert result["not_renewed_count"] == 1
-    assert result["source_path"] == "/primaws/rest/priv/myaccount/renew_loans"
-    reloaded = vault.load()
-    assert reloaded is not None
-    assert any(
-        c.name == "JSESSIONID" and c.value == "rotated" and c.domain == PRIMO_HOST
-        for c in reloaded.cookies
-    )
-
-
 def test_room_identifier_and_parser_edge_cases() -> None:
     assert normalize_room_identifier("GD2031") == "GD2031"
     assert normalize_room_identifier("G2031") == "GDCF2031"
@@ -487,12 +387,9 @@ def test_parser_and_profile_fail_closed_edges(isolated_env: Path) -> None:
     names = {tool.name for tool in asyncio.run(minimal.list_tools())}
     for hidden in (
         "book_seminar_room",
-        "renew_library_loans",
         "preview_seminar_room_booking",
-        "preview_library_renewal",
         "get_graduation_document_download_link",
         "get_student_status",
-        "get_library_account",
     ):
         assert hidden not in names
 

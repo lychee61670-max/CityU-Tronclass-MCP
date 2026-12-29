@@ -450,6 +450,11 @@ def _requested_filename_matches(requested: str, stored: str) -> bool:
     return False
 
 
+def _course_session_key(tc: TronClassClient) -> Any:
+    key_fn = getattr(tc, "_session_cache_key", None)
+    return key_fn() if callable(key_fn) else "unscoped"
+
+
 def _cache_lookup(
     store: weakref.WeakKeyDictionary[Any, dict[int, tuple[float, Any, Any]]],
     tc: TronClassClient,
@@ -457,8 +462,9 @@ def _cache_lookup(
     ttl_seconds: int,
 ) -> Any | None:
     now = time.monotonic()
-    session_key_fn = getattr(tc, "_session_cache_key", None)
-    session_key = session_key_fn() if callable(session_key_fn) else None
+    session_key = _course_session_key(tc)
+    if session_key is None:
+        return None
     try:
         with _COURSE_CACHE_LOCK:
             by_course = store.get(tc)
@@ -475,9 +481,10 @@ def _cache_store(
     tc: TronClassClient,
     course_id: int,
     value: Any,
+    session_key: Any,
 ) -> None:
-    session_key_fn = getattr(tc, "_session_cache_key", None)
-    session_key = session_key_fn() if callable(session_key_fn) else None
+    if session_key is None or session_key != _course_session_key(tc):
+        return
     try:
         with _COURSE_CACHE_LOCK:
             by_course = store.get(tc)
@@ -764,6 +771,7 @@ def _index_course_modules(
         cached = _cache_lookup(_COURSE_MODULES_CACHE, tc, course_id, COURSE_MODULES_CACHE_TTL_SECONDS)
         if cached is not None:
             return cached
+    session_key = _course_session_key(tc)
     try:
         data = tc.get_course_modules(course_id)
     except AppError as exc:
@@ -794,7 +802,7 @@ def _index_course_modules(
 
     modules = data.get("modules") if isinstance(data, dict) else None
     walk(modules, [])
-    _cache_store(_COURSE_MODULES_CACHE, tc, course_id, index)
+    _cache_store(_COURSE_MODULES_CACHE, tc, course_id, index, session_key)
     return index
 
 
@@ -879,9 +887,10 @@ def list_course_files(tc: TronClassClient, course_id: int, *, refresh: bool = Fa
         if cached is not None:
             cached["from_cache"] = True
             return cached
+    session_key = _course_session_key(tc)
     listing = _fetch_course_file_listing(tc, course_id, include_modules=True)
     listing["from_cache"] = False
-    _cache_store(_COURSE_LISTING_CACHE, tc, course_id, listing)
+    _cache_store(_COURSE_LISTING_CACHE, tc, course_id, listing, session_key)
     return listing
 
 

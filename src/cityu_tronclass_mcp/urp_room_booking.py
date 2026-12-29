@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-from .config import URP_HOST
+from .config import TRONCLASS_HOST, URP_HOST
 from .errors import AppError
 from .http_client import is_login_redirect_url
 from .privacy import strip_hidden_html
@@ -55,6 +55,7 @@ from .urp_workflows import (
     looks_like_workflow_list_page,
     parse_my_workflow_applications,
 )
+from .vault import session_identity_digest
 
 ROOM_CONFIG_URL = f"https://{URP_HOST}/RoomManagement/Reports/Room/customizedroomrental"
 ROOM_TIMETABLE_URL = f"https://{URP_HOST}/RoomManagement/WebPage/RoomListForForm.aspx?id=DiscussionRoom"
@@ -361,13 +362,13 @@ def _booking_error_field_has_real_error(value: Any) -> bool:
         for key, item in value.items():
             normalized_key = normalize_booking_key(key)
             if normalized_key in _BOOKING_CODE_KINDS:
-                result, _ambiguous = _booking_code_result(
+                result, ambiguous = _booking_code_result(
                     _BOOKING_CODE_KINDS[normalized_key],
                     item,
                 )
                 if result is False:
                     return True
-                if result is True or item is None or item == 0:
+                if not ambiguous or _booking_numeric_code(item) == 0:
                     continue
                 return True
             if normalized_key in _BOOKING_FLAG_KEYS:
@@ -535,10 +536,11 @@ class UrpRoomBookingMixin(UrpBaseClient):
         client: httpx.Client | None = None,
         *,
         campus_key: str = "",
+        expected_session: str | None = None,
     ) -> dict[str, str] | None:
         try:
             if client is None:
-                with self._session_client() as verify_client:
+                with self._session_client(expected_session=expected_session) as verify_client:
                     return self._fetch_application_snapshot(
                         verify_client,
                         campus_key=campus_key,
@@ -706,8 +708,11 @@ class UrpRoomBookingMixin(UrpBaseClient):
         *,
         submit: bool = True,
         on_before_submit: Callable[[], None] | None = None,
+        expected_session: str | None = None,
     ) -> dict[str, Any]:
         """Submit a seminar room booking through URP `服務申請` (explicit user request only)."""
+        if expected_session is None:
+            expected_session = session_identity_digest(self._load_record(), URP_HOST, TRONCLASS_HOST)
         if not submit:
             return self._book_seminar_room_impl(
                 campus,
@@ -717,6 +722,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 room_id,
                 purpose,
                 submit=False,
+                expected_session=expected_session,
                 on_before_submit=None,
             )
         with _BOOKING_LOCK:
@@ -728,6 +734,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 room_id,
                 purpose,
                 submit=True,
+                expected_session=expected_session,
                 on_before_submit=on_before_submit,
             )
 
@@ -742,6 +749,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
         *,
         submit: bool = True,
         on_before_submit: Callable[[], None] | None = None,
+        expected_session: str | None = None,
     ) -> dict[str, Any]:
         campus_info = resolve_room_campus(campus)
         day = parse_booking_date(date)
@@ -774,7 +782,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
         if not normalized_room_id:
             raise AppError("invalid_room", "請提供要預約的研討室房間編號。")
 
-        with self._session_client() as client:
+        with self._session_client(expected_session=expected_session) as client:
             config = self._fetch_room_config(client, campus_info)
             if not config.is_in_booking_window(day):
                 raise AppError(
@@ -998,6 +1006,8 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 client,
                 campus_key=campus_info.key,
             )
+            if session_identity_digest(self._load_record(), URP_HOST, TRONCLASS_HOST) != expected_session:
+                raise AppError("confirmation_mismatch", "會話已變更，請重新預覽研討室預約。")
             if on_before_submit is not None:
                 on_before_submit()
             try:
@@ -1026,9 +1036,8 @@ class UrpRoomBookingMixin(UrpBaseClient):
             form_info.get("title"),
         )
         if 300 <= status < 400:
-            location = post_resp.headers.get("location", "")
-            if not location:
-                raise AppError("urp_booking_failed", f"URP 回傳未預期的重導向（HTTP {status}）。")
+            # Without a destination the application list is still authoritative.
+            location = post_resp.headers.get("location", "").strip()
             try:
                 next_url = urljoin(WORKFLOW_NEW_URL, location)
                 parsed_next = urlparse(next_url)
@@ -1055,7 +1064,9 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     "URP 會話已進入登入流程，無法提交預約申請。",
                     hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
                 )
-            after_apps = self._fetch_application_snapshot(campus_key=campus_info.key)
+            after_apps = self._fetch_application_snapshot(
+                campus_key=campus_info.key, expected_session=expected_session
+            )
             if not _has_new_confirmed_application(before_apps, after_apps):
                 raise AppError(
                     "booking_result_unknown",
@@ -1184,6 +1195,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
 
             if not explicit_success:
                 after_apps = self._fetch_application_snapshot(
+                    expected_session=expected_session,
                     campus_key=campus_info.key,
                 )
                 confirmed_via_list = _has_new_confirmed_application(

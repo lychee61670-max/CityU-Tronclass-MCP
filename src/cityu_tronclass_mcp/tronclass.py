@@ -894,6 +894,10 @@ class TronClassClient:
             return None
         if record is None:
             return None
+        state = getattr(vault, "_session_state", None)
+        if callable(state) and state(record, TRONCLASS_HOST, record.cookies) in {"invalid", "expired", "missing"}:
+            self.invalidate_cache()
+            return None
         cookie_parts: list[str] = []
         for cookie in getattr(record, "cookies", None) or []:
             domain = str(getattr(cookie, "domain", "") or "").lstrip(".").lower()
@@ -1638,9 +1642,9 @@ class TronClassClient:
             if declared_total_replies is not None:
                 break
         local_truncated = False
+        offset_ignored = False
         if isinstance(raw_replies, list):
             raw_count = len(raw_replies)
-            offset_ignored = False
             if safe_offset > 0 and raw_count > 0:
                 if declared_total_replies is not None and declared_total_replies > 0:
                     remaining_after_offset = max(0, declared_total_replies - safe_offset)
@@ -1673,8 +1677,10 @@ class TronClassClient:
             has_more = safe_offset + len(page_replies) < declared_total_replies
         else:
             has_more = len(page_replies) >= safe_limit
-        if local_truncated:
-            has_more = True
+        if offset_ignored or local_truncated:
+            has_more = local_truncated
+        if not page_replies:
+            has_more = False
         return {
             "ok": True,
             "source_url": source_url,

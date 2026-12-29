@@ -321,10 +321,10 @@ def parse_workflow_template_fields(html: str) -> list[dict[str, Any]]:
                 _ = parsed.port
             except ValueError:
                 parsed = None
-            if parsed is not None and parsed.scheme == "https":
+            if parsed is not None and parsed.scheme == "https" and parsed.hostname and "@" not in parsed.netloc:
                 safe_path = sanitize_path_identifiers(parsed.path)
                 field_out["link"] = urlunparse(
-                    (parsed.scheme, parsed.netloc, safe_path, parsed.params, "", "")
+                    (parsed.scheme, parsed.netloc, safe_path, "", "", "")
                 )
         fields.append(scrub_sensitive_fields(field_out))
     return fields

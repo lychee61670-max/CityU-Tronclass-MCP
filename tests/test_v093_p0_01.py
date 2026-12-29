@@ -7,111 +7,12 @@ from typing import Any
 import httpx
 import pytest
 
-from cityu_tronclass_mcp import config, library_login
 from cityu_tronclass_mcp.auth import KeycloakCasAuth, _extract_account_identifier
 from cityu_tronclass_mcp.browser_login import _account_identifier_from_user_payload
 from cityu_tronclass_mcp.errors import AppError
-from cityu_tronclass_mcp.library_login import _extract_primo_reader_id
-from cityu_tronclass_mcp.vault import StoredCookie, account_key_from_identifier
+from cityu_tronclass_mcp.vault import account_key_from_identifier
 
 _REAL_HTTPX_CLIENT = httpx.Client
-
-
-@pytest.mark.parametrize(
-    ("payload", "expected"),
-    [
-        (
-            {"data": {"personalSettings": {"userName": None, "patronId": "B22000022"}}},
-            "B22000022",
-        ),
-        (
-            {"data": {"personalSettings": {"userName": "None", "patronId": "B22000022"}}},
-            "B22000022",
-        ),
-        (
-            {"data": {"personalSettings": {"userName": " null ", "patronId": "B22000022"}}},
-            "B22000022",
-        ),
-        (
-            {"data": {"personalSettings": {"userName": False, "patronId": "B22000022"}}},
-            "B22000022",
-        ),
-        ({"data": {"personalSettings": {"userName": None}}}, ""),
-        ({"user": {"user_no": "None", "username": "null"}}, ""),
-    ],
-)
-def test_p0_01_primo_identity_ignores_null_and_placeholder_values(
-    payload: object,
-    expected: str,
-) -> None:
-    assert _extract_primo_reader_id(payload) == expected
-
-
-@pytest.mark.parametrize(
-    ("payload", "expected"),
-    [
-        (
-            {
-                "patronId": "20220001",
-                "language": {"code": "zh_TW"},
-                "institution": {"id": "853CUM_INST"},
-            },
-            "20220001",
-        ),
-        ({"patronId": "20220001", "language": {"code": "zh_TW"}}, "20220001"),
-        ({"patronId": "20220001", "institution": {"id": "853CUM_INST"}}, "20220001"),
-        ({"code": 200, "id": 401}, ""),
-        ({"data": {"language": {"code": "zh_TW"}, "patronId": "20220001"}}, "20220001"),
-        ({"data": {"personalSettings": {"id": "B22000011"}}}, "B22000011"),
-        ({"user": {"id": "B22000011"}}, "B22000011"),
-        ({"patronId": "20220001", "userName": "B22000011"}, "B22000011"),
-        ({"patronId": "20220001", "code": "zh_TW"}, "20220001"),
-    ],
-)
-def test_p0_01_primo_identity_scopes_code_and_id_to_identity_containers(
-    payload: object,
-    expected: str,
-) -> None:
-    assert _extract_primo_reader_id(payload) == expected
-
-
-def test_p0_01_primo_verify_does_not_cache_none_identity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/myaccount/counters"):
-            return httpx.Response(200, json={"status": "ok", "data": {"loans": 1}})
-        if request.url.path.endswith("/myaccount/personal_settings"):
-            return httpx.Response(
-                200,
-                json={
-                    "status": "ok",
-                    "data": {
-                        "personalSettings": {
-                            "userName": None,
-                            "patronId": "B22000022",
-                        }
-                    },
-                },
-            )
-        return httpx.Response(404)
-
-    def factory(*args: Any, **kwargs: Any) -> httpx.Client:
-        kwargs["transport"] = httpx.MockTransport(handler)
-        return _REAL_HTTPX_CLIENT(*args, **kwargs)
-
-    monkeypatch.setattr(library_login.httpx, "Client", factory)
-    cookies = [
-        StoredCookie(
-            name="JSESSIONID",
-            value="primo-null-username-p0-01",
-            domain=config.PRIMO_HOST,
-        )
-    ]
-    assert library_login._verify_primo_cookies(cookies) is True
-    cached = library_login._cached_primo_identity(cookies)
-    assert cached == account_key_from_identifier("B22000022")
-    assert cached != account_key_from_identifier("None")
 
 
 @pytest.mark.parametrize(

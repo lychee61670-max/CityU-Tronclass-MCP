@@ -8,15 +8,7 @@ import httpx
 import pytest
 
 from cityu_tronclass_mcp import cli, config, privacy
-from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.http_client import TronClassHttpClient
-from cityu_tronclass_mcp.library_account import (
-    LibraryAccountClient,
-    _classify_primo_error,
-)
-from cityu_tronclass_mcp.library_login import (
-    _sanitize_session_cookies,
-)
 from cityu_tronclass_mcp.tronclass import TronClassClient
 from cityu_tronclass_mcp.urp_academic import (
     parse_thesis_plan_html,
@@ -52,58 +44,6 @@ def test_round2_v02_mixed_tag_vertical_table_redacts_pii() -> None:
     assert "chan@cityu.edu.mo" not in str(plan)
 
 
-def test_round2_v08_scalar_error_code_with_resource_data_is_an_error(
-    isolated_env: Path,
-) -> None:
-    assert _classify_primo_error(
-        {"status": "ok", "data": {"loans": [], "errorCode": "401"}}
-    ) == (True, "401", "")
-    assert _classify_primo_error(
-        {"status": "ok", "data": {"loans": [], "errorCode": 0}}
-    ) == (False, "", "")
-    assert _classify_primo_error(
-        {"status": "ok", "data": {"loans": [], "errorCode": "0000"}}
-    ) == (False, "", "")
-    assert _classify_primo_error(
-        {"status": "ok", "data": {"loans": [], "errorCode": "1"}}
-    ) == (True, "1", "")
-    assert _classify_primo_error(
-        {"status": "ok", "data": {"loans": [], "errorCode": 1}}
-    ) == (True, "1", "")
-    assert _classify_primo_error(
-        {"status": "ok", "data": {"loans": [], "errorCode": "false"}}
-    ) == (False, "", "")
-    assert _classify_primo_error(
-        {"status": "ok", "data": {"loans": [], "errorCode": "no"}}
-    ) == (False, "", "")
-
-    vault = SessionVault(config.resolve_paths())
-    vault.save(
-        SessionRecord(
-            cookies=[
-                StoredCookie(
-                    name="JSESSIONID",
-                    value="round2-primo",
-                    domain=config.PRIMO_HOST,
-                )
-            ],
-            auth_method="browser_sso",
-        )
-    )
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200, json={"status": "ok", "data": {"loans": [], "errorCode": "401"}}
-        )
-
-    client = LibraryAccountClient(
-        vault, transport=httpx.MockTransport(handler)
-    )
-    with pytest.raises(AppError) as exc_info:
-        client.get_loans()
-    assert exc_info.value.code == "library_login_required"
-
-
 def test_round2_v14_save_and_cli_import_preserve_domain_cookie_scope(
     isolated_env: Path,
     tmp_path: Path,
@@ -119,8 +59,6 @@ def test_round2_v14_save_and_cli_import_preserve_domain_cookie_scope(
         ],
         auth_method="browser_sso",
     )
-    sanitized = _sanitize_session_cookies(dotted)
-    assert sanitized.cookies[0].domain == f".{config.TRONCLASS_HOST}"
 
     source_vault = SessionVault(
         config.AppPaths(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -18,6 +17,7 @@ from .privacy import (
     scrub_sensitive_fields,
     strip_hidden_html,
 )
+from .urp_base import extract_js_json_value
 
 EDURP_BASE_URL = f"https://{URP_HOST}/Edurp.Web"
 EDURP_LOGIN_URL = f"{EDURP_BASE_URL}/api/acade/login/Student"
@@ -391,10 +391,10 @@ _NON_PERSON_NAME_PREFIX_PATTERN = "|".join(
 )
 LABELED_PII_RE = re.compile(
     rf"(?P<skip>(?<![A-Za-z0-9_])(?:{_NON_PERSON_NAME_PREFIX_PATTERN})[ \t\r\n]+Name\s*[:：])"
-    r"|(?P<label>學號|学号|學生姓名|学生姓名|姓名|"
-    r"電郵|电邮|電子郵件|电子邮件|電子郵箱|电子邮箱|郵箱|邮箱|"
-    r"(?<![A-Za-z0-9_])(?:E-?mail|email)|Student\s*(?:No\.?|ID|Number|Name)|"
-    r"(?<![A-Za-z0-9_])Name)"
+    r"|(?P<label>學號|学号|學生姓名|学生姓名|姓名|學生編號|学生编号|申請人|申请人|"
+    r"電郵|电邮|電子郵件|电子邮件|電子郵箱|电子邮箱|郵箱|邮箱|聯絡電話|联系电话|電話|电话|手機|手机|"
+    r"身份證|身份证|護照|护照|(?<![A-Za-z0-9_])(?:E-?mail|Name|Student[\s_]*(?:No\.?|ID|Number|Name)|"
+    r"Phone|Mobile|ID\s*Card|Passport))"
     r"\s*[:：]\s*(?P<value>[^\n]+)",
     re.IGNORECASE,
 )
@@ -453,27 +453,31 @@ def _redact_vertical_pairs(cells: list[str]) -> list[str]:
 
 
 class _TableCell(tuple):
-    """Two-element ``(text, is_th)`` tuple carrying optional HTML ``colspan`` metadata."""
+    """Keep the public pair shape while tracking HTML table spans."""
 
     colspan: int
+    rowspan: int
 
-    def __new__(cls, text: str, is_th: bool, colspan: int = 1):
+    def __new__(cls, text: str, is_th: bool, colspan: int = 1, rowspan: int = 1):
         obj = super().__new__(cls, (text, is_th))
-        obj.colspan = max(1, int(colspan))
+        obj.colspan = min(1000, max(1, int(colspan)))
+        obj.rowspan = max(1, int(rowspan))
         return obj
 
 
 TableCell = _TableCell | tuple[str, bool]
 
 
-def _html_cell_colspan(cell: Any) -> int:
-    raw = cell.get("colspan") if hasattr(cell, "get") else None
+def _html_cell_span(cell: Any, attribute: str) -> int:
+    raw = cell.get(attribute) if hasattr(cell, "get") else None
     if raw is None or isinstance(raw, (dict, list, tuple, set)):
         return 1
     text = str(raw).strip()
     if not text.isascii() or not text.isdigit():
         return 1
     try:
+        if attribute == "rowspan" and int(text) == 0:
+            return 65534
         return max(1, int(text))
     except ValueError:
         return 1
@@ -590,14 +594,11 @@ def _is_vertical_table(rows: list[list[TableCell]]) -> bool:
     ):
         return _looks_like_vertical_pair_table(effective_rows)
 
-    # Structural checks come next so empty-value `<th>/<td>` key/value rows
-    # (or legacy `['備註', '']` rows) are not mistaken for horizontal headers
-    # merely because the remaining non-empty cell looks like a label.
-    if _row_has_label_value_tags(first) and (
-        _row_has_non_header_value(first) or _is_empty_value_pair_row(first)
-    ):
-        return True
     if _is_empty_value_pair_row(first):
+        # Empty operation columns look like blank form values. Require later
+        # label/value evidence before treating these rows as a vertical form.
+        return _looks_like_vertical_pair_table(effective_rows)
+    if _row_has_label_value_tags(first) and _row_has_non_header_value(first):
         return True
 
     # A first row whose cells all read like column labels is a horizontal
@@ -639,29 +640,43 @@ def _horizontal_header_index(rows: list[list[TableCell]]) -> int:
 
 def _sanitize_horizontal_rows(rows: list[list[TableCell]]) -> list[list[str]]:
     header_index = _horizontal_header_index(rows)
-    header_texts = [text for text, _ in rows[header_index]]
-    sensitive_cols = {
-        index
-        for index, header in enumerate(header_texts)
-        if _is_sensitive_table_header(header)
-    }
+    # Track logical columns without expanding the output or duplicating cell values.
+    sensitive: set[int] = set()
+    occupied_until: dict[int, int] = {}
     cleaned_rows: list[list[str]] = []
-    for row_index, row in enumerate(rows):
-        sanitized_row = [sanitize_student_text(text) for text, _ in row]
-        is_colspan_banner = (
-            len(row) == 1 and int(getattr(row[0], "colspan", 1) or 1) > 1
+    grouped = False
+    for index, row in enumerate(rows):
+        header = index == header_index or (
+            grouped and bool(row) and (
+                all(is_th for _, is_th in row)
+                or all(_looks_like_exact_field_label(text) for text, _ in row if text)
+            )
         )
-        if row_index <= header_index or is_colspan_banner:
-            # Header rows and explicit HTML colspan banners are not column-zero data.
-            cleaned_rows.append(sanitized_row)
-            continue
-        clean_row: list[str] = []
-        for index, cell in enumerate(sanitized_row):
-            if index in sensitive_cols:
-                clean_row.append("<redacted>" if str(cell).strip() else cell)
-            else:
-                clean_row.append(cell)
-        cleaned_rows.append(clean_row)
+        grouped = header and any(
+            getattr(cell, "colspan", 1) > 1 or getattr(cell, "rowspan", 1) > 1 for cell in row
+        )
+        banner = len(row) == 1 and getattr(row[0], "colspan", 1) > 1
+        column = 0
+        cleaned = []
+        for cell in row:
+            while occupied_until.get(column, 0) > index:
+                column += 1
+            width = getattr(cell, "colspan", 1)
+            height = getattr(cell, "rowspan", 1)
+            columns = range(column, column + width)
+            if height > 1:
+                occupied_until.update(dict.fromkeys(columns, index + height))
+            text = sanitize_student_text(cell[0])
+            if header and _is_sensitive_table_header(text):
+                sensitive.update(columns)
+            elif (
+                index > header_index and not header and not banner
+                and text.strip() and not sensitive.isdisjoint(columns)
+            ):
+                text = "<redacted>"
+            cleaned.append(text)
+            column += width
+        cleaned_rows.append(cleaned)
     return cleaned_rows
 
 
@@ -714,18 +729,9 @@ def format_semester_code(value: Any) -> str:
 
 
 def extract_js_json_assignment(html: str, variable: str) -> Any:
-    """Extract a JSON value assigned to a JS variable (e.g. `$scope.studentTranscript = [...]`)."""
-    for match in re.finditer(rf"(?<![A-Za-z0-9_]){re.escape(variable)}\s*=\s*", html):
-        rest = html[match.end() :].lstrip()
-        if not rest or rest[0] not in "[{":
-            continue
-        try:
-            value, _ = json.JSONDecoder().raw_decode(rest)
-        except ValueError:
-            continue
-        if isinstance(value, (list, dict)):
-            return value
-    return None
+    """Read a JSON collection assigned to an active script variable."""
+    pattern = rf"(?<![A-Za-z0-9_]){re.escape(variable)}\s*=\s*(?=[{{\[])"
+    return extract_js_json_value(html, pattern)
 
 
 def parse_student_registration_html(html: str) -> dict[str, Any]:
@@ -893,7 +899,8 @@ def parse_thesis_plan_html(html: str) -> dict[str, Any]:
             _TableCell(
                 _cell_text_without_nested_tables(cell, max_chars=100),
                 cell.name == "th",
-                _html_cell_colspan(cell),
+                _html_cell_span(cell, "colspan"),
+                _html_cell_span(cell, "rowspan"),
             )
             for cell in rows[0].find_all(["th", "td"], recursive=False)
         ]
@@ -903,7 +910,8 @@ def parse_thesis_plan_html(html: str) -> dict[str, Any]:
                 _TableCell(
                     _cell_text_without_nested_tables(cell, max_chars=300),
                     cell.name == "th",
-                    _html_cell_colspan(cell),
+                    _html_cell_span(cell, "colspan"),
+                    _html_cell_span(cell, "rowspan"),
                 )
                 for cell in row.find_all(["th", "td"], recursive=False)
             ]

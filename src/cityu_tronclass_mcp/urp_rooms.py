@@ -978,7 +978,7 @@ def _redacted_text(
     focus: int | None = None,
 ) -> str:
     """Redact before truncating so a token crossing the boundary cannot leak."""
-    cleaned = _redact_known_values(scrub_sensitive_fields(text), redact_values)
+    cleaned = _redact_known_values(text, redact_values)
     if focus is None:
         return cleaned if max_chars <= 0 else cleaned[:max_chars]
     return _slice_centered(cleaned, focus, max_chars)
@@ -993,7 +993,7 @@ def _redacted_marker_snippet(
     search_limit: int | None = None,
 ) -> str:
     """Find a rejection marker after redaction and return a redacted window around it."""
-    redacted = _redact_known_values(scrub_sensitive_fields(text), redact_values)
+    redacted = _redact_known_values(text, redact_values)
     haystack = redacted if search_limit is None else redacted[:search_limit]
     for marker in markers:
         index = haystack.find(marker)
@@ -1103,11 +1103,12 @@ def extract_booking_error_message(
         return ""
 
     if isinstance(payload, str):
-        cleaned = html_to_plain_text(scrub_sensitive_fields(payload), max_chars=0)
+        cleaned = html_to_plain_text(payload, max_chars=0)
         if not cleaned or is_booking_neutral_text(cleaned):
             return ""
         return _redacted_text(cleaned, redact_values=redact_values, max_chars=400)
     if isinstance(payload, dict):
+        payload = {key: scrub_sensitive_fields(value) for key, value in payload.items()}
         error_parts: list[str] = []
         for key, value in payload.items():
             if normalize_booking_key(key) != "errors":
@@ -1132,7 +1133,7 @@ def extract_booking_error_message(
             if not text or is_booking_neutral_text(text):
                 continue
             cleaned = html_to_plain_text(
-                scrub_sensitive_fields(text),
+                text,
                 max_chars=0,
             )
             if not cleaned or is_booking_neutral_text(cleaned):

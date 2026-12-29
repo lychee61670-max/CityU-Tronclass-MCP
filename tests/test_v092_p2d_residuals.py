@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 from starlette.testclient import TestClient
 
@@ -15,7 +14,6 @@ from cityu_tronclass_mcp import cli, clients, config, http_server
 from cityu_tronclass_mcp import server as server_mod
 from cityu_tronclass_mcp.confirmation import ConfirmationStore
 from cityu_tronclass_mcp.errors import AppError
-from cityu_tronclass_mcp.library_account import LibraryAccountClient, _format_loan
 from cityu_tronclass_mcp.server import build_server
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
@@ -213,87 +211,3 @@ def test_p2_06_client_config_encoding_error_is_wrapped(
     with pytest.raises(AppError) as exc_info:
         clients.connect_client("codex", apply=True, config_path_override=target)
     assert exc_info.value.code == "client_config_io_failed"
-
-
-def _seed_primo_vault() -> SessionVault:
-    vault = SessionVault(config.resolve_paths())
-    vault.save(
-        SessionRecord(
-            cookies=[
-                StoredCookie(
-                    name="JSESSIONID",
-                    value="p2d-primo-session",
-                    domain=config.PRIMO_HOST,
-                )
-            ],
-            auth_method="browser_sso",
-        )
-    )
-    return vault
-
-
-def test_p2_26_renew_all_empty_item_object_is_unknown() -> None:
-    calls: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(request.method)
-        return httpx.Response(
-            200,
-            json={"status": "ok", "data": {"loans": {"loan": [{}]}}},
-        )
-
-    client = LibraryAccountClient(
-        _seed_primo_vault(),
-        transport=httpx.MockTransport(handler),
-    )
-    assert _format_loan({}) == {}
-    with pytest.raises(AppError) as exc_info:
-        client.renew_loans(renew_all=True, expected_loan_ids=["L1"])
-    assert exc_info.value.code == "library_renew_result_unknown"
-    assert calls == ["POST"]
-
-
-def test_p2_26_pagination_uses_outer_has_more_with_single_object_pages() -> None:
-    requested_offsets: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path.endswith("/myaccount/loans")
-        offset = request.url.params["offset"]
-        requested_offsets.append(offset)
-        if offset == "1":
-            return httpx.Response(
-                200,
-                json={
-                    "status": "ok",
-                    "data": {
-                        "loans": {"loan": {"loanId": "L1", "title": "First"}},
-                        "hasMore": True,
-                    },
-                },
-            )
-        if offset == "2":
-            return httpx.Response(
-                200,
-                json={
-                    "status": "ok",
-                    "data": {
-                        "loans": {
-                            "loan": {
-                                "loanId": "L2",
-                                "title": "Target",
-                                "canRenew": "Y",
-                            }
-                        },
-                        "showMore": ["N"],
-                    },
-                },
-            )
-        return httpx.Response(404)
-
-    client = LibraryAccountClient(
-        _seed_primo_vault(),
-        transport=httpx.MockTransport(handler),
-    )
-    preview = client.renew_loans(loan_id="L2", submit=False)
-    assert requested_offsets == ["1", "2"]
-    assert [loan["loan_id"] for loan in preview["loans"]] == ["L2"]

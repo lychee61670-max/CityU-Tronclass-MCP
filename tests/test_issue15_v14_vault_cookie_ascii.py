@@ -54,7 +54,7 @@ def test_status_ignores_non_ascii_chinese_cookies() -> None:
     assert status["tronclass_session"] is False
     assert status["cookie_count"] == 0
     assert status["urp_session"] is False
-    assert status["library_session"] is False
+    assert "library_session" not in status
 
     # Illegal cookie names and control characters are excluded as well.
     vault = _seed(
@@ -82,7 +82,7 @@ def test_status_ignores_non_ascii_chinese_cookies() -> None:
     assert status["tronclass_session"] is True
     assert status["cookie_count"] == 1
 
-    # URP / library readiness is likewise unaffected by illegal cookies.
+    # Only usable campus cookies count toward readiness.
     vault = _seed(
         [
             StoredCookie(name="ASP.NET_SessionId", value="urp-ok", domain=f".{URP_HOST}"),
@@ -95,8 +95,8 @@ def test_status_ignores_non_ascii_chinese_cookies() -> None:
     assert status["logged_in"] is False
     assert status["tronclass_session"] is False
     assert status["urp_session"] is True
-    assert status["library_session"] is True
-    assert status["cookie_count"] == 2
+    assert "library_session" not in status
+    assert status["cookie_count"] == 1
 
     assert is_valid_ascii_cookie("session", "ascii-ok") is True
     assert is_valid_ascii_cookie("session", "中文") is False
@@ -125,13 +125,12 @@ def test_valid_session_cookies_filters_ascii_and_preserves_domain_scope() -> Non
         "host_session",
         "upper_domain",
         "urp_cookie",
-        "primo_cookie",
     }
     assert by_name["domain_session"].domain == f".{HOST}"
     assert by_name["host_session"].domain == HOST
     assert by_name["upper_domain"].domain == f".{HOST}"
     assert by_name["urp_cookie"].domain == f".{URP_HOST}"
-    assert by_name["primo_cookie"].domain == f".{PRIMO_HOST}"
+    assert "primo_cookie" not in by_name
 
 
 def test_export_import_preserves_domain_cookie_and_filters_chinese() -> None:

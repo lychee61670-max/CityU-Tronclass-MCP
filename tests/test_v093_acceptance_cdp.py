@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from cityu_tronclass_mcp import browser_login, config, library_login
+from cityu_tronclass_mcp import browser_login, config
 from cityu_tronclass_mcp.http_client import build_valid_cookies
 from cityu_tronclass_mcp.vault import SessionRecord
 
@@ -254,55 +254,5 @@ def test_browser_login_uses_deterministic_cdp_cookie_merge(
 
     assert len(record.cookies) == 1
     assert (record.cookies[0].value, record.cookies[0].domain) == ("HOST-ONLY", HOST)
-    assert verified and len(verified[0]) == 1
-    assert verified[0][0].value == "HOST-ONLY"
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-def test_library_login_uses_deterministic_cdp_cookie_merge(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    reverse: bool,
-) -> None:
-    page = {
-        "url": f"https://{config.PRIMO_HOST}/discovery/account?vid=VID",
-        "webSocketDebuggerUrl": "ws://127.0.0.1:9556/devtools/page/primo",
-    }
-    raw = _host_and_domain_cookies(config.PRIMO_HOST, "JSESSIONID")
-    if reverse:
-        raw.reverse()
-    verified: list[list[Any]] = []
-
-    monkeypatch.setattr(library_login, "find_system_browser", lambda *_a, **_k: tmp_path / "browser")
-    monkeypatch.setattr(library_login, "_pick_free_port", lambda: 9556)
-    monkeypatch.setattr(
-        library_login,
-        "_prepare_browser_profile",
-        lambda **_kwargs: (tmp_path / "profile", True),
-    )
-    monkeypatch.setattr(library_login.subprocess, "Popen", lambda *_a, **_k: _FakeProc())
-    monkeypatch.setattr(library_login, "_list_cdp_pages", lambda _port: [page])
-    monkeypatch.setattr(library_login, "_get_cdp_browser_ws", lambda _port: "")
-    monkeypatch.setattr(library_login, "_cdp_get_cookies", lambda _ws: raw)
-    monkeypatch.setattr(library_login, "_cdp_close_browser", lambda *_a, **_k: None)
-    monkeypatch.setattr(library_login, "_terminate_browser_tree", lambda *_a, **_k: None)
-    monkeypatch.setattr(library_login, "_cleanup_temp_dir", lambda _path: None)
-    monkeypatch.setattr(
-        library_login,
-        "_verify_primo_cookies",
-        lambda cookies: verified.append(cookies) or True,
-    )
-    monkeypatch.setattr(library_login, "_cached_primo_identity", lambda _cookies: "library-key")
-
-    record = library_login.login_library_via_browser(
-        timeout_seconds=30,
-        ephemeral=True,
-    )
-
-    assert len(record.cookies) == 1
-    assert (record.cookies[0].value, record.cookies[0].domain) == (
-        "HOST-ONLY",
-        config.PRIMO_HOST,
-    )
     assert verified and len(verified[0]) == 1
     assert verified[0][0].value == "HOST-ONLY"

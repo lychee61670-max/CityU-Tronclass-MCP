@@ -4,6 +4,19 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.9.7] - 2026-12-29
+
+### Upgrade notes
+- The full profile now exposes 57 MCP tools. Library catalog search, opening hours and announcement listing and reading remain available without login.
+- Personal library services move back to the library website. This removes `login-library`, the setup login option, `auth.library_session`, `get_library_account`, `preview_library_renewal` and `renew_library_loans`. Use the website for loans, renewals, holds, account notices and fines.
+- Restart MCP clients, refresh tool lists and update exported skills. Existing campus sessions remain usable. Old disable lists can still contain the retired names.
+
+### Fixes
+- Recognize four-term calendars without misclassifying years ending in 4 (#27).
+- Stop discussion pagination at the last available reply and refresh course data when login status changes.
+- Improve URP session reporting, academic table and script parsing, and confirmation of seminar room submissions. Check the application list before retrying an uncertain submission.
+- Improve concurrent downloads, custom cache directories and browser startup. Correct download argument order and reverse proxy guidance.
+
 ## [0.9.6] - 2026-12-28
 
 ### URP and TronClass

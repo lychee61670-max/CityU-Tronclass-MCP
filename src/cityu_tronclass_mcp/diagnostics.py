@@ -198,7 +198,10 @@ def check_latest_release(
                 )
                 resp = client.get(current_url)
                 if 300 <= resp.status_code < 400 and resp.headers.get("location"):
-                    current_url = urljoin(current_url, resp.headers["location"])
+                    try:
+                        current_url = urljoin(current_url, resp.headers["location"].strip())
+                    except ValueError as exc:
+                        raise AppError("update_check_failed", "GitHub 重導向位址無效。") from exc
                     continue
                 break
             assert resp is not None

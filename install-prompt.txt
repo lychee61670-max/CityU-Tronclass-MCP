@@ -2,4 +2,4 @@
 1. 複製專案，依 README 的原始碼安裝步驟使用 Python >= 3.11 和 uv 或 venv。後續命令一律在專案目錄使用 `uv run --no-sync cityu-tronclass-mcp`、`./.venv/bin/cityu-tronclass-mcp` 或 `.\.venv\Scripts\cityu-tronclass-mcp.exe`，避免誤用全域舊版。
 2. 執行 `--version` 和 `doctor`，確認版本與 pyproject.toml 一致，再執行 `calendar list` 驗證免登入公開校曆查詢。
 3. 執行 `connect <我的客戶端名稱>` 預覽設定，確認 command 指向本次安裝的執行檔再寫入，保留其他 MCP 設定（`claude-desktop` / `claude-code` / `cursor` / `codex` 支援 `--apply`，其餘輸出片段）。提醒我重啟客戶端後呼叫 `get_capabilities` 核對服務版本。
-4. 不要向我索取學號、密碼或 Cookie。請提供使用上述環境的完整終端命令，讓我自行執行 `login-browser` 完成微軟統一身份認證登入，如需圖書館個人帳戶功能，再執行 `login-library`。
+4. 不要向我索取學號、密碼或 Cookie。請提供使用上述環境的完整終端命令，讓我自行執行 `login-browser` 完成微軟統一身份認證登入。

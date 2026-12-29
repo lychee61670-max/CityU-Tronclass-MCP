@@ -10,7 +10,6 @@ import stat
 import subprocess
 import sys
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,7 +33,6 @@ from cityu_tronclass_mcp import (
     diagnostics,
     http_server,
     ics_export,
-    library_login,
     materials,
     privacy,
     probe,
@@ -46,7 +44,6 @@ from cityu_tronclass_mcp.confirmation import ConfirmationStore
 from cityu_tronclass_mcp.download_links import DownloadLinkBroker, attach_asgi_download_route
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.http_client import TronClassHttpClient
-from cityu_tronclass_mcp.library_account import LibraryAccountClient, _format_loan
 from cityu_tronclass_mcp.tronclass import TronClassClient
 from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.urp_timetable import TimetableSession, UrpTimetableClient, merge_adjacent_sessions
@@ -67,62 +64,6 @@ def _tool_payload(result: Any) -> dict[str, Any]:
     payload = json.loads(result.content[0].text)
     assert isinstance(payload, dict)
     return payload
-
-
-def test_p0_1_primo_camelcase_safe_keys_and_renewal_preview(isolated_env: Path) -> None:
-    formatted = _format_loan(
-        {
-            "id": "L1",
-            "title": "Python",
-            "dueDate": "2026-12-31",
-            "loanDate": "2026-12-01",
-            "subLocation": "Main",
-            "callNumber": "QA76",
-            "canRenew": True,
-            "patronName": "Secret Name",
-        }
-    )
-    assert formatted["loan_id"] == "L1"
-    assert formatted["due_date"] == "2026-12-31"
-    assert formatted["loan_date"] == "2026-12-01"
-    assert formatted["location"] == "Main"
-    assert formatted["call_number"] == "QA76"
-    assert formatted["can_renew"] is True
-    assert "patronName" not in formatted["details"]
-
-    vault = SessionVault(config.resolve_paths())
-    vault.save(
-        SessionRecord(
-            cookies=[StoredCookie(name="JSESSIONID", value="p1", domain=config.PRIMO_HOST)],
-            auth_method="browser_sso",
-        )
-    )
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        if req.url.path.endswith("/myaccount/fines"):
-            return httpx.Response(
-                200,
-                json={"status": "ok", "data": {"fines": {"fine": [{"fineSum": "25.50", "title": "Book"}]}}},
-            )
-        if req.url.path.endswith("/myaccount/loans"):
-            return httpx.Response(
-                200,
-                json={
-                    "status": "ok",
-                    "data": {
-                        "loans": {
-                            "loan": [{"id": "L1", "title": "Book", "dueDate": "2026-12-31", "canRenew": True}]
-                        }
-                    },
-                },
-            )
-        return httpx.Response(404)
-
-    acct = LibraryAccountClient(vault, transport=httpx.MockTransport(handler))
-    assert acct.get_fines()["total_fines"] == 25.5
-    preview = acct.renew_loans(loan_id="L1", submit=False)
-    assert preview["loans"][0]["can_renew"] is True
-    assert preview["loans"][0]["due_date"] == "2026-12-31"
 
 
 def test_p0_2_http_transport_security_hosts_origins_ipv6_and_download_guard(
@@ -277,7 +218,7 @@ def test_p0_4_confirmation_normalization_session_binding_and_pool_guard(isolated
     store.consume(t1, "a", "p1")
     store.consume(t2, "a", "p2")
 
-    # Canonicalized booking fingerprint + session & renew_all loan-list binding
+    # Canonicalized booking fingerprint and session binding
     class FakeRooms:
         def book_seminar_room(self, **kwargs: object) -> dict[str, object]:
             return {
@@ -291,32 +232,20 @@ def test_p0_4_confirmation_normalization_session_binding_and_pool_guard(isolated
                 "purpose": "自習",
             }
 
-    class FakeLib:
-        def __init__(self) -> None:
-            self.loans = [{"loan_id": "L1"}, {"loan_id": "L2"}]
-
-        def renew_loans(self, *, loan_id: str = "", renew_all: bool = False, submit: bool = True) -> dict:
-            if not submit:
-                return {"ok": True, "status": "preview", "loans": list(self.loans)}
-            return {"ok": True, "status": "submitted", "renewed_count": len(self.loans)}
-
     vault = SessionVault(config.resolve_paths())
     vault.save(
         SessionRecord(
             cookies=[
                 StoredCookie(name="ASP.NET_SessionId", value="u1", domain=config.URP_HOST),
-                StoredCookie(name="JSESSIONID", value="p1", domain=config.PRIMO_HOST),
             ],
             auth_method="browser_sso",
             account_hint="B22****01",
         )
     )
-    fake_lib = FakeLib()
     srv = server_mod.build_server(
         paths=config.resolve_paths(),
         vault=vault,
         urp_services=FakeRooms(),  # type: ignore[arg-type]
-        library_account=fake_lib,  # type: ignore[arg-type]
     )
 
     prev = asyncio.run(
@@ -351,16 +280,6 @@ def test_p0_4_confirmation_normalization_session_binding_and_pool_guard(isolated
     )
     assert booked.is_error is False
     assert _tool_payload(booked)["status"] == "submitted"
-
-    # renew_all loan set change invalidates token
-    lib_prev = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
-    lib_tok = _tool_payload(lib_prev)["confirmation_token"]
-    fake_lib.loans.append({"loan_id": "L3"})
-    changed = asyncio.run(
-        srv.call_tool("renew_library_loans", {"renew_all": True, "confirmation_token": lib_tok})
-    )
-    assert changed.is_error is True
-    assert _tool_payload(changed)["error"]["code"] == "confirmation_mismatch"
 
 
 def test_p0_5_chainer_keyring_rejection_and_isolated_home_host_key_protection(
@@ -419,110 +338,6 @@ def test_p0_5_chainer_keyring_rejection_and_isolated_home_host_key_protection(
     assert keyring_store[(config.APP_NAME, KEYRING_ACCOUNT)] == "HOST_PRODUCTION_FERNET_KEY"
 
 
-def test_p0_6_and_p0_7_library_login_timeout_expired_cookie_and_status_split(
-    isolated_env: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    # P0-7: expired Primo cookie raises library_not_authenticated before network
-    vault = SessionVault(config.resolve_paths())
-    vault.save(
-        SessionRecord(
-            cookies=[
-                StoredCookie(
-                    name="JSESSIONID",
-                    value="expired-primo",
-                    domain=config.PRIMO_HOST,
-                    expires=int(time.time()) - 60,
-                )
-            ],
-            auth_method="browser_sso",
-        )
-    )
-    called = False
-
-    def fail_if_called(_req: httpx.Request) -> httpx.Response:
-        nonlocal called
-        called = True
-        return httpx.Response(200)
-
-    lib_client = LibraryAccountClient(vault, transport=httpx.MockTransport(fail_if_called))
-    with pytest.raises(AppError) as exp_err:
-        lib_client.get_account()
-    assert exp_err.value.code == "library_not_authenticated"
-    assert called is False
-
-    # Primo-only login does NOT report TronClass logged_in=True or emit TronClass-only URP warning
-    vault.save(
-        SessionRecord(
-            cookies=[StoredCookie(name="JSESSIONID", value="valid-primo", domain=config.PRIMO_HOST)],
-            auth_method="browser_sso",
-        )
-    )
-    st = vault.status()
-    assert st["logged_in"] is False
-    assert st["tronclass_session"] is False
-    assert st["library_session"] is True
-    assert st["urp_warning"] == ""
-    assert cli.main(["status", "--verify"]) == 1
-    captured_status = capsys.readouterr()
-    assert captured_status.out == ""
-    out_err = json.loads(captured_status.err)
-    assert out_err["ok"] is False
-    assert out_err["error"]["code"] == "not_authenticated"
-
-    # P0-6: login_library_via_browser deduplicates verify calls and reaches library_login_timeout
-    verify_calls = 0
-    now_mono = [0.0]
-
-    class FakeProc:
-        pid = 99999
-
-        def poll(self) -> None:
-            return None
-
-    monkeypatch.setattr(library_login, "find_system_browser", lambda _p="": Path("/bin/echo"))
-    monkeypatch.setattr(library_login, "_pick_free_port", lambda: 9333)
-    monkeypatch.setattr(library_login.subprocess, "Popen", lambda *_a, **_k: FakeProc())
-    monkeypatch.setattr(library_login, "_terminate_browser_tree", lambda _p: None)
-    monkeypatch.setattr(library_login, "_cdp_close_browser", lambda *_a: None)
-    monkeypatch.setattr(library_login, "_get_cdp_browser_ws", lambda _port: "")
-    monkeypatch.setattr(
-        library_login,
-        "_list_cdp_pages",
-        lambda _port: [
-            {
-                "url": f"https://{config.PRIMO_HOST}/discovery/account",
-                "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/page/NEW",
-            }
-        ],
-    )
-    monkeypatch.setattr(
-        library_login,
-        "_cdp_get_cookies",
-        lambda ws: [{"name": "anon", "value": "1", "domain": config.PRIMO_HOST, "path": "/"}]
-        if ws.endswith("NEW")
-        else [],
-    )
-
-    def fake_verify(_cookies: list[StoredCookie]) -> bool:
-        nonlocal verify_calls
-        verify_calls += 1
-        return False
-
-    def fake_sleep(_s: float) -> None:
-        now_mono[0] += 10.0
-
-    monkeypatch.setattr(library_login, "_verify_primo_cookies", fake_verify)
-    monkeypatch.setattr(library_login.time, "monotonic", lambda: now_mono[0])
-    monkeypatch.setattr(library_login.time, "sleep", fake_sleep)
-
-    with pytest.raises(AppError) as timeout_err:
-        library_login.login_library_via_browser(timeout_seconds=30, ephemeral=True, vault=vault)
-    assert timeout_err.value.code == "library_login_timeout"
-    assert verify_calls == 3  # Retries are throttled by the 5s cooldown instead of locked forever.
-
-
 def test_p1_1_valid_download_ticket_survives_unauthenticated_probe_flood(isolated_env: Path) -> None:
     vault = SessionVault(config.resolve_paths())
     vault.save(
@@ -568,7 +383,7 @@ def test_p1_1_valid_download_ticket_survives_unauthenticated_probe_flood(isolate
         assert ok_resp.content == b"valid-payload"
 
 
-def test_p1_2_setup_fragment_cookie_handshake_and_import_session_preserves_library(
+def test_p1_2_setup_fragment_cookie_handshake_and_import_session(
     isolated_env: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -584,6 +399,7 @@ def test_p1_2_setup_fragment_cookie_handshake_and_import_session_preserves_libra
         # Query ?token= must be rejected with 403
         with pytest.raises(urllib.error.HTTPError) as q_err:
             opener.open(f"{base}/?token={srv.setup_token}", timeout=5.0)
+        q_err.value.close()
         assert q_err.value.code == 403
 
         with opener.open(base + "/", timeout=5.0) as page_resp:
@@ -605,7 +421,7 @@ def test_p1_2_setup_fragment_cookie_handshake_and_import_session_preserves_libra
         srv.server_close()
         thread.join(timeout=5.0)
 
-    # CLI import-session preserves existing Primo VE cookies
+    # Import replaces the saved session.
     source_vault = SessionVault(config.AppPaths(data_dir=tmp_path / "src_d", cache_dir=tmp_path / "src_c"))
     source_vault.save(
         SessionRecord(
@@ -624,7 +440,6 @@ def test_p1_2_setup_fragment_cookie_handshake_and_import_session_preserves_libra
             auth_method="browser_sso",
             account_hint="B22****01",
             account_key=account_key_from_identifier("B22000001"),
-            library_account_key=account_key_from_identifier("B22000001"),
         )
     )
     monkeypatch.setenv("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "strong-passphrase-123")
@@ -633,7 +448,7 @@ def test_p1_2_setup_fragment_cookie_handshake_and_import_session_preserves_libra
     assert reloaded is not None
     domains = {c.domain: c.value for c in reloaded.cookies}
     assert domains[config.TRONCLASS_HOST] == "imported-tc"
-    assert domains[config.PRIMO_HOST] == "keep-primo"
+    assert config.PRIMO_HOST not in domains
 
 
 def test_p1_3_and_p1_5_room_positive_confirmation_past_slots_and_brokered_graduation_doc(
@@ -917,12 +732,11 @@ def test_p2_mcp_contract_optional_cli_docs_semver_redirect_and_stdio_e2e(
     # Tool schema & annotations contract
     srv = server_mod.build_server(paths=config.resolve_paths(), vault=SessionVault(config.resolve_paths()))
     tools = asyncio.run(srv.list_tools())
-    assert len(tools) == 60
+    assert len(tools) == 57
     by_name = {t.name: t for t in tools}
     for stateful in (
         "get_course_file_download_link",
         "get_graduation_document_download_link",
-        "preview_library_renewal",
         "preview_seminar_room_booking",
     ):
         assert by_name[stateful].annotations is not None
@@ -1033,3 +847,6 @@ def test_p2_mcp_contract_optional_cli_docs_semver_redirect_and_stdio_e2e(
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()

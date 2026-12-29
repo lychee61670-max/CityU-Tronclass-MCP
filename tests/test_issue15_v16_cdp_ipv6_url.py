@@ -78,7 +78,6 @@ def test_v16_existing_cdp_whitelist_and_completion_semantics_preserved() -> None
         "about:blank",
         "brave://settings",
         "chrome-extension://abc/popup.html",
-        f"https://{config.PRIMO_HOST}/discovery/account",
         f"https://{config.LIBRARY_CAS_HOST}/cas/login",
         "https://cityu.edu.mo/",
         "https://www.cityu.edu.mo/",

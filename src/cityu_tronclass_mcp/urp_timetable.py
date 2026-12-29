@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
-from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -15,7 +14,7 @@ from pydantic import BaseModel
 from .config import DEFAULT_TIMEZONE, URP_HOST
 from .errors import AppError
 from .http_client import is_login_redirect_url
-from .urp_base import UrpBaseClient
+from .urp_base import UrpBaseClient, resolve_urp_target
 from .vault import SessionVault
 
 WEEK_POSTBACK_RE = re.compile(r"__doPostBack\(\s*'([^']+)'\s*,\s*'([^']*)'\s*\)")
@@ -637,14 +636,14 @@ class UrpTimetableClient(UrpBaseClient):
         except httpx.HTTPError as exc:
             raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
         if 300 <= resp.status_code < 400:
-            location = resp.headers.get("location")
+            location = resp.headers.get("location", "").strip()
             if not location:
                 raise AppError(
                     "needs_browser_sso",
                     "URP 教務會話已過期，切換課表時收到登入重新導向。",
                     hint="請執行 `cityu-tronclass-mcp login-browser` 重新登入後重試。",
                 )
-            next_url = urljoin(page_url, location)
+            next_url = resolve_urp_target(page_url, location)
             if is_login_redirect_url(next_url):
                 raise AppError(
                     "needs_browser_sso",

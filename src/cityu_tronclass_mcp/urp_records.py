@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -16,7 +16,7 @@ from .http_client import is_login_redirect_url
 from .privacy import sanitize_path_identifiers, scrub_sensitive_fields, strip_hidden_html
 from .urp_academic import (
     CLASS_SELECT_STEP_URL,
-    _html_cell_colspan,
+    _html_cell_span,
     _looks_like_table_header_label,
     _TableCell,
     ensure_json_not_error_envelope,
@@ -24,7 +24,7 @@ from .urp_academic import (
     sanitize_student_text,
     sanitize_table_cell_rows,
 )
-from .urp_base import UrpBaseClient, extract_js_json_value
+from .urp_base import UrpBaseClient, extract_js_json_value, resolve_urp_target
 from .urp_timetable import (
     extract_aspnet_form_state,
     normalize_academic_year,
@@ -608,7 +608,8 @@ def parse_study_map_html(html: str) -> dict[str, Any]:
                     _TableCell(
                         _cell_text_without_nested_tables(c),
                         c.name == "th",
-                        _html_cell_colspan(c),
+                        _html_cell_span(c, "colspan"),
+                        _html_cell_span(c, "rowspan"),
                     )
                     for c in tr.find_all(["th", "td"], recursive=False)
                 ]
@@ -1021,14 +1022,14 @@ class UrpRecordsMixin(UrpBaseClient):
             except httpx.HTTPError as exc:
                 raise AppError("network_error", f"連線至 URP 失敗：{type(exc).__name__}") from exc
             if 300 <= post_resp.status_code < 400:
-                location = post_resp.headers.get("location", "")
+                location = post_resp.headers.get("location", "").strip()
                 if not location:
                     raise AppError(
                         "needs_browser_sso",
                         "查詢繳費專區時收到登入重新導向，URP 會話可能已過期。",
                         hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
                     )
-                next_url = urljoin(query_url, location)
+                next_url = resolve_urp_target(query_url, location)
                 if (
                     self._looks_like_login_response(post_resp)
                     or is_login_redirect_url(next_url)

@@ -39,7 +39,7 @@ LIBRARY_HOST = "lib.cityu.edu.mo"
 LIBRARY_HOURS_URL = "https://lib.cityu.edu.mo/services/openinghours1.html"
 LIBRARY_ANNOUNCEMENTS_URL = "https://lib.cityu.edu.mo/announcement.html"
 ALLOWED_LIBRARY_HOSTS = frozenset({PRIMO_HOST, LIBRARY_HOST})
-ALLOWED_SESSION_COOKIE_HOSTS = ALLOWED_AUTH_HOSTS | {PRIMO_HOST}
+ALLOWED_SESSION_COOKIE_HOSTS = ALLOWED_AUTH_HOSTS
 
 REGISTRY_HOST = "registry.cityu.edu.mo"
 REGISTRY_API_BASE = "https://registry.cityu.edu.mo/wp-json/wp/v2"
@@ -102,6 +102,23 @@ def configured_rpm(env_name: str, default: int) -> int:
     return max(1, min(parsed, 600))
 
 
+def windows_system_tool(name: str) -> str:
+    """Locate a bundled Windows utility in the system directory."""
+    import ctypes
+
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
+    except AttributeError as exc:
+        raise OSError("Windows system directory unavailable") from exc
+    if not 0 < size < len(buffer):
+        raise OSError("Windows system directory unavailable")
+    tool = Path(buffer.value) / name
+    if not tool.is_absolute() or not tool.is_file():
+        raise OSError("Windows system utility unavailable")
+    return str(tool)
+
+
 def _apply_owner_only_permissions(
     path: Path,
     *,
@@ -130,7 +147,7 @@ def _apply_owner_only_permissions(
         target_str = str(dir_target)
         perm = f"{principal}:(OI)(CI)(F)"
         try:
-            args = ["icacls", target_str, "/inheritance:r", "/grant:r", perm]
+            args = [windows_system_tool("icacls.exe"), target_str, "/inheritance:r", "/grant:r", perm]
             run = subprocess_module.run
             if run is not _ORIGINAL_SUBPROCESS_RUN or subprocess_module is not subprocess:
                 completed = run(
@@ -142,6 +159,7 @@ def _apply_owner_only_permissions(
             else:
                 process = _ORIGINAL_SUBPROCESS_POPEN(
                     args,
+                    executable=args[0],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     stdin=subprocess.DEVNULL,

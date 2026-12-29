@@ -85,7 +85,6 @@ def test_p2_02_mcp_tool_schema_limits_match_backend_caps(
         ("get_discussion_topic", "limit"): 200,
         ("list_library_announcements", "limit"): 50,
         ("search_thesis_base", "limit"): 50,
-        ("get_library_account", "bulk"): 100,
     }
 
     library_calls: list[dict[str, Any]] = []

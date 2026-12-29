@@ -378,6 +378,6 @@ def test_p2_09_rendered_page_locks_controls_and_guides_reopen_link() -> None:
     assert "SETUP_LOCKED = true;" in html
     assert "csrf_invalid" in html
     assert "history.replaceState" in html
-    assert html.count("if (!SETUP_LOCKED) btn.disabled = false;") == 2
+    assert html.count("if (!SETUP_LOCKED) btn.disabled = false;") == 1
     assert 'SETUP_TOKEN = "";' in html
     assert 'CSRF_TOKEN = "";' in html

@@ -209,6 +209,9 @@ def test_calendar_cache_lock_blocks_other_processes(tmp_path: Path) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=3.0)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
         if started:
             thread.join(1.0)
 

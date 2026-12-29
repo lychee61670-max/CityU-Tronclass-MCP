@@ -735,40 +735,13 @@ def test_p2_04_setup_web_passes_vault_paths_to_browser_login(
         captured["browser_paths"] = kwargs.get("paths")
         return _record()
 
-    def fake_login_library_via_browser(**kwargs: Any) -> SessionRecord:
-        captured["library_paths"] = kwargs.get("paths")
-        library_vault = kwargs.get("vault")
-        captured["library_vault"] = library_vault
-        captured["library_vault_paths"] = getattr(library_vault, "paths", None)
-        commit = kwargs.get("commit")
-        captured["library_commit"] = commit
-        assert callable(commit)
-
-        def merger(_existing: Any) -> SessionRecord:
-            return SessionRecord(
-                cookies=[
-                    StoredCookie(
-                        name="JSESSIONID",
-                        value="library-committed-cookie",
-                        domain=config.PRIMO_HOST,
-                    )
-                ],
-                auth_method="browser_sso",
-            )
-
-        return commit(
-            merger,
-            expected_logout_epoch=vault.logout_epoch(),
-        )
-
     monkeypatch.setattr(setup_web, "login_via_browser", fake_login_via_browser)
-    monkeypatch.setattr(setup_web, "login_library_via_browser", fake_login_library_via_browser)
     srv, thread, base, opener = _start_setup_server(vault=vault)
     try:
         _status, auth_payload = _session_auth(opener, base, srv.setup_token)
         csrf = auth_payload["csrf_token"]
         payloads: dict[str, dict[str, Any]] = {}
-        for endpoint in ("/api/login-browser", "/api/login-library"):
+        for endpoint in ("/api/login-browser",):
             status, _headers, raw = _request(
                 opener,
                 base + endpoint,
@@ -783,19 +756,10 @@ def test_p2_04_setup_web_passes_vault_paths_to_browser_login(
             assert status == 200, raw
             payloads[endpoint] = json.loads(raw.decode("utf-8"))
         assert captured["browser_paths"] == custom_paths
-        assert captured["library_paths"] == custom_paths
-        assert captured["library_vault"] is vault
-        assert captured["library_vault_paths"] == custom_paths
-        assert callable(captured["library_commit"])
-        assert payloads["/api/login-library"]["status"]["library_session"] is True
+        assert payloads["/api/login-browser"]["ok"]
         reloaded = vault.load()
         assert reloaded is not None
-        assert any(
-            cookie.name == "JSESSIONID"
-            and cookie.value == "library-committed-cookie"
-            and cookie.domain.lstrip(".").lower() == config.PRIMO_HOST
-            for cookie in reloaded.cookies
-        )
+        assert reloaded.cookies == _record().cookies
     finally:
         _stop_setup_server(srv, thread)
 
@@ -998,6 +962,7 @@ def test_p2_09_bom_foreign_runners_io_errors_and_windows_backup_acl(
     acl_cfg.write_text('{"mcpServers": {}}', encoding="utf-8")
     acl_calls: list[list[str]] = []
     monkeypatch.setenv("USERNAME", "tester")
+    monkeypatch.setattr(config, "windows_system_tool", lambda name: str(tmp_path / name))
     monkeypatch.setenv("USERDOMAIN", "TESTDOMAIN")
     monkeypatch.setattr(vault_mod, "_ACL_APPLIED_DIRS", set())
     monkeypatch.setattr(vault_mod.sys, "platform", "win32")
@@ -1009,4 +974,4 @@ def test_p2_09_bom_foreign_runners_io_errors_and_windows_backup_acl(
     clients.connect_client("cursor", apply=True, config_path_override=acl_cfg)
     assert acl_calls
     assert any("config-backups" in " ".join(call) for call in acl_calls)
-    assert all(call[0] == "icacls" for call in acl_calls)
+    assert all(call[0] == str(tmp_path / "icacls.exe") for call in acl_calls)

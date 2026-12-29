@@ -857,3 +857,40 @@ def test_issue16_non_neutral_structured_error_fields_still_reject(
 
     assert err.value.code == "urp_booking_failed"
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+@pytest.mark.parametrize("receipt", ["redirect", "neutral", "blank"])
+def test_booking_checks_incomplete_receipts(recorded: bool, receipt: str) -> None:
+    mock = _room_test_module().RoomMockServer()
+    mock.record_successful_booking = recorded
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        normal = mock.handler(request)
+        if request.method == "POST" and request.url.path.endswith("/workflow/new"):
+            if receipt == "neutral":
+                return httpx.Response(200, json={"errors": [{"errorCode": "0"}]})
+            headers = {"Location": "  "} if receipt == "blank" else {}
+            return httpx.Response(302, headers=headers)
+        return normal
+
+    client = _client(mock, handler=respond)
+    if recorded:
+        assert _book(client)["status"] == "submitted"
+    else:
+        with pytest.raises(AppError) as caught:
+            _book(client)
+        assert caught.value.code == "booking_result_unknown"
+    assert len(mock.booking_forms) == 1
+
+
+def test_booking_keeps_result_when_local_refresh_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    mock = _room_test_module().RoomMockServer()
+    mock.workflow_post_json = {"success": True}
+
+    def unavailable(*args: Any, **kwargs: Any) -> None:
+        raise OSError
+
+    monkeypatch.setattr("cityu_tronclass_mcp.urp_base.persist_cookie_jar_updates", unavailable)
+    assert _book(_client(mock))["submitted"]
+    assert len(mock.booking_forms) == 1

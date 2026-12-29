@@ -411,12 +411,12 @@ class UrpEdurpMixin(UrpBaseClient):
                 client,
                 f"{EDURP_BASE_URL}/api/acade/GraduateDocDownload/GraduationStatus",
             )
+            status = parse_graduation_status(status_raw)
             docs_raw = self._edurp_get_json(
                 client,
                 f"{EDURP_BASE_URL}/api/acade/GraduateDocDownload/GetExportFilePara",
             )
-        status = parse_graduation_status(status_raw)
-        documents = parse_graduation_documents(docs_raw)
+            documents = parse_graduation_documents(docs_raw)
         for doc in documents:
             doc["downloadable"] = status["eligible"]
         return {
@@ -477,12 +477,12 @@ class UrpEdurpMixin(UrpBaseClient):
                 client,
                 f"{EDURP_BASE_URL}/api/acade/GraduateDocDownload/Download/{target['document_id']}",
             )
-        upstream_url = str(raw_url or "").strip()
-        ensure_allowed_url(
-            upstream_url,
-            allowed_hosts={URP_HOST},
-            error_code="unexpected_upstream_schema",
-        )
+            upstream_url = str(raw_url or "").strip()
+            ensure_allowed_url(
+                upstream_url,
+                allowed_hosts={URP_HOST},
+                error_code="unexpected_upstream_schema",
+            )
 
         broker = download_broker
         if broker is None:

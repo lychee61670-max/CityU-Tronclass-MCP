@@ -8,29 +8,11 @@ import pytest
 from cityu_tronclass_mcp import materials
 from cityu_tronclass_mcp.calendar_public import parse_calendar_index_html
 from cityu_tronclass_mcp.errors import AppError
-from cityu_tronclass_mcp.library_account import _classify_primo_error
-from cityu_tronclass_mcp.library_login import _primo_payload_indicates_error
 from cityu_tronclass_mcp.urp_academic import (
     parse_thesis_plan_html,
     sanitize_student_text,
 )
 from cityu_tronclass_mcp.urp_base import UrpBaseClient
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"status": 0, "data": {}},
-        {"status": 1, "data": {}},
-        {"status": 1.0, "data": {}},
-        {"status": "1", "data": {}},
-        {"status": 200, "data": {}},
-        {"status": "204", "data": {}},
-    ],
-)
-def test_round2_primo_status_one_matches_login_semantics(payload: dict[str, object]) -> None:
-    assert _classify_primo_error(payload) == (False, "", "")
-    assert _primo_payload_indicates_error(payload) is False
 
 
 def test_round2_thesis_visible_no_plan_inside_table_is_not_a_plan() -> None:

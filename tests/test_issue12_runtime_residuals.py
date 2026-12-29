@@ -160,6 +160,7 @@ def test_p1_5_windows_cache_dir_acl_and_posix_private_modes(
         with monkeypatch.context() as m:
             m.setattr(config.sys, "platform", "win32")
             m.setenv("USERNAME", "tester")
+            m.setattr(config, "windows_system_tool", lambda name: str(tmp_path / name))
             m.setenv("USERDOMAIN", "TESTDOMAIN")
             acl_calls: list[list[str]] = []
 
@@ -175,7 +176,7 @@ def test_p1_5_windows_cache_dir_acl_and_posix_private_modes(
             targets = {Path(call[1]) for call in acl_calls}
             assert targets == {paths.data_dir.resolve(), paths.cache_dir.resolve()}
             for call in acl_calls:
-                assert call[0] == "icacls"
+                assert call[0] == str(tmp_path / "icacls.exe")
                 assert "/inheritance:r" in call
                 assert "/grant:r" in call
                 assert "TESTDOMAIN\\tester:(OI)(CI)(F)" in call
@@ -293,14 +294,13 @@ def _js_function_body(html: str, name: str) -> str:
     return match.group(1)
 
 
-def test_p2_5_setup_page_shows_three_session_states_and_clears_forms_in_finally() -> None:
+def test_p2_5_setup_page_shows_campus_session_states_and_clears_forms_in_finally() -> None:
     html = setup_web._render_page(
         csrf_token="csrf-test-token",
         status={
             "logged_in": False,
             "tronclass_session": False,
             "urp_session": False,
-            "library_session": True,
             "account_hint": "B22****01",
         },
         csp_nonce="nonce-test-token",
@@ -310,11 +310,10 @@ def test_p2_5_setup_page_shows_three_session_states_and_clears_forms_in_finally(
     assert '<script nonce="nonce-test-token">' in html
     assert 'const CSRF = "csrf-test-token";' in html
 
-    # Library-only sessions are distinguishable instead of a generic "not logged in".
-    assert 'id="status-badge" class="badge ok">有本機會話' in html
+    assert 'id="status-badge" class="badge warn"' in html
     assert 'id="tronclass-badge" class="badge warn">TronClass：未登入' in html
     assert 'id="urp-badge" class="badge warn">URP：未登入' in html
-    assert 'id="library-badge" class="badge ok">圖書館：本機已儲存' in html
+    assert "library-badge" not in html
 
     refresh_start = html.index("function refreshMeta(st)")
     refresh_end = html.index("async function postForm")
@@ -322,11 +321,9 @@ def test_p2_5_setup_page_shows_three_session_states_and_clears_forms_in_finally(
     for expected in (
         "tronclass_session",
         "urp_session",
-        "library_session",
         "tronclass-badge",
         "urp-badge",
-        "library-badge",
-        "const anyActive = tronclassActive || urpActive || libraryActive;",
+        "const anyActive = tronclassActive || urpActive;",
     ):
         assert expected in refresh_js
 
@@ -346,7 +343,7 @@ def test_p2_5_setup_page_shows_three_session_states_and_clears_forms_in_finally(
 def test_p2_5_logout_session_js_checks_all_session_flags() -> None:
     html = setup_web._render_page(
         csrf_token="csrf-test-token",
-        status={"logged_in": False, "library_session": True},
+        status={"logged_in": False},
         csp_nonce="nonce-test-token",
     )
     match = re.search(
@@ -360,7 +357,6 @@ def test_p2_5_logout_session_js_checks_all_session_flags() -> None:
         "res.status.logged_in",
         "res.status.tronclass_session",
         "res.status.urp_session",
-        "res.status.library_session",
         "const anyActive",
     ):
         assert expected in body

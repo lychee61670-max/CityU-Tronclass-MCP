@@ -27,7 +27,6 @@ from .config import (
     DEFAULT_USER_AGENT,
     IDENTITY_HOST,
     LIBRARY_CAS_HOST,
-    PRIMO_HOST,
     TRONCLASS_HOST,
     TRONCLASS_RPM_ENV,
     URP_HOST,
@@ -41,10 +40,6 @@ from .vault import SessionRecord, SessionVault, StoredCookie
 
 def _default_sleep(delay: float) -> None:
     time.sleep(delay)
-
-
-def _is_library_cookie_domain(domain: str) -> bool:
-    return domain.lstrip(".").lower() == PRIMO_HOST
 
 
 def _normalize_cookie_host(domain: str) -> str:
@@ -170,46 +165,13 @@ def install_scoped_cookie_jar(client: httpx.Client) -> None:
     cookies.jar = scoped
 
 
-def _effective_lineage_for_subsystem(record: SessionRecord, subsystem: str) -> str:
-    """Select the lineage relevant to one login subsystem, with legacy fallback."""
-    if subsystem == "library":
-        return (record.library_lineage_id or "").strip() or (record.login_lineage_id or "").strip()
-    return (record.tronclass_lineage_id or "").strip() or (record.login_lineage_id or "").strip()
+def _lineage_matches(record: SessionRecord, latest: SessionRecord) -> bool:
+    source = record.tronclass_lineage_id.strip() or record.login_lineage_id.strip()
+    current = latest.tronclass_lineage_id.strip() or latest.login_lineage_id.strip()
+    if source and current:
+        return source == current
+    return latest.saved_at == record.saved_at and latest.auth_method == record.auth_method
 
-
-def _lineage_matches_for_domains(
-    record: SessionRecord,
-    latest: SessionRecord,
-    domains: Iterable[str],
-) -> bool:
-    """Validate a concurrent cookie merge against the affected subsystems' identities.
-
-    A non-empty lineage that matches on both sides is authoritative even when
-    ``saved_at`` or ``auth_method`` changed (for example, a concurrent re-login
-    that preserved the same library/tronclass lineage). Only subsystems missing
-    a non-empty lineage fall back to the legacy saved_at/auth_method guard.
-    """
-    subsystems = {
-        "library" if _is_library_cookie_domain(domain) else "tronclass"
-        for domain in domains
-        if domain
-    }
-    requires_metadata_fallback = False
-    for subsystem in subsystems:
-        source_lineage = _effective_lineage_for_subsystem(record, subsystem)
-        latest_lineage = _effective_lineage_for_subsystem(latest, subsystem)
-        if not source_lineage or not latest_lineage:
-            requires_metadata_fallback = True
-            continue
-        if source_lineage != latest_lineage:
-            return False
-    return not (
-        requires_metadata_fallback
-        and (
-            latest.saved_at != record.saved_at
-            or latest.auth_method != record.auth_method
-        )
-    )
 
 
 class RateLimiter:
@@ -1031,7 +993,10 @@ def stream_download_verified(
                         location = location.strip() if isinstance(location, str) else location
                         if not location:
                             raise AppError(fetch_error_code, "下載重導向缺少目標位址。")
-                        current_url = urljoin(current_url, location)
+                        try:
+                            current_url = urljoin(current_url, location)
+                        except ValueError as exc:
+                            raise AppError(fetch_error_code, "下載重導向位址無效。") from exc
                         if is_login_redirect_url(current_url):
                             raise AppError(
                                 "not_authenticated",
@@ -1284,14 +1249,9 @@ def persist_cookie_jar_updates(
     }
     if not jar_map and not removed_keys:
         return
-    changed_domains: set[str] = {key[1] for key in removed_keys}
-    for key, updated in jar_map.items():
-        baseline = initial_map.get(key)
-        if baseline is None or not _same_cookie_state(baseline, updated):
-            changed_domains.add(key[1])
 
     def _merge(latest: SessionRecord) -> SessionRecord | None:
-        if not _lineage_matches_for_domains(record, latest, changed_domains):
+        if not _lineage_matches(record, latest):
             return None
         merged: dict[tuple[str, str, str], StoredCookie] = {}
         changed = False
@@ -1589,7 +1549,13 @@ class TronClassHttpClient:
                             self.vault, record, client.cookies.jar, sent_keys=sent_keys
                         )
                         return response
-                    next_url = urljoin(current_url, location)
+                    try:
+                        next_url = urljoin(current_url, location)
+                    except ValueError as exc:
+                        raise AppError("disallowed_host", "TronClass 重導向位址無效。") from exc
+                    if is_logout_redirect_url(next_url):
+                        self.vault.record_session_check(record, TRONCLASS_HOST, valid=False)
+                        raise _not_authenticated_error("會話已失效")
                     if allow_identity_redirect and is_external_sso_url(next_url):
                         raise _external_sso_app_error(next_url, status_code=response.status_code)
                     if not allow_identity_redirect and is_login_redirect_url(next_url):
@@ -1671,7 +1637,7 @@ class TronClassHttpClient:
         if response.status_code == 404:
             raise AppError(
                 "not_found",
-                f"請求的資源不存在：{response.url.path}",
+                f"請求的資源不存在：{sanitize_path_identifiers(response.url.path)}",
             )
         if response.status_code >= 400:
             raise AppError(

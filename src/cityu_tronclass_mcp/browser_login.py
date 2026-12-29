@@ -27,14 +27,13 @@ from .config import (
     BASE_URL,
     DEFAULT_USER_AGENT,
     EPHEMERAL_ENV,
-    LIBRARY_CAS_HOST,
     LOGIN_URL,
-    PRIMO_HOST,
     TRONCLASS_HOST,
     URP_HOST,
     AppPaths,
     build_ssl_context,
     resolve_paths,
+    windows_system_tool,
 )
 from .errors import AppError
 from .http_client import (
@@ -459,8 +458,6 @@ def _is_allowed_cdp_tab_url(url: str) -> bool:
         host = (parsed.hostname or "").lower()
     except ValueError:
         return False
-    if host in {PRIMO_HOST, LIBRARY_CAS_HOST}:
-        return True
     if host == "cityu.edu.mo" or host.endswith(".cityu.edu.mo"):
         return True
     return _is_expected_auth_or_app_page(cleaned)
@@ -488,7 +485,7 @@ def _terminate_browser_tree(proc: subprocess.Popen[bytes] | None) -> None:
         if proc.poll() is None:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    [windows_system_tool("taskkill.exe"), "/F", "/T", "/PID", str(proc.pid)],
                     check=False,
                     capture_output=True,
                     timeout=8,
@@ -754,19 +751,17 @@ def login_via_browser(
     browser = find_system_browser(browser_path)
     port = _pick_free_port()
     resolved_paths = paths or (vault.paths if vault is not None else resolve_paths())
-    profile_dir, cleanup_profile = _prepare_browser_profile(
-        ephemeral=ephemeral,
-        paths=resolved_paths,
-    )
+    ephemeral = is_ephemeral_env() if ephemeral is None else ephemeral
     proc: subprocess.Popen[bytes] | None = None
     target_ws = ""
     lock_context = (
         contextlib.nullcontext()
-        if cleanup_profile
-        else _cross_process_lock(profile_dir.parent / ".browser-profile.lock")
+        if ephemeral
+        else _cross_process_lock(resolved_paths.data_dir / ".browser-profile.lock")
     )
 
     with lock_context:
+        profile_dir, cleanup_profile = _prepare_browser_profile(ephemeral=ephemeral, paths=resolved_paths)
         try:
             cmd = [
                 str(browser),

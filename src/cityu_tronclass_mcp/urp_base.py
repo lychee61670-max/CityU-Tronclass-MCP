@@ -7,7 +7,7 @@ import posixpath
 import re
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
@@ -18,6 +18,7 @@ from .config import (
     DEFAULT_URP_RPM,
     DEFAULT_USER_AGENT,
     IDENTITY_HOST,
+    TRONCLASS_HOST,
     URP_HOST,
     URP_RPM_ENV,
     build_ssl_context,
@@ -41,7 +42,7 @@ from .http_client import (
 )
 from .privacy import strip_hidden_html
 from .tronclass import TronClassClient
-from .vault import SessionRecord, SessionVault
+from .vault import SessionRecord, SessionVault, session_identity_digest
 
 JS_REDIRECT_RE = re.compile(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]")
 JS_REDIRECT_STUB_MAX_CHARS = 2000
@@ -154,6 +155,15 @@ def extract_js_json_value(text: str, lhs_pattern: str, default: Any = None) -> A
             continue
         return value
     return default
+
+
+def resolve_urp_target(base: str, target: str) -> str:
+    try:
+        resolved = urljoin(base, target.strip())
+        _ = urlparse(resolved).port
+        return resolved
+    except ValueError as exc:
+        raise AppError("urp_fetch_failed", "URP 重新導向網址格式無效。") from exc
 
 
 def _is_login_target_url(url: str) -> bool:
@@ -408,7 +418,7 @@ def _iter_resolved_js_redirect_targets(sample: str, base_url: str = "") -> Itera
         target = match.group(1).strip()
         if not target:
             continue
-        resolved = urljoin(base_url, target) if base_url else target
+        resolved = resolve_urp_target(base_url, target)
         yield resolved
 
 
@@ -480,8 +490,12 @@ class UrpBaseClient:
         return record
 
     @contextmanager
-    def _session_client(self) -> Iterator[httpx.Client]:
+    def _session_client(self, *, expected_session: str | None = None) -> Iterator[httpx.Client]:
         record = self._load_record()
+        if expected_session is not None and (
+            session_identity_digest(record, URP_HOST, TRONCLASS_HOST) != expected_session
+        ):
+            raise AppError("confirmation_mismatch", "會話已變更，請重新預覽研討室預約。")
         jar = build_valid_cookies(record, allowed_hosts=ALLOWED_AUTH_HOSTS)
         if not jar.jar:
             raise AppError(
@@ -512,11 +526,8 @@ class UrpBaseClient:
             client.event_hooks["response"].append(observe)
             try:
                 yield client
-            except AppError as exc:
-                if last is not None and (
-                    (exc.code == "needs_browser_sso" and self._session_rejected(last))
-                    or (exc.code == "urp_parse_error" and self._json_denies_session(last))
-                ):
+            except AppError:
+                if last is not None and self._session_rejected(last):
                     self.vault.record_session_check(record, URP_HOST, valid=False)
                 raise
             else:
@@ -528,7 +539,9 @@ class UrpBaseClient:
                     elif last.status_code == 200 and last.request.method == "GET":
                         self.vault.record_session_check(record, URP_HOST, valid=True)
             finally:
-                persist_cookie_jar_updates(self.vault, record, client.cookies.jar, sent_keys=sent_keys)
+                # A local refresh failure must not change the result of a completed request.
+                with suppress(AppError, OSError):
+                    persist_cookie_jar_updates(self.vault, record, client.cookies.jar, sent_keys=sent_keys)
 
     @staticmethod
     def _json_denies_session(response: httpx.Response) -> bool:
@@ -551,10 +564,17 @@ class UrpBaseClient:
         if 300 <= response.status_code < 400:
             location = response.headers.get("location", "").strip()
             try:
-                return bool(location) and _is_login_target_url(urljoin(str(response.url), location))
+                target = urljoin(str(response.url), location)
+                return bool(location) and (is_logout_redirect_url(target) or _is_login_target_url(target))
             except ValueError:
                 return False
-        return response.status_code == 200 and self._looks_like_login_response(response)
+        if response.status_code != 200:
+            return False
+        try:
+            return self._json_denies_session(response) or self._looks_like_login_response(response)
+        except AppError:
+            # Observing a malformed page must not replace the caller's error.
+            return False
 
     @staticmethod
     def _is_interactive_sso_host(url: str) -> bool:
@@ -616,6 +636,8 @@ class UrpBaseClient:
     def _follow_urp_url(self, client: httpx.Client, url: str, *, max_hops: int = 12) -> httpx.Response:
         current = url
         for _ in range(max_hops):
+            if is_logout_redirect_url(current):
+                raise AppError("needs_browser_sso", "URP 會話已失效，請重新登入。")
             if self._is_interactive_sso_host(current):
                 raise AppError(
                     "needs_browser_sso",
@@ -636,7 +658,7 @@ class UrpBaseClient:
                         "urp_fetch_failed",
                         f"讀取 URP 頁面失敗（HTTP {resp.status_code}，缺少 Location）。",
                     )
-                current = urljoin(current, loc)
+                current = resolve_urp_target(current, loc)
                 continue
 
             if resp.status_code in (401, 403):
@@ -725,7 +747,7 @@ class UrpBaseClient:
         # Keycloak session has expired but the URP host session is still valid, the
         # `service` query parameter points at URP's own IdentityLogin bridge, which
         # can still complete the hand-off with the saved URP cookie.
-        parsed = urlparse(app_url)
+        parsed = urlparse(resolve_urp_target("", app_url))
         service_values = parse_qs(parsed.query).get("service", [])
         if (parsed.hostname or "").lower() == IDENTITY_HOST and service_values:
             service_url = service_values[0]

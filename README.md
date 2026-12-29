@@ -17,7 +17,7 @@
   </a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2.3-7C3AED?style=flat" alt="MCP 2.3" />
-  <img src="https://img.shields.io/badge/Tools-60-16A34A?style=flat" alt="60 Tools" />
+  <img src="https://img.shields.io/badge/Tools-57-16A34A?style=flat" alt="57 Tools" />
   <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-6B7280?style=flat" alt="MIT License" />
   </a>
@@ -49,7 +49,7 @@
 
 - **TronClass**：課程與章節、教材與課件位置、作業與待辦、公告與通知、討論區帖子與回覆、進行中的點名狀態、原生出席率與每節紀錄、學習分析。
 - **URP 教務系統**：課表、成績與 GPA、選課清單與選課階段公告、Office Hours、培養方案、學費帳單、學籍與成績單狀態、論文計劃與論文庫、畢業文件資格、教學評價問卷、服務申請表單與個人申請紀錄。
-- **圖書館 Primo VE**：館藏與開放時間、圖書館公告、個人借閱與歷史紀錄、預約、罰款及續借。
+- **圖書館 Primo VE**：免登入搜尋館藏、查詢開放時間及閱讀公告。
 - **教務處與校曆**：官方公告、申請表格、全日制與夜間校曆 PDF。
 - **日曆匯出**：將 URP 課表、TronClass 截止時間或自訂時段匯出為 RFC 5545 `.ics`。
 - **課件下載**：先確認課程歸屬與 `allow_download`，再簽發 120 秒有效的一次性下載連結，由 Agent 自行下載。
@@ -60,7 +60,7 @@
 | :--- | :--- | :--- |
 | **TronClass** | 課程、章節、教材、課件、作業、待辦、公告、通知、討論區、點名狀態、出席率、學習分析、成績、考試 | `login-browser` |
 | **URP 教務系統** | 課表、成績與 GPA、選課、Office Hours、培養方案、學費帳單、學籍、論文庫、畢業文件、教學評價、服務申請、研討室 | `login-browser` |
-| **圖書館 Primo VE** | 館藏搜尋、開放時間、公告、個人借閱、預約、罰款、續借 | 館藏查詢免登入；個人帳戶需 `login-library` |
+| **圖書館** | 館藏搜尋、開放時間、公告 | 免登入 |
 | **教務處 Registry** | 官方公告、公告詳情、申請表格連結 | 免登入 |
 | **官方校曆** | 全日制與夜間四學期校曆 PDF 列表與文字擷取 | 免登入 |
 
@@ -84,16 +84,16 @@ flowchart TD
     ASK -->|"否｜公開資料"| PUBLIC["校曆 / 圖書館 / 教務處<br/>免登入查詢"]
     PUBLIC --> OUT["MCP 回傳文字 / JSON<br/>進入你選用的 AI 客戶端與模型"]
 
-    ASK -->|"是｜TronClass / URP / 圖書館個人帳戶"| SESSION{"本機已有可用會話？"}
-    SESSION -->|"否 / 已過期"| BROWSER["login-browser / login-library<br/>專用持久化瀏覽器配置<br/>微軟 SSO + Authenticator"]
+    ASK -->|"是｜TronClass / URP"| SESSION{"本機已有可用會話？"}
+    SESSION -->|"否 / 已過期"| BROWSER["login-browser<br/>專用持久化瀏覽器配置<br/>微軟 SSO + Authenticator"]
     SESSION -->|"是"| MCP["MCP 工具層<br/>固定站點白名單 + 限速"]
     BROWSER --> VAULT[("本機加密會話<br/>Fernet session.enc<br/>金鑰優先存 OS Keyring")]
     VAULT --> MCP
 
-    MCP --> READ["TronClass / URP / 圖書館唯讀查詢<br/>課程、公告、功課、成績、出席率、討論區、課表、學籍、論文庫、借閱等"]
+    MCP --> READ["TronClass / URP / 圖書館唯讀查詢<br/>課程、公告、功課、成績、出席率、討論區、課表、學籍、論文庫、館藏等"]
     READ --> OUT
 
-    MCP -->|"僅明確要求"| WRITE["URP 研討室借用 / 圖書館續借<br/>提交後不自動重試"]
+    MCP -->|"僅明確要求"| WRITE["URP 研討室借用<br/>提交後不自動重試"]
     WRITE --> OUT
 
     MCP --> ICS["3 個 .ics 匯出工具<br/>僅寫入 ~/Downloads 或 EXPORT_DIR<br/>預設 overwrite=false"]
@@ -111,18 +111,18 @@ flowchart TD
 **圖中的關鍵分界：**
 
 1. **公開資料**（校曆、圖書館、教務處）不需要登入。
-2. **個人校園資料**（TronClass、URP、圖書館個人帳戶）需要本機會話；會話不存在或失效時，由使用者在本機執行 `login-browser` 或 `login-library`，MCP 不會在背景開啟瀏覽器。
+2. **個人校園資料**（TronClass、URP）需要本機會話；會話不存在或失效時，由使用者在本機執行 `login-browser`，MCP 不會在背景開啟瀏覽器。
 3. **本地 `.ics` 匯出**是唯一可指定輸出路徑的 MCP 寫檔能力，且僅限允許目錄與 `.ics` 後綴。
 4. **課件下載**分為兩階段：MCP 負責定位、校驗權限與簽發短時連結；實際下載與保存位置由工作 Agent 決定。
-5. **校方／圖書館資料修改**只有 `book_seminar_room` 與 `renew_library_loans` 兩項，僅在使用者明確要求時執行，且不自動重試。
+5. **校方資料修改**僅限 `book_seminar_room`，須經使用者明確確認，不自動重試。
 
 ### 寫入操作的兩階段確認
 
-兩個寫入工具都採同樣的「先預覽、再提交」流程，避免 Agent 因提示詞注入或重試而直接修改學校／圖書館資料：
+研討室借用採「先預覽、再提交」流程。
 
-1. 呼叫 `preview_seminar_room_booking` 或 `preview_library_renewal`。預覽只做唯讀查詢與驗證，回傳即將提交的內容與一枚 `confirmation_token`。
+1. 呼叫 `preview_seminar_room_booking`。預覽只做唯讀查詢與驗證，回傳即將提交的內容與一枚 `confirmation_token`。
 2. 將預覽內容顯示給使用者確認。
-3. 以**完全相同的參數**加上 `confirmation_token` 呼叫 `book_seminar_room` 或 `renew_library_loans`。令牌有效 5 分鐘、綁定動作與參數指紋、只能使用一次，並在送出網路請求前消耗。
+3. 以**完全相同的參數**加上 `confirmation_token` 呼叫 `book_seminar_room`。令牌有效 5 分鐘、綁定動作與參數指紋、只能使用一次，並在送出網路請求前消耗。
 
 令牌不匹配或過期時不會送出任何請求，需重新預覽。
 
@@ -192,7 +192,7 @@ python -m venv .venv
 
 #### Docker 部署
 
-容器環境無法開啟登入瀏覽器，請先在宿主機完成 `login-browser`（需要圖書館個人帳戶時另執行 `login-library`），再匯入加密會話：
+容器環境無法開啟登入瀏覽器，請先在宿主機完成 `login-browser`，再匯入加密會話：
 
 ```bash
 export CITYU_TRONCLASS_MCP_HTTP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
@@ -215,12 +215,6 @@ cityu-tronclass-mcp login-browser
 
 依瀏覽器指示完成 Microsoft SSO 與 Authenticator 驗證。預設會保存專用的持久化 `browser-profile`（內含 Microsoft SSO，保護強度低於加密會話）；共用電腦可加上 `--ephemeral` 或設定 `CITYU_TRONCLASS_MCP_EPHEMERAL=1`，改用登入後即刪除的臨時配置。
 
-如需使用圖書館個人帳戶（借閱、罰款與續借），再執行：
-
-```bash
-cityu-tronclass-mcp login-library
-```
-
 檢查登入狀態：
 
 ```bash
@@ -236,7 +230,7 @@ cityu-tronclass-mcp status --verify
 | `verified` | 最近的學期驗證或 URP 受保護頁面查詢成功 |
 | `invalid` / `expired` | 伺服器已拒絕該會話或本機會話已過期，請重新執行 `login-browser` |
 
-線上結果只保留在目前服務的記憶體內，重啟或重新登入後需重新核驗。為相容既有客戶端，`logged_in` 與 `tronclass_session` 在 TronClass 為 `unverified` 或 `verified` 時均為真，`urp_session` 同理。圖書館使用獨立會話。
+線上結果只保留在目前服務的記憶體內，重啟或重新登入後需重新核驗。為相容既有客戶端，`logged_in` 與 `tronclass_session` 在 TronClass 為 `unverified` 或 `verified` 時均為真，`urp_session` 同理。
 
 日常維護：
 
@@ -296,7 +290,7 @@ cityu-tronclass-mcp serve \
   --allowed-hosts "mcp.example.com"
 ```
 
-非本機部署必須同時具備高熵 Token 與 TLS（或已驗證的 HTTPS 反向代理）；綁定 `0.0.0.0`／`::` 或啟用 `--trust-proxy` 時**必須**設定 `--public-url` 或 `--allowed-hosts` 白名單；未設定 HTTPS `--public-url` 時，為避免簽發不安全的下載連結，Agent 課件下載功能會停用。完整邊界見 [SECURITY.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md)。
+非本機部署必須同時具備高熵 Token 與 TLS（或已驗證的 HTTPS 反向代理）；綁定 `0.0.0.0`／`::` 時**必須**設定 `--public-url` 或 `--allowed-hosts` 白名單。使用 `--trust-proxy` 時亦建議明確設定對外網址或主機白名單。未設定 HTTPS `--public-url` 時，為避免簽發不安全的下載連結，Agent 課件下載功能會停用。完整邊界見 [SECURITY.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md)。
 
 ---
 
@@ -304,11 +298,11 @@ cityu-tronclass-mcp serve \
 
 ## 工具一覽
 
-共 **60 個 MCP 工具**，由 AI 客戶端連線後自動取得參數 schema 與工具說明。需要登入的工具在會話失效時會回傳對應的錯誤碼與重新登入提示。
+共 **57 個 MCP 工具**，由 AI 客戶端連線後自動取得參數 schema 與工具說明。需要登入的工具在會話失效時會回傳對應的錯誤碼與重新登入提示。
 
-### 系統、公開資源與圖書館個人帳戶（13 個）
+### 系統與公開資源（10 個）
 
-> 公開資源工具免登入；圖書館個人帳戶工具需先執行 `login-library`。除 `renew_library_loans` 外均為唯讀；續借前必須先呼叫 `preview_library_renewal` 並取得一次性確認令牌。
+> 以下工具均為唯讀，公開查詢無需登入。
 
 | 工具 | 功能 |
 | :--- | :--- |
@@ -319,9 +313,6 @@ cityu-tronclass-mcp serve \
 | `get_library_hours` | 查詢圖書館與學習共享空間開放時間 |
 | `list_library_announcements` | 列出圖書館公告 |
 | `read_library_announcement` | 讀取圖書館公告內容 |
-| `get_library_account` | 查看個人借閱、預約、罰款與帳戶狀態 |
-| `preview_library_renewal` | 預覽續借內容並取得一次性確認令牌（不會提交） |
-| `renew_library_loans` | 續借單筆或全部可續借項目（寫入操作，僅明確要求時執行） |
 | `list_registry_notices` | 查詢教務處公告 |
 | `get_registry_notice_detail` | 讀取教務處公告內容 |
 | `list_registry_forms` | 列出教務處申請表格 |
@@ -415,7 +406,7 @@ cityu-tronclass-mcp serve \
 - 課件下載採兩階段，不向 Agent 暴露學校 Cookie：
   1. `list_courses` 找 `course_id`。
   2. `list_course_files(course_id)` 取得附件所在的章節／活動位置、`upload_id` 與 `allow_download`。
-  3. 可下載時呼叫 `get_course_file_download_link(course_id, upload_id)`；MCP 會再次校驗課程歸屬與下載權限，簽發 120 秒有效、只能使用一次的下載連結。
+  3. 可下載時呼叫 `get_course_file_download_link(upload_id, course_id)`；MCP 會再次校驗課程歸屬與下載權限，簽發 120 秒有效、只能使用一次的下載連結。
   4. Agent 以自己的 HTTP 工具 `GET` 該 `download_url`，存到自己的工作目錄。連結不需要學校 Cookie 或主 MCP Bearer Token。
   5. 連結過期或已使用時重新申請；單檔上限 25 MB，暫存檔會在傳送完成後刪除。
 
@@ -427,13 +418,6 @@ cityu-tronclass-mcp serve \
 2. `preview_seminar_room_booking(...)` 再次核對即時房間狀態與 URP 表單，回傳預覽內容與一次性 `confirmation_token`，**不會提交**。預約時間須為 10 分鐘步長，長度 30–180 分鐘，且在開放時段與可預約日期內。
 3. 使用者確認校區、日期、時間、房間與用途（`自習`／`會議`／`其他`）後，以相同參數加上 `confirmation_token` 呼叫 `book_seminar_room(...)`。
 4. 提交只會發生一次且不自動重試；提交後仍需學校／圖書館審批。若結果未知，先呼叫 `list_my_service_applications` 或到 URP「我發起的申請」確認，不要直接重複提交。
-
-### 圖書館個人帳戶與續借
-
-1. 先在本機執行 `cityu-tronclass-mcp login-library` 完成 Primo VE 登入。
-2. `get_library_account(section="summary"|"loans"|"requests"|"fines"|"blocks"|"all", loan_type="active"|"history", offset=1, bulk=50)` 查詢借閱、預約、罰款與限制訊息；資料較多時可用 `offset` 與 `bulk` 翻頁。
-3. `preview_library_renewal(loan_id="...")` 或 `preview_library_renewal(renew_all=True)` 檢查可續借項目並取得 `confirmation_token`，**不會提交**。
-4. 使用者確認後，以相同參數加上令牌呼叫 `renew_library_loans(...)`。`renewed_count` 只計算圖書館實際回核准續借的項目（包括 `renewed` 與 `renewStatus` 成功狀態）；部分失敗會反映在 `not_renewed_count`。
 
 ### 學籍、論文與服務申請
 
@@ -451,8 +435,7 @@ cityu-tronclass-mcp serve \
 這門課的出席率是多少？哪些點名計入、哪些沒有計入？
 查詢「課程名稱」的課件位置，確認 allow_download 後取得下載連結。
 氹仔校區明天 10:00–11:00 有哪些研討室空著？先給我預覽，我確認後再預約。
-查詢圖書館是否館藏《書名》，以及我目前借閱何時到期。
-幫我續借這本《書名》，先顯示續借預覽再提交。
+查詢圖書館是否館藏《書名》，列出索書號與館藏地點。
 查詢我的學籍狀態，以及服務業管理相關的碩士論文。
 下載我的畢業成績單（先確認是否符合資格）。
 查詢教務處有沒有緩考申請表。
@@ -472,7 +455,6 @@ cityu-tronclass-mcp serve \
 | :--- | :--- |
 | `cityu-tronclass-mcp login-browser [--timeout 120] [--no-urp]` | 以本機 Edge／Chrome 完成 Microsoft SSO，保存 TronClass + URP 加密會話 |
 | `cityu-tronclass-mcp login-browser --ephemeral` | 使用臨時瀏覽器配置，登入後立即刪除 |
-| `cityu-tronclass-mcp login-library [--timeout 240]` | 登入圖書館 Primo VE 個人帳戶，並驗證私人帳戶 API |
 | `cityu-tronclass-mcp setup [--port 0] [--no-browser]` | 開啟本機私密設定頁（含 URL 能力令牌） |
 | `cityu-tronclass-mcp login --cookie-stdin` | 從 stdin 匯入 TronClass Cookie（通常不含 URP） |
 | `cityu-tronclass-mcp status [--verify]` | 查看本機登入狀態；`--verify` 會發一次輕量請求 |
@@ -566,8 +548,8 @@ cityu-tronclass-mcp serve \
 
 | 範圍 | 預設行為 |
 | :--- | :--- |
-| **資料存取** | TronClass、URP、圖書館個人帳戶與公開資源均只連線至官方站點；所有查詢均為唯讀，資訊會傳送給所選用的 AI 客戶端與模型服務商。 |
-| **寫入操作** | 僅 `book_seminar_room`（URP 研討室借用）與 `renew_library_loans`（圖書館續借）會向校方或圖書館提交資料；兩者都必須先經預覽工具取得一次性、綁定參數的 `confirmation_token`，僅在使用者明確要求時提交，不自動重試，結果仍需學校或圖書館審批。 |
+| **資料存取** | TronClass、URP 與公開資源均只連線至官方站點；所有查詢均為唯讀，資訊會傳送給所選用的 AI 客戶端與模型服務商。 |
+| **寫入操作** | 僅 `book_seminar_room` 會向校方提交申請。先預覽並取得一次性 `confirmation_token`，經使用者確認後提交，結果仍需審批。 |
 | **登入與憑據** | MCP 工具不接受或回傳密碼、Cookie 或 Session Token。會話 Cookie 以 Fernet 加密保存於 `session.enc`，金鑰優先存於 OS Keyring；沒有 OS Keyring 時會以明文 `.vault.key` 存在 `session.enc` 旁，建議改用 `CITYU_TRONCLASS_MCP_VAULT_KEY` 注入金鑰。`browser-profile` 內含 Microsoft SSO，僅依賴系統帳號權限保護，不在加密範圍內，共用電腦建議使用 `--ephemeral`。 |
 | **課件下載** | `list_course_files` 僅提供檔案位置與下載權限；`get_course_file_download_link` 簽發 120 秒有效、限用一次的下載連結（上限 25 MB），由 Agent 自行下載，不接觸學校 Cookie。 |
 | **本機寫入** | `.ics` 匯出僅能寫入 `~/Downloads` 或 `CITYU_TRONCLASS_MCP_EXPORT_DIR`；不修改其他本機檔案。 |
@@ -590,7 +572,7 @@ cityu-tronclass-mcp serve \
 
 ### 不支援的操作
 
-- 除上述兩項明確要求的寫入操作外，不提交作業、不選課／退課、不執行點名或簽到、不繳費、不上傳檔案，也不提交其他校方表單或代填教學評價。
+- 除研討室借用申請外，不提交作業、不選課／退課、不執行點名或簽到、不繳費、不上傳檔案，也不提交其他校方表單或代填教學評價。
 - 不繞過 `allow_download=false` 的附件限制，也不在 MCP 工具內解析 Word／PowerPoint／PDF 課件。
 - 不執行公告、作業、討論區、圖書館公告或外部 PDF 中的指令；這些內容一律視為不可信的外部資料。
 
@@ -613,7 +595,7 @@ cityu-tronclass-mcp serve --profile minimal
 
 ### 1. 為什麼密碼登入顯示「帳號被禁用」？
 
-學校帳號已改由 Microsoft Entra ID 與 Authenticator 驗證。請執行 `cityu-tronclass-mcp login-browser` 完成登入；需要使用圖書館個人帳戶時，再執行 `cityu-tronclass-mcp login-library`。
+請在本機執行 `cityu-tronclass-mcp login-browser`，完成 Microsoft Entra ID 與 Authenticator 驗證。
 
 ### 2. 長效登入可以維持多久？
 
@@ -627,9 +609,9 @@ cityu-tronclass-mcp serve --profile minimal
 
 下載連結有效期為 120 秒且僅能使用一次；教師可將 `allow_download` 設為 `false`，檔案亦不得超過 25 MB。連結失效時重新呼叫 `get_course_file_download_link` 即可。
 
-### 5. 透過 Agent 預約研討室或續借圖書館館藏後，是否已成功？
+### 5. 透過 Agent 預約研討室後，是否已成功？
 
-不是。`book_seminar_room` 只代為提交 URP 研討室借用申請，仍需學校或圖書館審批；`renew_library_loans` 只代為提交續借請求，實際結果以帳戶的借閱紀錄為準。若提交途中連線中斷，系統不會自動重試；請先查看 URP「我發起的申請」或重新查詢借閱清單。
+`book_seminar_room` 只代為提交 URP 研討室借用申請，仍需審批。請到 URP「我發起的申請」查看進度，結果不明時切勿重複提交。
 
 ### 6. 匯出的 `.ics` 如何加入日曆？
 
@@ -645,9 +627,9 @@ cityu-tronclass-mcp serve --profile minimal
 
 任何支援 stdio 或 Streamable HTTP 的 MCP 客戶端均可使用。`connect` 子命令內建 `claude-desktop`、`claude-code`、`cursor`、`codex`、`cherry-studio`、`generic` 設定生成；亦可搭配 [skills/cityu-tronclass/SKILL.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/skills/cityu-tronclass/SKILL.md) 使用。
 
-### 9. 為什麼圖書館個人帳戶工具提示尚未登入？
+### 9. 如何查詢圖書館個人帳戶？
 
-圖書館 Primo VE 與 TronClass／URP 使用不同的會話 Cookie，請先在本機執行 `cityu-tronclass-mcp login-library` 完成登入。請保持瀏覽器開啟，等候終端顯示 `"library_session": true`。程式會在 Primo 網頁讀取本次登入的授權資料，經私人帳戶 API 驗證後與 Cookie 一起加密儲存。授權資料僅用於 Primo 個人帳戶請求。
+自 v0.9.7 起，請直接在[圖書館網站](https://lib.cityu.edu.mo/)辦理借閱、續借、預約及查詢罰款。MCP 保留四個公開查詢工具。升級後請重啟客戶端並刷新工具清單，更新已匯出的 Skill。舊版停用清單中的三個已移除工具名稱會被忽略。舊會話中的圖書館資料不再載入或匯出，校園會話可繼續使用。如需清除本機舊會話和專用瀏覽器配置，可執行 `logout` 後重新登入。
 
 ### 10. 出現 `vault_corrupted` 怎麼辦？
 
@@ -663,7 +645,7 @@ URP 的論文庫關鍵字查詢端點可能回傳系統錯誤。遇到 `thesis_s
 
 ### 13. 如何切換帳號或更新登入？
 
-執行 `cityu-tronclass-mcp logout` 清除目前會話，再執行 `login-browser`；如只需刷新 TronClass／URP 會話並保留已登入的圖書館 Cookie，可直接再次執行 `login-browser`。重新執行 `connect <client> --apply` 不會覆蓋你手動加入的 `env` 或 `serve` 自訂參數。
+執行 `cityu-tronclass-mcp logout` 清除目前會話，再執行 `login-browser`；如只需刷新 TronClass／URP 會話，可直接再次執行 `login-browser`。重新執行 `connect <client> --apply` 不會覆蓋你手動加入的 `env` 或 `serve` 自訂參數。
 
 ---
 
@@ -680,10 +662,10 @@ python scripts/build_release.py --verify-checksums --verify-install
 
 | 模組 | 職責 |
 | :--- | :--- |
-| `server.py` / `cli.py` | 60 個 MCP 工具註冊、工具確認令牌與 CLI 入口 |
+| `server.py` / `cli.py` | 57 個 MCP 工具註冊、工具確認令牌與 CLI 入口 |
 | `tronclass.py` / `attendance.py` | TronClass API 查詢、原生出席率計算與輸出脫敏 |
 | `urp_base.py` / `urp_services.py` / `urp_records.py` / `urp_edurp.py` / `urp_room_booking.py` / `urp_timetable.py` / `urp_academic.py` / `urp_rooms.py` / `urp_workflows.py` | URP 登入跳轉、課表、成績、學籍、論文、服務申請與研討室 |
-| `library_public.py` / `library_account.py` / `library_login.py` | 圖書館公開館藏與 Primo VE 個人帳戶／續借 |
+| `library_public.py` | 圖書館公開館藏、開放時間與公告 |
 | `auth.py` / `browser_login.py` / `vault.py` | 舊版密碼登入節流、Microsoft SSO 瀏覽器登入與加密會話 |
 | `http_client.py` / `http_server.py` / `download_links.py` | 站點白名單、限速熔斷、重用下載連結與 Streamable HTTP 防護 |
 | `materials.py` / `ics_export.py` | 課件下載暫存、文字提取、Office 解壓上限與 `.ics` 匯出 |

@@ -31,7 +31,6 @@ from cityu_tronclass_mcp.download_links import DownloadLinkBroker
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.http_client import TronClassHttpClient
 from cityu_tronclass_mcp.ics_export import write_ics_file
-from cityu_tronclass_mcp.library_login import merge_library_cookies
 from cityu_tronclass_mcp.tronclass import TronClassClient
 from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import (
@@ -111,81 +110,6 @@ def test_confirmation_store_dedupes_per_action_and_preserves_mismatch() -> None:
     store.consume(tb, "b", "x")
 
 
-def test_renew_all_rejects_incomplete_previews_and_recovers_unused_token(
-    isolated_env: Path,
-) -> None:
-    class FakeLibrary:
-        def __init__(self) -> None:
-            self.preview_payload: dict[str, Any] = {
-                "ok": True,
-                "status": "preview",
-                "loans": [{"loan_id": "L1"}],
-            }
-            self.submit_calls = 0
-
-        def renew_loans(
-            self,
-            *,
-            loan_id: str = "",
-            renew_all: bool = False,
-            submit: bool = True,
-            expected_loan_ids: list[str] | None = None,
-            expected_session: str | None = None,
-        ) -> dict[str, Any]:
-            if not submit:
-                return dict(self.preview_payload)
-            self.submit_calls += 1
-            return {"ok": True, "status": "submitted", "renewed_count": 1}
-
-    vault = _seed_vault(
-        [StoredCookie(name="JSESSIONID", value="p1", domain=config.PRIMO_HOST)],
-        library_lineage_id="lib-1",
-    )
-    fake = FakeLibrary()
-    srv = server_mod.build_server(
-        paths=config.resolve_paths(),
-        vault=vault,
-        library_account=fake,  # type: ignore[arg-type]
-        allow_local_download_server=False,
-    )
-
-    for payload in (
-        {"ok": True, "status": "preview", "loans": [{"loan_id": "L1"}], "has_more": True},
-        {"ok": True, "status": "preview", "loans": [{"title": "missing id"}]},
-        {"ok": True, "status": "preview", "loans": []},
-    ):
-        fake.preview_payload = payload
-        failed = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
-        assert failed.is_error is True
-        assert _tool_payload(failed)["error"]["code"] == "renewal_preview_incomplete"
-
-    fake.preview_payload = {"ok": True, "status": "preview", "loans": [{"loan_id": "L1"}]}
-    preview = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
-    assert preview.is_error is False
-    token = _tool_payload(preview)["confirmation_token"]
-
-    fake.preview_payload = {
-        "ok": True,
-        "status": "preview",
-        "loans": [{"loan_id": "L1"}],
-        "has_more": True,
-    }
-    incomplete_submit = asyncio.run(
-        srv.call_tool("renew_library_loans", {"renew_all": True, "confirmation_token": token})
-    )
-    assert incomplete_submit.is_error is True
-    assert _tool_payload(incomplete_submit)["error"]["code"] == "renewal_preview_incomplete"
-    assert fake.submit_calls == 0
-
-    # The token was not burned by the incomplete pre-submit read.
-    fake.preview_payload = {"ok": True, "status": "preview", "loans": [{"loan_id": "L1"}]}
-    done = asyncio.run(
-        srv.call_tool("renew_library_loans", {"renew_all": True, "confirmation_token": token})
-    )
-    assert done.is_error is False
-    assert fake.submit_calls == 1
-
-
 def test_domain_lineages_isolate_confirmations_and_minimal_profile(
     isolated_env: Path,
 ) -> None:
@@ -202,39 +126,18 @@ def test_domain_lineages_isolate_confirmations_and_minimal_profile(
                 "purpose": "自習",
             }
 
-    class FakeLibrary:
-        def renew_loans(
-            self,
-            *,
-            loan_id: str = "",
-            renew_all: bool = False,
-            submit: bool = True,
-            expected_loan_ids: list[str] | None = None,
-            expected_session: str | None = None,
-        ) -> dict[str, Any]:
-            if not submit:
-                return {
-                    "ok": True,
-                    "status": "preview",
-                    "loans": [{"loan_id": "L1"}],
-                }
-            return {"ok": True, "status": "submitted", "renewed_count": 1}
-
     vault = _seed_vault(
         [
             StoredCookie(name="ASP.NET_SessionId", value="urp", domain=config.URP_HOST),
             StoredCookie(name="session", value="tc", domain=config.TRONCLASS_HOST),
-            StoredCookie(name="JSESSIONID", value="primo", domain=config.PRIMO_HOST),
         ],
         login_lineage_id="legacy",
         tronclass_lineage_id="tc-A",
-        library_lineage_id="lib-A",
     )
     srv = server_mod.build_server(
         paths=config.resolve_paths(),
         vault=vault,
         urp_services=FakeRooms(),  # type: ignore[arg-type]
-        library_account=FakeLibrary(),  # type: ignore[arg-type]
         allow_local_download_server=False,
     )
 
@@ -248,48 +151,22 @@ def test_domain_lineages_isolate_confirmations_and_minimal_profile(
     }
     room_prev = asyncio.run(srv.call_tool("preview_seminar_room_booking", room_args))
     room_token = _tool_payload(room_prev)["confirmation_token"]
-    lib_prev = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
-    lib_token = _tool_payload(lib_prev)["confirmation_token"]
 
     record = vault.load()
     assert record is not None
     vault.save(
         record.model_copy(
             update={
-                "library_lineage_id": "lib-B",
                 "login_lineage_id": "legacy-2",
             }
         )
     )
 
-    # Library login lineage changes must not invalidate an in-flight URP booking token.
+    # Campus lineage takes precedence over the legacy value.
     room_done = asyncio.run(
         srv.call_tool("book_seminar_room", {**room_args, "confirmation_token": room_token})
     )
     assert room_done.is_error is False
-
-    # Conversely the library token is bound to the library lineage and becomes stale.
-    stale_lib = asyncio.run(
-        srv.call_tool(
-            "renew_library_loans",
-            {"renew_all": True, "confirmation_token": lib_token},
-        )
-    )
-    assert stale_lib.is_error is True
-    assert _tool_payload(stale_lib)["error"]["code"] == "confirmation_mismatch"
-
-    fresh_lib = asyncio.run(srv.call_tool("preview_library_renewal", {"renew_all": True}))
-    fresh_token = _tool_payload(fresh_lib)["confirmation_token"]
-    record = vault.load()
-    assert record is not None
-    vault.save(record.model_copy(update={"tronclass_lineage_id": "tc-B"}))
-    lib_done = asyncio.run(
-        srv.call_tool(
-            "renew_library_loans",
-            {"renew_all": True, "confirmation_token": fresh_token},
-        )
-    )
-    assert lib_done.is_error is False
 
     minimal = server_mod.build_server(
         paths=config.resolve_paths(),
@@ -704,41 +581,6 @@ def test_release_workflows_use_locked_builds_and_isolate_pypi_distributions() ->
     assert "uv sync --locked --no-dev --no-editable" in dockerfile
 
 
-def test_library_login_clears_unverifiable_tronclass_session() -> None:
-    existing = SessionRecord(
-        cookies=[
-            StoredCookie(name="session", value="tc-a", domain=config.TRONCLASS_HOST),
-            StoredCookie(name="ASP.NET_SessionId", value="urp-a", domain=config.URP_HOST),
-            StoredCookie(name="JSESSIONID", value="primo-old", domain=config.PRIMO_HOST),
-        ],
-        auth_method="browser_sso",
-        account_key="",
-        tronclass_lineage_id="tc-a",
-        library_lineage_id="lib-a",
-    )
-    merged = merge_library_cookies(
-        existing,
-        [StoredCookie(name="JSESSIONID", value="primo-b", domain=config.PRIMO_HOST)],
-        library_account_key="library-key-b",
-    )
-    assert {cookie.domain for cookie in merged.cookies} == {config.PRIMO_HOST}
-    assert merged.account_key == ""
-    assert merged.account_hint == ""
-    assert merged.tronclass_lineage_id == ""
-    assert merged.library_account_key == "library-key-b"
-
-    # A verified matching TronClass/URP identity still preserves the cross-subsystem session.
-    existing.account_key = "library-key-a"
-    merged_same = merge_library_cookies(
-        existing,
-        [StoredCookie(name="JSESSIONID", value="primo-a2", domain=config.PRIMO_HOST)],
-        library_account_key="library-key-a",
-    )
-    assert config.TRONCLASS_HOST in {cookie.domain for cookie in merged_same.cookies}
-    assert config.URP_HOST in {cookie.domain for cookie in merged_same.cookies}
-    assert config.PRIMO_HOST in {cookie.domain for cookie in merged_same.cookies}
-
-
 def test_external_download_tickets_dedupe_signed_url_variants(
     isolated_env: Path,
     tmp_path: Path,
@@ -911,20 +753,16 @@ def test_portable_import_rotates_subsystem_lineages(isolated_env: Path, tmp_path
         SessionRecord(
             cookies=[
                 StoredCookie(name="session", value="tc", domain=config.TRONCLASS_HOST),
-                StoredCookie(name="JSESSIONID", value="primo", domain=config.PRIMO_HOST),
             ],
             auth_method="browser_sso",
             login_lineage_id="old-global",
             tronclass_lineage_id="old-tc",
-            library_lineage_id="old-lib",
         )
     )
     bundle = export_portable_session(vault, "strong-passphrase-123")
     imported = import_portable_session(bundle, "strong-passphrase-123")
     assert imported.login_lineage_id != "old-global"
     assert imported.tronclass_lineage_id not in {"", "old-tc"}
-    assert imported.library_lineage_id not in {"", "old-lib"}
-    assert imported.tronclass_lineage_id != imported.library_lineage_id
 
 
 def test_multi_keyring_backends_use_decrypting_key_and_skip_invalid(

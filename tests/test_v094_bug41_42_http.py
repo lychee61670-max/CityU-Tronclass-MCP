@@ -24,54 +24,6 @@ def _vault_with(record: SessionRecord) -> SessionVault:
     return vault
 
 
-def test_bug41_same_library_lineage_keeps_concurrent_primo_rotation(
-    isolated_env: Any,
-) -> None:
-    old_record = SessionRecord(
-        cookies=[StoredCookie(name="JSESSIONID", value="primo-OLD", domain=config.PRIMO_HOST)],
-        auth_method="browser_sso",
-        saved_at="2026-12-19T00:00:00+00:00",
-        login_lineage_id="login-A",
-        library_lineage_id="lib-A",
-    )
-    vault = _vault_with(old_record)
-    latest = old_record.model_copy(
-        update={
-            "saved_at": "2026-12-19T00:05:00+00:00",
-            "auth_method": "cookie_import",
-            "login_lineage_id": "login-B",
-        }
-    )
-    vault.save(latest)
-
-    rotated = old_record.model_copy(
-        update={"cookies": [StoredCookie(name="JSESSIONID", value="primo-ROTATED", domain=config.PRIMO_HOST)]}
-    )
-    persist_cookie_jar_updates(vault, old_record, build_valid_cookies(rotated).jar)
-
-    current = vault.load()
-    assert current is not None
-    assert [c.value for c in current.cookies] == ["primo-ROTATED"]
-    assert current.saved_at == latest.saved_at
-    assert current.auth_method == latest.auth_method
-
-    # A stale request from the same lineage still cannot roll back a newer rotation.
-    vault.save(
-        latest.model_copy(
-            update={
-                "cookies": [StoredCookie(name="JSESSIONID", value="primo-ROTATED", domain=config.PRIMO_HOST)]
-            }
-        )
-    )
-    stale = old_record.model_copy(
-        update={"cookies": [StoredCookie(name="JSESSIONID", value="primo-STALE", domain=config.PRIMO_HOST)]}
-    )
-    persist_cookie_jar_updates(vault, old_record, build_valid_cookies(stale).jar)
-    current_after_stale = vault.load()
-    assert current_after_stale is not None
-    assert [c.value for c in current_after_stale.cookies] == ["primo-ROTATED"]
-
-
 def test_bug41_same_tronclass_lineage_keeps_rotation_across_metadata_change(
     isolated_env: Any,
 ) -> None:
@@ -155,23 +107,23 @@ def test_bug41_mismatched_lineage_is_still_rejected_even_with_same_metadata(
     isolated_env: Any,
 ) -> None:
     old_record = SessionRecord(
-        cookies=[StoredCookie(name="JSESSIONID", value="primo-OLD", domain=config.PRIMO_HOST)],
+        cookies=[StoredCookie(name="JSESSIONID", value="campus-OLD", domain=config.TRONCLASS_HOST)],
         auth_method="browser_sso",
         saved_at="2026-12-19T00:00:00+00:00",
         login_lineage_id="login-A",
-        library_lineage_id="lib-A",
+        tronclass_lineage_id="lib-A",
     )
     vault = _vault_with(old_record)
-    vault.save(old_record.model_copy(update={"library_lineage_id": "lib-B"}))
+    vault.save(old_record.model_copy(update={"tronclass_lineage_id": "lib-B"}))
     rotated = old_record.model_copy(
-        update={"cookies": [StoredCookie(name="JSESSIONID", value="primo-ROTATED", domain=config.PRIMO_HOST)]}
+        update={"cookies": [StoredCookie(name="JSESSIONID", value="campus-ROTATED", domain=config.TRONCLASS_HOST)]}
     )
 
     persist_cookie_jar_updates(vault, old_record, build_valid_cookies(rotated).jar)
 
     current = vault.load()
     assert current is not None
-    assert [c.value for c in current.cookies] == ["primo-OLD"]
+    assert [c.value for c in current.cookies] == ["campus-OLD"]
 
 
 @pytest.mark.parametrize(

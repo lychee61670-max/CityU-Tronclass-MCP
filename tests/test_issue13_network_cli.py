@@ -30,9 +30,7 @@ from cityu_tronclass_mcp.download_links import (
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.http_client import (
     TronClassHttpClient,
-    build_valid_cookies,
     ensure_allowed_url,
-    persist_cookie_jar_updates,
     stream_download_verified,
 )
 from cityu_tronclass_mcp.tronclass import TronClassClient
@@ -294,61 +292,6 @@ def test_p1_06_stream_download_rejects_login_redirect_html_and_bad_pdf(tmp_path:
     assert magic_err.value.code == "download_failed"
     assert not list(tmp_path.glob("*.part"))
     assert not (tmp_path / "not-pdf.pdf").exists()
-
-
-def test_p1_08_cookie_merge_uses_domain_specific_lineage(isolated_env: Path) -> None:
-    vault = SessionVault(config.resolve_paths())
-    old_record = SessionRecord(
-        cookies=[
-            StoredCookie(name="session", value="tc-old", domain=config.TRONCLASS_HOST),
-            StoredCookie(name="JSESSIONID", value="primo-old", domain=config.PRIMO_HOST),
-        ],
-        auth_method="browser_sso",
-        saved_at="2026-12-19T00:00:00+00:00",
-        login_lineage_id="legacy-1",
-        tronclass_lineage_id="tc-A",
-        library_lineage_id="lib-A",
-    )
-    vault.save(old_record)
-    latest = old_record.model_copy(
-        update={
-            "login_lineage_id": "legacy-2",
-            "library_lineage_id": "lib-B",
-        }
-    )
-    vault.save(latest)
-
-    # A TronClass/URP cookie writeback is unaffected by a library-only lineage change.
-    updated_tc = old_record.model_copy(
-        update={
-            "cookies": [
-                StoredCookie(name="session", value="tc-new", domain=config.TRONCLASS_HOST),
-                StoredCookie(name="JSESSIONID", value="primo-old", domain=config.PRIMO_HOST),
-            ]
-        }
-    )
-    persist_cookie_jar_updates(vault, old_record, build_valid_cookies(updated_tc).jar)
-    current = vault.load()
-    assert current is not None
-    by_domain = {c.domain: c.value for c in current.cookies}
-    assert by_domain[config.TRONCLASS_HOST] == "tc-new"
-    assert by_domain[config.PRIMO_HOST] == "primo-old"
-
-    # Conversely, a Primo cookie writeback from the old library lineage is rejected.
-    updated_primo = old_record.model_copy(
-        update={
-            "cookies": [
-                StoredCookie(name="session", value="tc-old", domain=config.TRONCLASS_HOST),
-                StoredCookie(name="JSESSIONID", value="primo-new", domain=config.PRIMO_HOST),
-            ]
-        }
-    )
-    persist_cookie_jar_updates(vault, old_record, build_valid_cookies(updated_primo).jar)
-    current_after_primo = vault.load()
-    assert current_after_primo is not None
-    by_domain_after = {c.domain: c.value for c in current_after_primo.cookies}
-    assert by_domain_after[config.PRIMO_HOST] == "primo-old"
-    assert by_domain_after[config.TRONCLASS_HOST] == "tc-new"
 
 
 def test_p1_10_p1_11_http_authority_validation_and_reverse_proxy(isolated_env: Path) -> None:
@@ -643,7 +586,8 @@ def test_p2_07_asgi_cancel_cleans_part_broker_close_and_failure_limits(
     residual.parent.mkdir(parents=True, exist_ok=True)
     residual.write_bytes(b"leftover")
     broker.close()
-    assert not residual.exists()
+    assert residual.exists()
+    residual.unlink()
 
     clock = [0.0]
     vault2 = SessionVault(config.resolve_paths())
@@ -898,6 +842,7 @@ def test_p3_02_local_download_head_405_and_global_request_limiter(
         head_request = urllib.request.Request(url, method="HEAD")
         with pytest.raises(urllib.error.HTTPError) as head_err:
             opener.open(head_request, timeout=5.0)
+        head_err.value.close()
         assert head_err.value.code == 405
         assert head_err.value.headers.get("Allow") == "GET"
 
@@ -906,7 +851,8 @@ def test_p3_02_local_download_head_405_and_global_request_limiter(
         dropped = False
         try:
             opener.open(second_head, timeout=5.0)
-        except urllib.error.HTTPError:
+        except urllib.error.HTTPError as exc:
+            exc.close()
             dropped = False
         except (urllib.error.URLError, OSError):
             dropped = True

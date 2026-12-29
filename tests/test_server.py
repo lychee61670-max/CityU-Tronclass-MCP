@@ -35,9 +35,6 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "get_library_hours",
         "list_library_announcements",
         "read_library_announcement",
-        "get_library_account",
-        "preview_library_renewal",
-        "renew_library_loans",
         "list_registry_notices",
         "get_registry_notice_detail",
         "list_registry_forms",
@@ -90,7 +87,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "export_timetable_to_ics",
     }
     assert expected == set(by_name.keys())
-    assert len(by_name) == 60
+    assert len(by_name) == 57
 
     for export_tool in ("export_my_timetable_to_ics", "export_todos_to_ics", "export_timetable_to_ics"):
         ann = by_name[export_tool].annotations
@@ -98,7 +95,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         assert ann.destructive_hint is True
         assert ann.read_only_hint is False
 
-    for destructive_tool in ("book_seminar_room", "renew_library_loans"):
+    for destructive_tool in ("book_seminar_room",):
         ann = by_name[destructive_tool].annotations
         assert ann is not None
         assert ann.read_only_hint is False
@@ -107,7 +104,6 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "get_course_attendance",
         "get_seminar_room_availability",
         "get_course_learning_analytics",
-        "get_library_account",
         "list_discussion_topics",
         "get_thesis_detail",
     ):
@@ -124,7 +120,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
     assert res_payload["ok"] is False
     assert res_payload["error"]["code"] == "not_authenticated"
 
-    # get_capabilities must list all 60 tools cleanly and must not leak local filesystem paths
+    # get_capabilities must list all 57 tools cleanly and must not leak local filesystem paths
     cap = asyncio.run(server.call_tool("get_capabilities", {}))
     assert cap.is_error is False
     cap_data = _tool_payload(cap)

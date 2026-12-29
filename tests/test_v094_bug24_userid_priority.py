@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 import pytest
 
-from cityu_tronclass_mcp import browser_login, config, library_login
+from cityu_tronclass_mcp import browser_login, config
 from cityu_tronclass_mcp.auth import (
     _ACCOUNT_ID_KEYS,
     KeycloakCasAuth,
@@ -17,9 +17,7 @@ from cityu_tronclass_mcp.browser_login import (
     _account_identifier_from_user_payload,
     _verify_and_find_timetable_url,
 )
-from cityu_tronclass_mcp.library_login import _extract_primo_reader_id
 from cityu_tronclass_mcp.vault import (
-    SessionRecord,
     StoredCookie,
     account_key_from_identifier,
     mask_account,
@@ -62,7 +60,6 @@ def test_bug24_auth_account_id_keys_place_userid_after_explicit_identifiers() ->
 def test_bug24_student_identifiers_outrank_userid_in_both_chains(payload: object) -> None:
     assert _extract_account_identifier(payload) == _STUDENT_ID
     assert _account_identifier_from_user_payload(payload) == _STUDENT_ID
-    assert _extract_primo_reader_id(payload) == _STUDENT_ID
 
 
 @pytest.mark.parametrize(
@@ -196,53 +193,3 @@ def test_bug24_browser_verify_uses_student_number_for_permissions_url(
     assert account_key == account_key_from_identifier(_STUDENT_ID)
     assert f"/api/users/{_STUDENT_ID}/permissions" in requested_paths
     assert f"/api/users/{_USER_ID_TEXT}/permissions" not in requested_paths
-
-
-def test_bug24_same_student_relogin_preserves_library_cookies() -> None:
-    student_key = account_key_from_identifier(_STUDENT_ID)
-    existing = SessionRecord(
-        cookies=[
-            StoredCookie(name="session", value="old-tc", domain=config.TRONCLASS_HOST),
-            StoredCookie(name="JSESSIONID", value="primo-library", domain=config.PRIMO_HOST),
-        ],
-        auth_method="browser_sso",
-        account_key=student_key,
-        library_account_key=student_key,
-    )
-    incoming = SessionRecord(
-        cookies=[StoredCookie(name="session", value="new-tc", domain=config.TRONCLASS_HOST)],
-        auth_method="browser_sso",
-        account_key=account_key_from_identifier(
-            _extract_account_identifier(
-                {"user_id": _INTERNAL_USER_ID, "student_no": _STUDENT_ID}
-            )
-        ),
-    )
-    merged = library_login._merge_preserving_existing_library(existing, incoming)
-    assert {(cookie.name, cookie.domain) for cookie in merged.cookies} == {
-        ("session", config.TRONCLASS_HOST),
-        ("JSESSIONID", config.PRIMO_HOST),
-    }
-    assert merged.library_account_key == student_key
-
-
-def test_bug24_different_student_relogin_still_clears_library_cookies() -> None:
-    existing = SessionRecord(
-        cookies=[
-            StoredCookie(name="session", value="old-tc", domain=config.TRONCLASS_HOST),
-            StoredCookie(name="JSESSIONID", value="primo-library", domain=config.PRIMO_HOST),
-        ],
-        auth_method="browser_sso",
-        account_key=account_key_from_identifier(_STUDENT_ID),
-        library_account_key=account_key_from_identifier(_STUDENT_ID),
-    )
-    incoming = SessionRecord(
-        cookies=[StoredCookie(name="session", value="new-tc", domain=config.TRONCLASS_HOST)],
-        auth_method="browser_sso",
-        account_key=account_key_from_identifier("B22099999"),
-    )
-    merged = library_login._merge_preserving_existing_library(existing, incoming)
-    assert {(cookie.name, cookie.domain) for cookie in merged.cookies} == {
-        ("session", config.TRONCLASS_HOST),
-    }
-    assert merged.library_account_key == ""
