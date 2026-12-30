@@ -203,10 +203,15 @@ def test_v01_success_envelopes_do_not_raise_booking_failed(
     mock.workflow_post_json = payload
     client, counts = _client_with_counter(mock)
 
-    result = _book(client)
-
-    assert result["status"] == "submitted"
-    assert result["submitted"] is True
+    if expected_my_calls == 2:  # Neutral error fields alone carry no success signal.
+        with pytest.raises(AppError) as unknown:
+            _book(client)
+        assert unknown.value.code == "booking_result_unknown"
+        assert "較高申請編號" in unknown.value.message
+    else:
+        result = _book(client)
+        assert result["status"] == "submitted"
+        assert result["submitted"] is True
     assert counts["my"] == expected_my_calls
     assert counts["post"] == 1
     assert "9001" in {app_no for app_no, _ in mock.my_applications}
@@ -233,9 +238,10 @@ def test_v01_neutral_only_envelopes_recheck_workflow_my(
     mock.workflow_post_json = payload
     client, counts = _client_with_counter(mock)
 
-    result = _book(client)
-
-    assert result["submitted"] is True
+    with pytest.raises(AppError) as unknown:
+        _book(client)
+    assert unknown.value.code == "booking_result_unknown"
+    assert "較高申請編號" in unknown.value.message
     assert counts["my"] == 2
     assert counts["post"] == 1
 

@@ -1000,6 +1000,7 @@ class UrpTimetableClient(UrpBaseClient):
             "semester_label": sem_label,
             "scope": effective_scope,
             "selected_week_number": target_week if target_week > 0 else None,
+            "week_start_date": selected_weeks[0].start_date if target_week > 0 else None,
             "date_range": {
                 "start_date": range_start.isoformat() if range_start else None,
                 "end_date": range_end.isoformat() if range_end else None,

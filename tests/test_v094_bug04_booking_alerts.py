@@ -147,7 +147,7 @@ def _track_error_scans(
         ),
     ],
 )
-def test_bug04_confirmed_booking_succeeds_without_html_error_scan(
+def test_bug04_list_change_keeps_ambiguous_html_unknown_without_error_scan(
     html: str,
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -160,10 +160,10 @@ def test_bug04_confirmed_booking_succeeds_without_html_error_scan(
     client, events = _client_with_events(mock)
     _track_error_scans(monkeypatch, events)
 
-    result = _book(client)
-
-    assert result["status"] == "submitted"
-    assert result["submitted"] is True
+    with pytest.raises(AppError) as unknown:
+        _book(client)
+    assert unknown.value.code == "booking_result_unknown"
+    assert "較高申請編號" in unknown.value.message
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
     assert "9001" in {app_no for app_no, _ in mock.my_applications}
     assert events == ["my_before_submit", "post", "my_after_submit"]

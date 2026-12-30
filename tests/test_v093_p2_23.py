@@ -58,7 +58,7 @@ class _RawPermissionsTc:
 def _evaluation_client(
     *,
     seme_status: int,
-    history_status: int,
+    expired_status: int,
     breaker: CircuitBreaker,
 ) -> UrpServicesClient:
     eval_url = f"https://{config.URP_HOST}/Edurp.web/outerLoginForStudent?other=BOOT_TOK"
@@ -103,8 +103,13 @@ def _evaluation_client(
                     }
                 ],
             )
+        if path == "/survey-management-api/api/system-setting":
+            assert request.url.params["keys"] == "Survey.IsShowExpiredSurvey"
+            return httpx.Response(200, json={"surveyIsShowExpiredSurvey": "true"})
         if path == "/survey-service-api/api/v1/plans/me":
-            if history_status == 200:
+            pytest.fail("Unexpected general survey-history request")
+        if path == "/survey-service-api/api/v1/plans/me/expired":
+            if expired_status == 200:
                 return httpx.Response(
                     200,
                     json=[
@@ -116,7 +121,7 @@ def _evaluation_client(
                         }
                     ],
                 )
-            return httpx.Response(history_status, json={"error": "forbidden"})
+            return httpx.Response(expired_status, json={"error": "forbidden"})
         return httpx.Response(404)
 
     return UrpServicesClient(
@@ -132,7 +137,7 @@ def test_p2_23_optional_semester_type_403_keeps_pending_and_skips_breaker(
     isolated_env: Any,
 ) -> None:
     breaker = CircuitBreaker(name="p2-23-seme", threshold=1)
-    client = _evaluation_client(seme_status=403, history_status=200, breaker=breaker)
+    client = _evaluation_client(seme_status=403, expired_status=200, breaker=breaker)
 
     result = client.get_teaching_evaluations()
 
@@ -141,19 +146,21 @@ def test_p2_23_optional_semester_type_403_keeps_pending_and_skips_breaker(
     assert result["pending"][0]["plan_id"] == "PLAN1"
     assert result["semester_type"] == ""
     assert result["semester_type_available"] is False
-    assert result["history_available"] is True
-    assert result["completed_count"] == 1
+    assert result["expired_available"] is True
+    assert result["expired_count"] == 1
+    assert result["history_available"] is False
+    assert result["completed_count"] == 0
     assert result["available"] is False
     snapshot = breaker.snapshot()
     assert snapshot["state"] == "closed"
     assert snapshot["consecutive_failures"] == 0
 
 
-def test_p2_23_optional_history_403_keeps_pending_and_skips_breaker(
+def test_p2_23_optional_expired_403_keeps_pending_and_skips_breaker(
     isolated_env: Any,
 ) -> None:
-    breaker = CircuitBreaker(name="p2-23-history", threshold=1)
-    client = _evaluation_client(seme_status=200, history_status=403, breaker=breaker)
+    breaker = CircuitBreaker(name="p2-23-expired", threshold=1)
+    client = _evaluation_client(seme_status=200, expired_status=403, breaker=breaker)
 
     result = client.get_teaching_evaluations()
 
@@ -165,6 +172,8 @@ def test_p2_23_optional_history_403_keeps_pending_and_skips_breaker(
     assert result["history_available"] is False
     assert result["completed_count"] == 0
     assert result["completed"] == []
+    assert result["expired_available"] is False
+    assert result["expired_issue"] == "http_403"
     assert result["available"] is False
     snapshot = breaker.snapshot()
     assert snapshot["state"] == "closed"

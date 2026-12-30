@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -85,26 +86,37 @@ def _form_campus_key(form_name: str) -> str:
     return ""
 
 
-def _has_new_confirmed_application(
+def _has_higher_application_number(
     before: dict[str, str] | None,
     after: dict[str, str] | None,
 ) -> bool:
+    """A higher visible number is only a reason to check for concurrent changes.
+
+    The list has no binding between the submitted room/time and a row. Even a
+    higher number on the same campus can belong to another, cancelled request.
+    """
     if before is None or after is None:
         return False
-    numeric_before = [
-        int(number)
-        for number in before.values()
-        if _is_ascii_digits(str(number).strip())
-    ]
-    max_before = max(numeric_before) if numeric_before else None
-    for row_key in set(after) - set(before):
-        number = str(after.get(row_key) or "").strip()
-        if not _is_ascii_digits(number):
-            continue
-        if max_before is not None and int(number) <= max_before:
-            continue
-        return True
-    return False
+
+    def order(value: str) -> tuple[int, str]:
+        digits = str(value or "").strip().lstrip("0")
+        return (len(digits), digits) if _is_ascii_digits(digits) else (0, "")
+
+    previous = max(map(order, before.values()), default=(0, ""))
+    return any(order(after[key]) > previous for key in after.keys() - before.keys())
+
+
+def _unknown_booking_receipt(message: str, *, list_changed: bool = False) -> AppError:
+    if list_changed:
+        message += "本人列表出現較高申請編號，無法判定是否為本次預約。"
+    return AppError(
+        "booking_result_unknown",
+        message,
+        hint=(
+            "切勿自動重試；請先呼叫 list_my_service_applications 或到 URP「我發起的申請」"
+            "核對校區、房間、借用日期、起訖時間與申請狀態。"
+        ),
+    )
 
 
 _BOOKING_TRUE_STRINGS = frozenset(
@@ -383,6 +395,63 @@ def _booking_error_field_has_real_error(value: Any) -> bool:
     return bool(value)
 
 
+_NEGATIVE_RECEIPT_TEXT = re.compile(
+    r"(?:^|已[經经]?被?(?:自[動动])?|申[請请]|[預预][約约]|[:：])\s*取消|"
+    r"撤[銷销回]|退[件回]|[駁驳]回|拒[絕绝]|失[敗败]|[未不]通[過过]|"
+    r"(?:未(?:能|成功)?|[無无]法)(?:成功|提交|送出|遞交|递交|建立|受理)|"
+    r"\b(?:cancelled|canceled|rejected|denied|failed|failure|returned|withdrawn|"
+    r"not\s+(?:yet\s+)?(?:submitted|accepted|successful)|unsuccessful)\b",
+    re.IGNORECASE,
+)
+_NEGATIVE_RECEIPT_FLAGS = {
+    "cancelled", "canceled", "failed", "rejected", "denied", "returned", "withdrawn",
+}
+
+
+def _booking_receipt_has_conflict(payload: dict[str, Any]) -> bool:
+    """Veto positive envelopes with contrary business status, including nested results."""
+    pending: list[tuple[str, Any]] = [("", payload)]
+    while pending:
+        field, value = pending.pop()
+        if isinstance(value, str):
+            # Inspect outcome text, not echoed form labels or cancellation policies.
+            if (
+                field in BOOKING_ERROR_TEXT_KEYS
+                or field in {"data", "detail", "description", "reason", "text"}
+                or field.endswith(("status", "state", "result", "message"))
+            ) and _NEGATIVE_RECEIPT_TEXT.search(value.replace("_", " ")):
+                return True
+            continue
+        if isinstance(value, list):
+            pending.extend((field, item) for item in value)
+            continue
+        if not isinstance(value, dict):
+            continue
+        for raw_key, item in value.items():
+            key = normalize_booking_key(raw_key)
+            if key in BOOKING_EXPLICIT_ERROR_KEYS and _booking_error_field_has_real_error(item):
+                return True
+            if key in _BOOKING_FLAG_KEYS and _booking_response_flag(key, item)[0] is False:
+                return True
+            if key in {"submitted", "issubmitted"} and _booking_flag(item) is not True:
+                return True
+            if key in _BOOKING_CODE_KINDS and _booking_code_result(_BOOKING_CODE_KINDS[key], item)[0] is False:
+                return True
+            if key.removeprefix("is") in _NEGATIVE_RECEIPT_FLAGS and _booking_flag(item) is True:
+                return True
+            if isinstance(item, (dict, list, str)):
+                pending.append((key, item))
+    return False
+
+
+def _unique_receipt_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Do not let a repeated JSON key silently replace a contrary status."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate field in booking receipt")
+    return result
+
+
 def _extract_booking_error_text(
     response_text: str,
     fields: list[dict[str, Any]] | None,
@@ -510,6 +579,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
         *,
         campus_key: str = "",
     ) -> dict[str, str] | None:
+        """Capture list changes for diagnostics only, never for proof of submission."""
         snapshot: dict[str, str] = {}
         for item in applications:
             if not isinstance(item, dict):
@@ -710,6 +780,8 @@ class UrpRoomBookingMixin(UrpBaseClient):
         expected_session: str | None = None,
     ) -> dict[str, Any]:
         """Submit a seminar room booking through URP `服務申請` (explicit user request only)."""
+        if not isinstance(submit, bool):
+            raise AppError("invalid_submit", "submit 必須為布林值，預覽請使用 False。")
         if expected_session is None:
             expected_session = session_identity_digest(self._load_record(), URP_HOST, TRONCLASS_HOST)
         if not submit:
@@ -1035,7 +1107,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
             form_info.get("title"),
         )
         if 300 <= status < 400:
-            # Without a destination the application list is still authoritative.
+            # A redirect is not a receipt. Do not follow it or replay the POST.
             location = post_resp.headers.get("location", "").strip()
             try:
                 next_url = urljoin(WORKFLOW_NEW_URL, location)
@@ -1067,30 +1139,20 @@ class UrpRoomBookingMixin(UrpBaseClient):
             after_apps = self._fetch_application_snapshot(
                 campus_key=campus_info.key, expected_session=expected_session
             )
-            if not _has_new_confirmed_application(before_apps, after_apps):
-                raise AppError(
-                    "booking_result_unknown",
-                    f"URP 回傳未預期的重導向（HTTP {status}），無法確認預約申請是否已建立。",
-                    hint=(
-                        "切勿自動重試；請先呼叫 list_my_service_applications "
-                        "或到 URP「我發起的申請」檢查是否已產生新單號。"
-                    ),
-                )
+            raise _unknown_booking_receipt(
+                f"URP 回傳未預期的重導向（HTTP {status}），無法確認預約申請是否已建立。",
+                list_changed=_has_higher_application_number(before_apps, after_apps),
+            )
         elif 500 <= status < 600:
             # A server error can follow a committed write. Even an unchanged
             # list cannot rule out a delayed update, so never retry the POST.
             after_apps = self._fetch_application_snapshot(
                 campus_key=campus_info.key, expected_session=expected_session
             )
-            if not _has_new_confirmed_application(before_apps, after_apps):
-                raise AppError(
-                    "booking_result_unknown",
-                    f"URP 提交時發生伺服器錯誤（HTTP {status}），無法確認預約申請是否已建立。",
-                    hint=(
-                        "切勿自動重試；請先呼叫 list_my_service_applications "
-                        "或到 URP「我發起的申請」檢查是否已產生新單號。"
-                    ),
-                )
+            raise _unknown_booking_receipt(
+                f"URP 提交時發生伺服器錯誤（HTTP {status}），無法確認預約申請是否已建立。",
+                list_changed=_has_higher_application_number(before_apps, after_apps),
+            )
         elif not (200 <= status < 300):
             if status in (401, 403):
                 raise AppError(
@@ -1124,7 +1186,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
             scalar_numeric_ambiguous = False
             if body_text:
                 try:
-                    parsed_body = json.loads(body_text)
+                    parsed_body = json.loads(body_text, object_pairs_hook=_unique_receipt_keys)
                     json_valid = True
                 except ValueError:
                     parsed_body = None
@@ -1184,12 +1246,14 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     and not has_ambiguous_flag
                     and not code_ambiguous
                 )
+                if explicit_success and _booking_receipt_has_conflict(parsed_body):
+                    raise _unknown_booking_receipt("URP 回執狀態互相矛盾，無法確認預約申請是否已建立。")
                 ambiguous_response = has_ambiguous_flag or code_ambiguous
             elif json_valid and not isinstance(parsed_body, dict):
                 if _booking_is_numeric_scalar(parsed_body):
                     # Bare numeric scalars have contradictory conventions
                     # (0 can mean success in some APIs and failure in others);
-                    # never treat them as confirmed without /workflow/my.
+                    # the list cannot resolve that ambiguity.
                     ambiguous_response = True
                     scalar_numeric_ambiguous = True
                 else:
@@ -1207,11 +1271,8 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     expected_session=expected_session,
                     campus_key=campus_info.key,
                 )
-                confirmed_via_list = _has_new_confirmed_application(
-                    before_apps,
-                    after_apps,
-                )
-                if not confirmed_via_list:
+                list_changed = _has_higher_application_number(before_apps, after_apps)
+                if not list_changed:
                     if "<" in body_text:
                         visible_html = strip_hidden_html(body_text)
                         visible_lower = visible_html.lower()
@@ -1224,11 +1285,8 @@ class UrpRoomBookingMixin(UrpBaseClient):
                                 "URP 回傳登入頁面，未能確認預約申請已提交。",
                                 hint="請先執行 `cityu-tronclass-mcp login-browser` 重新登入，並檢查 URP「我發起的申請」。",
                             )
-                    # Only inspect HTML error nodes/alert() after `/workflow/my`
-                    # failed to confirm a new application. Dormant JS callbacks
-                    # (e.g. a cancel button's alert()) and policy/rule banners
-                    # (`.alert-danger`) on a successful HTTP 200 page must not
-                    # turn a confirmed booking into a reported failure.
+                    # If a higher number appeared, broad policy text or a dormant
+                    # JS alert must not imply a definite failure and invite retries.
                     snapshots_available = (
                         before_apps is not None and after_apps is not None
                     )
@@ -1269,11 +1327,10 @@ class UrpRoomBookingMixin(UrpBaseClient):
                                 "URP 拒絕研討室預約申請" + f"：{json_err}",
                                 hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
                             )
-                    raise AppError(
-                        "booking_result_unknown",
-                        "URP 回傳未識別的 HTTP 200 內容，無法正向確認預約申請是否已建立。",
-                        hint="切勿自動重試；請先呼叫 list_my_service_applications 或到 URP「我發起的申請」檢查是否已產生新單號。",
-                    )
+                raise _unknown_booking_receipt(
+                    f"URP 回傳未識別的 HTTP {status} 內容，無法正向確認預約申請是否已建立。",
+                    list_changed=list_changed,
+                )
 
         return {
             "ok": True,

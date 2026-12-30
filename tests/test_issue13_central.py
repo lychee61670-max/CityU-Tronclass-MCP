@@ -239,7 +239,10 @@ def test_room_booking_consume_timing_snapshot_filtering_and_lock(
         rpm=6000,
         transport=httpx.MockTransport(mock2.handler),
     )
-    assert client2.book_seminar_room(**args)["status"] == "submitted"
+    with pytest.raises(AppError) as unmatched:
+        client2.book_seminar_room(**args)
+    assert unmatched.value.code == "booking_result_unknown"
+    assert "較高申請編號" in unmatched.value.message
 
     # An unrelated new application after POST is not evidence of a successful booking.
     mock3 = RoomMockServer()
@@ -312,18 +315,18 @@ def test_room_booking_consume_timing_snapshot_filtering_and_lock(
         **(snapshot or {}),
         "/urp/ican/workflow/9002/history-task": "9002",
     }
-    assert room_booking_mod._has_new_confirmed_application(snapshot, after) is True
+    assert room_booking_mod._has_higher_application_number(snapshot, after) is True
     lower_after = {
         **(snapshot or {}),
         "/urp/ican/workflow/7999/history-task": "7999",
     }
-    assert room_booking_mod._has_new_confirmed_application(snapshot, lower_after) is False
+    assert room_booking_mod._has_higher_application_number(snapshot, lower_after) is False
     nonnumeric_after = {
         **(snapshot or {}),
         "/urp/ican/workflow/WF9999/history-task": "",
     }
     assert (
-        room_booking_mod._has_new_confirmed_application(snapshot, nonnumeric_after)
+        room_booking_mod._has_higher_application_number(snapshot, nonnumeric_after)
         is False
     )
 

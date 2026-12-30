@@ -120,7 +120,7 @@ flowchart TD
 
 研討室借用採「先預覽、再提交」流程。
 
-1. 呼叫 `preview_seminar_room_booking`。預覽只做唯讀查詢與驗證，回傳即將提交的內容與一枚 `confirmation_token`。
+1. 呼叫 `preview_seminar_room_booking`。預覽會送出時刻表查詢並載入申請表，不提交借用申請。核對相符後回傳預覽內容與一枚 `confirmation_token`。
 2. 將預覽內容顯示給使用者確認。
 3. 以**完全相同的參數**加上 `confirmation_token` 呼叫 `book_seminar_room`。令牌有效 5 分鐘、綁定動作與參數指紋、只能使用一次，並在送出網路請求前消耗。
 
@@ -366,7 +366,7 @@ cityu-tronclass-mcp serve \
 
 ### URP 教務與校園應用（21 個）
 
-> 此組工具需要 URP 登入；除 `book_seminar_room` 為寫入操作外，其餘均為唯讀；預約前必須先呼叫 `preview_seminar_room_booking` 並取得一次性確認令牌。
+> 此組工具需要 URP 登入。查詢可能觸發登入、表單回發及存取紀錄。只有 `book_seminar_room` 會提交借用申請，預約前必須先呼叫 `preview_seminar_room_booking` 並取得一次性確認令牌。
 
 | 工具 | 功能 |
 | :--- | :--- |
@@ -430,6 +430,7 @@ cityu-tronclass-mcp serve \
 
 ### 核對候選與校園消息
 
+- `match_courses` 依校方週起始日與七個可讀日期判斷覆蓋。課程頁碼、筆數或身分有矛盾時不確認班次。遇到不完整日期、節次缺頁或考勤缺口時標示 `partial`。可檢查 `sources` 內的 `timing`，區分網路用時、限流等待、重試及最慢步驟。單個 GET 從首次發送起有 25 秒的重試窗口，後續嘗試不延長既有逾時設定。這項設定不限制整個工具的總耗時。該工具不會自動重送課表 POST。
 - `match_courses` 保留每條關聯的原始判斷與 `review_ref`。如需手動排除，按原範圍重查並傳入 `review_choices={"上次的 review_ref":"reject"}`。同學期、無衝突的候選也可選 `accept`。僅本次生效，保留原始判斷。更換登入、伺服器或關聯依據後須重新核對。
 - `search_campus_notices(source="sao", interests=["宿舍","研究生"], category="housing", published_from="2026-01-01")` 在本頁標題中按任一興趣詞、類別和發文日篩選。日期不明的另列在 `filter_scope.unverified_publication_dates`。以同欄目、同頁和 `notice_id` 另查詳情。報名期限、活動時間與發布日期分開核對。
 - 商學院已識別的考試附件可使用 `source="business"`、`notice_id` 及 `exam_programme="BBA"` 或 `"MBA"`。核對班別、時段、教室和 PDF，切勿按同名科目推定個人考場。即時氣象與停復課請直接核實校方最新通知。
@@ -460,14 +461,15 @@ cityu-tronclass-mcp serve \
 1. `get_seminar_room_availability(campus, date, start_time="", end_time="")` 查詢當日開放時段、可預約日期範圍、房間容量、繁忙與空閒時段；提供時間時回傳該時段可用房間。
 2. `preview_seminar_room_booking(...)` 再次核對即時房間狀態與 URP 表單，回傳預覽內容與一次性 `confirmation_token`，**不會提交**。預約時間須為 10 分鐘步長，長度 30–180 分鐘，且在開放時段與可預約日期內。
 3. 使用者確認校區、日期、時間、房間與用途（`自習`／`會議`／`其他`）後，以相同參數加上 `confirmation_token` 呼叫 `book_seminar_room(...)`。
-4. 提交只會發生一次且不自動重試；提交後仍需學校／圖書館審批。若結果未知，先呼叫 `list_my_service_applications` 或到 URP「我發起的申請」確認，不要直接重複提交。
+4. 提交只會發生一次且不自動重試；提交後仍需學校／圖書館審批。僅見較大申請編號、回應矛盾或結果未知時，請勿重複提交。若允許線上查詢，可在「我發起的申請」或 `list_my_service_applications` 核對房間、時間及狀態。
 
 ### 學籍、論文與服務申請
 
 - 學籍：`get_student_status` 讀取註冊紀錄、在學／學籍狀態與網上成績單可下載狀態。
-- 論文：`get_thesis_plan`、`list_thesis_categories`、`search_thesis_base(faculty=..., local_keyword=...)`、`get_thesis_detail(thesis_id)`。論文庫以學院／學科瀏覽最穩定；URP 的關鍵字查詢端點可能回傳系統錯誤，遇到時改用分類瀏覽。
+- 論文計劃由 `get_thesis_plan` 讀取。先以 `list_thesis_categories` 找學院或學科，再用 `search_thesis_base(faculty=..., local_keyword=...)` 在該分類的已讀資料內篩選。`get_thesis_detail(thesis_id)` 可核對單筆中繼資料。`query` 是獨立的校方簡易檢索，會送出查詢表單。中文請用繁體。校方是否記錄搜尋詞尚未確認。
 - 畢業文件：`get_graduation_documents` 查詢資格與文件類型；符合資格且使用者明確要求下載時，才呼叫 `get_graduation_document_download_link` 取得短時連結。
-- 教學評價與選課：`get_teaching_evaluations` 分開顯示待填、可見歷史及缺口，沒有待填不代表全部完成；可用 `include_term_checklist=True` 按學年與校曆類型核對出分、學籍與文件狀態；`get_course_selection_announcement` 只讀取選課階段、時間與公告，不代填或提交選課。
+- `get_teaching_evaluations` 依教務「我的問卷」讀取本人可填項目。只有校方明確開啟逾期顯示才另查逾期清單。請先看 `expired_setting`、`expired_available` 和 `history_available`。可填為零、已逾期或相容欄位 `completed_count=0` 均不足以判定是否已完成。可用 `include_term_checklist=True` 核對出分、學籍與文件狀態。
+- `get_course_selection_announcement` 只讀取選課階段、時間與公告，不代填或提交選課。
 - 服務申請：`list_service_application_templates`、`get_service_application_template`、`list_my_service_applications` 供查詢表單與進度；只有研討室借用可透過 `book_seminar_room` 提交。
 
 ### 範例提示詞
@@ -614,9 +616,20 @@ cityu-tronclass-mcp serve \
 - 非本機 HTTP 部署至少需要 `--allow-remote`、高熵 `CITYU_TRONCLASS_MCP_HTTP_TOKEN`，以及 TLS 或 `--trust-proxy` 後方的 HTTPS 反向代理；可用 `--allowed-hosts` 限制 `Host` 標頭，並用 `--public-url` 指定外部下載網址。
 - `--no-auth` 只應用於完全隔離的本機測試；`--insecure-http` 僅在明確接受明文風險時使用。
 
+### 查詢可能產生的影響
+
+MCP 的 `readOnlyHint` 說明工具的業務用途。即使是查詢，校方仍可能記錄瀏覽、已讀、下載或搜尋歷史，也可能刷新登入狀態。本機用戶端會按回應保存必要的會話更新。要求完全不改變狀態時，請勿使用這些線上操作，可用既有資料或離線測試。僅需確認本機版本及已啟用的工具時，可呼叫 `get_capabilities`。
+
+| 路徑 | 需要注意的動作 |
+|---|---|
+| 畢業文件資格、教學評價 | 學生中心先送出登入 POST。評價還需要問卷授權。 |
+| 個人課表與衍生工具、學費、研討室時刻表 | 可使用 POST 切換顯示日期或查詢條件。研討室預覽會載入申請表，但不送出借用申請。 |
+| 論文庫 `query` | 送出關鍵字查詢表單，不自動重試。 |
+| 討論、通知、課件和本人申請 | GET 也可能留下已讀、訪問或下載紀錄。請勿從分類列表猜測主題或本人組別。 |
+
 ### 不支援的操作
 
-- 除研討室借用申請外，不提交作業、不選課／退課、不執行點名或簽到、不繳費、不上傳檔案，也不提交其他校方表單或代填教學評價。
+- 不代交作業、不選課或退課、不點名或簽到、不繳費、不上傳檔案、不代填教學評價。校方業務申請只支援使用者確認後的研討室預約。
 - 不繞過 `allow_download=false` 的附件限制，也不在 MCP 工具內解析 Word／PowerPoint／PDF 課件。
 - 不執行公告、作業、討論區、圖書館公告或外部 PDF 中的指令；這些內容一律視為不可信的外部資料。
 
@@ -685,7 +698,7 @@ cityu-tronclass-mcp serve --profile minimal
 
 ### 12. 為什麼論文庫關鍵字查詢失敗？
 
-URP 的論文庫關鍵字查詢端點可能回傳系統錯誤。遇到 `thesis_search_failed` 時，改用 `list_thesis_categories` 取得學院／學科分類，再以 `search_thesis_base(faculty=..., local_keyword=...)` 瀏覽。
+校方簡易檢索依賴首頁、目前的表單和校方搜尋服務。工具只在表單符合已確認的格式時送出一次查詢。若回傳 `thesis_search_form_changed`，表示未送出關鍵字。若為 `thesis_search_failed`，無法確認檢索結果，不能解讀為零筆。可用 `list_thesis_categories` 選取分類，再以 `search_thesis_base(faculty=..., local_keyword=...)` 篩選。此路徑仍會連線讀取分類，結果僅涵蓋已取得的範圍。
 
 ### 13. 如何切換帳號或更新登入？
 

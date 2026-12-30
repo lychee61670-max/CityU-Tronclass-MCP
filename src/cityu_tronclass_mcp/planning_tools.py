@@ -203,7 +203,7 @@ def register_planning_tools(
             Field(max_length=100, description="同次登入和資料下，使用者指定的 review_ref 到 accept 或 reject。僅本次生效"),
         ] = None,
     ) -> dict[str, Any]:
-        """以學期、完整班次碼及教師核對兩系統，保留同名候選及衝突。小表和課表差異不代表落選。"""
+        """依學期、班次碼及教師核對兩系統。切換課表可能需 POST。檢查 partial 及各來源 timing。缺頁時不推斷缺課，差異不代表落選。"""
         from . import course_matching
 
         owner = session_identity_digest(vault.load(), TRONCLASS_HOST, URP_HOST)

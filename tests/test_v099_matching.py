@@ -87,6 +87,7 @@ class Sources:
             "academic_year": "2026",
             "semester_code": "10:20",
             "selected_week_number": 1,
+            "covered_dates": [f"2027-01-{day:02d}" for day in range(4, 11)],
             "sessions": [
                 {
                     "course_name": "經濟原理",
@@ -297,6 +298,9 @@ def test_upstream_partial_failure_uses_safe_code_and_does_not_drop_valid_rows():
 
 def test_attendance_local_time_boundary_duplicates_unknown_and_no_lost_records():
     src = Sources()
+    # Without grid coverage a roll call cannot be classified as outside coverage.
+    src.table.pop("covered_dates")
+    src.table["week_start_date"] = "2027-01-04"
     src.attendance["records"] += [
         {"rollcall_time": "2027-01-04T02:15:00Z", "counted": False},
         {"rollcall_time": "2027-01-04T01:00:00Z", "counted": False},
@@ -505,7 +509,6 @@ def test_user_review_is_explicit_and_not_a_new_official_match():
     assert reviewed["user_accepted"] == [101]
     assert reviewed["status"] == "candidate" and reviewed["links"][0]["status"] == "candidate"
     assert "user_review" not in src.run(review_key=key)["sessions"][0]["links"][0]
-    src.table["covered_dates"] = ["2027-01-04"]
     assert src.run(attendance_course_id=101)["attendance"]["records"][0]["session_indexes"] == [0]
     reviewed = src.run(review_key=key, review_choices={reference: "reject"}, attendance_course_id=101)
     assert reviewed["sessions"][0]["user_rejected"] == [101]

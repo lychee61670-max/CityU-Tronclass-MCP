@@ -35,6 +35,7 @@ from .config import (
 )
 from .errors import AppError
 from .privacy import sanitize_path_identifiers, strip_hidden_html
+from .request_timing import current_read, failure_kind, request_stage, requested_delay, retry_timeout
 from .vault import SessionRecord, SessionVault, StoredCookie
 
 
@@ -191,12 +192,19 @@ class RateLimiter:
         self._sleeper = sleeper
 
     def wait(self) -> None:
+        self.wait_within(None)
+
+    def wait_within(self, remaining: float | None) -> bool:
+        """Decline an over-budget retry without occupying another rate-limit slot."""
         with self._lock:
             now = self._clock()
             delay = max(0.0, self._next_allowed - now)
+            if remaining is not None and delay >= remaining:
+                return False
             self._next_allowed = max(now, self._next_allowed) + self._min_interval
         if delay > 0:
             (self._sleeper or _default_sleep)(delay)
+        return True
 
 
 CIRCUIT_FAILURE_STATUSES = frozenset({403, 429})
@@ -528,34 +536,89 @@ def request_with_retry(
     sleep_fn = sleeper or _default_sleep
     last_exc: Exception | None = None
     install_scoped_cookie_jar(client)
+    observation = current_read.get()
+    # A comparison spans multiple independent sources. Do not replay a
+    # WebForms postback. For a GET, allow one ordinary 20 s timeout plus a
+    # short recovery window instead of three consecutive 20 s timeouts.
+    # This is a retry window, not a wall-clock deadline for a streamed body.
+    if observation is not None:
+        observation.requests += 1
+        stage = ("POST" if normalized_method == "POST" else "GET") + " " + request_stage(url)
+        if normalized_method == "POST":
+            max_retries = 0
+    retry_until = 0.0
+    previous: httpx.Response | None = None
     for attempt in range(max_retries + 1):
         if circuit_breaker is not None:
             circuit_breaker.ensure_allowed()
-        if rate_limiter is not None:
+        started = time.monotonic() if observation is not None else 0.0
+        slot = True
+        if observation is not None and attempt and type(rate_limiter) is RateLimiter:
+            slot = rate_limiter.wait_within(retry_until - started)
+        elif rate_limiter is not None:
             rate_limiter.wait()
+        options: dict[str, Any] = {}
+        if observation is not None:
+            sent = time.monotonic()
+            observation.rate_wait += sent - started
+            if attempt == 0:
+                retry_until = sent + 25.0
+            else:
+                remaining = retry_until - sent
+                if not slot or remaining <= 0:
+                    observation.retry_exhausted = True
+                    if last_exc is not None:
+                        raise last_exc
+                    assert previous is not None
+                    return previous
+                options["timeout"] = retry_timeout(client.timeout, remaining)
+                observation.retries += 1
+            observation.attempts += 1
         try:
             if normalized_method == "GET":
-                resp = client.get(url, params=params, headers=headers)
+                resp = client.get(url, params=params, headers=headers, **options)
             elif normalized_method == "POST":
-                resp = client.post(url, params=params, data=data, json=json_body, headers=headers)
+                resp = client.post(url, params=params, data=data, json=json_body, headers=headers, **options)
             else:
                 raise ValueError(f"Unsupported retry method: {method}")
-        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+        except httpx.HTTPError as exc:
+            if observation is not None:
+                observation.record_attempt(time.monotonic() - sent, stage, failure_kind(exc))
+                if isinstance(exc, httpx.TimeoutException):
+                    observation.timeouts += 1
+            if not isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+                raise
             last_exc = exc
             if attempt < max_retries:
-                sleep_fn(base_delay * (2**attempt) + random.uniform(0.0, 0.1))
+                delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
+                if observation is not None:
+                    if time.monotonic() + delay >= retry_until:
+                        observation.retry_exhausted = True
+                        raise
+                    observation.backoff += delay
+                sleep_fn(delay)
                 continue
             raise
 
+        if observation is not None:
+            problem = f"http_{resp.status_code}" if resp.status_code >= 400 else ""
+            observation.record_attempt(time.monotonic() - sent, stage, problem)
         if circuit_breaker is not None and (resp.status_code != 403 or record_403):
             circuit_breaker.record_status(resp.status_code)
         if resp.status_code in TRANSIENT_RETRY_STATUSES and attempt < max_retries:
-            retry_after = _parse_retry_after(resp.headers.get("retry-after", ""))
+            header = resp.headers.get("retry-after", "")
+            retry_after = requested_delay(header) if observation is not None else _parse_retry_after(header)
             delay = (
                 retry_after
                 if retry_after is not None
                 else base_delay * (2**attempt) + random.uniform(0.0, 0.1)
             )
+            if observation is not None:
+                if time.monotonic() + delay >= retry_until:
+                    observation.retry_exhausted = True
+                    return resp
+                observation.backoff += delay
+                previous, last_exc = resp, None
             sleep_fn(delay)
             continue
         return resp

@@ -25,7 +25,7 @@ from cityu_tronclass_mcp.urp_room_booking import (
     _booking_is_numeric_scalar,
     _booking_response_flag,
     _extract_booking_error_text,
-    _has_new_confirmed_application,
+    _has_higher_application_number,
     _is_room_login_redirect,
 )
 from cityu_tronclass_mcp.urp_rooms import (
@@ -267,7 +267,7 @@ def test_issue16_rejection_aliases_never_return_submitted(
 
 
 @pytest.mark.parametrize("payload", UNKNOWN_FLAG_PAYLOADS)
-def test_issue16_unknown_flag_forces_workflow_my_and_confirms_new_application(
+def test_issue16_unknown_flag_checks_list_without_treating_new_number_as_receipt(
     payload: dict[str, Any],
     isolated_env: Path,
 ) -> None:
@@ -276,10 +276,10 @@ def test_issue16_unknown_flag_forces_workflow_my_and_confirms_new_application(
     mock.workflow_post_json = payload
     client, counts = _client_with_counts(mock)
 
-    result = _book(client)
-
-    assert result["status"] == "submitted"
-    assert result["submitted"] is True
+    with pytest.raises(AppError) as unknown:
+        _book(client)
+    assert unknown.value.code == "booking_result_unknown"
+    assert "較高申請編號" in unknown.value.message
     assert counts["my"] == 2
     assert counts["post"] == 1
 
@@ -744,9 +744,9 @@ def test_issue16_booking_post_malformed_redirect_is_unknown(
 
 
 def test_issue16_unicode_digits_do_not_crash_numeric_checks() -> None:
-    assert _has_new_confirmed_application({"row": "²"}, {"row": "²", "new": "²"}) is False
-    assert _has_new_confirmed_application({"row": "٢"}, {"row": "٢", "new": "٢"}) is False
-    assert _has_new_confirmed_application({"row": "9000"}, {"row": "9000", "new": "9002"}) is True
+    assert _has_higher_application_number({"row": "²"}, {"row": "²", "new": "²"}) is False
+    assert _has_higher_application_number({"row": "٢"}, {"row": "٢", "new": "٢"}) is False
+    assert _has_higher_application_number({"row": "9000"}, {"row": "9000", "new": "9002"}) is True
     assert _booking_code_result("code", "²") == (False, False)
     assert _booking_code_result("code", "٢") == (False, False)
     assert _booking_is_numeric_scalar("²") is False
@@ -754,6 +754,12 @@ def test_issue16_unicode_digits_do_not_crash_numeric_checks() -> None:
     assert _parse_compact_time("²²²²") is None
     assert _parse_compact_time("٢٣٠٠") is None
     assert _parse_compact_time("2300") == 1380
+
+
+def test_large_or_zero_padded_numbers_are_diagnostic_only() -> None:
+    assert not _has_higher_application_number({"a": "99"}, {"b": "00099"})
+    assert not _has_higher_application_number({"a": "1" * 5000}, {"b": "99"})
+    assert _has_higher_application_number({"a": "99"}, {"b": "1" * 5000})
 
 
 def test_issue16_parse_time_rejects_unicode_digits() -> None:
@@ -875,12 +881,10 @@ def test_booking_checks_incomplete_receipts(recorded: bool, receipt: str) -> Non
         return normal
 
     client = _client(mock, handler=respond)
-    if recorded:
-        assert _book(client)["status"] == "submitted"
-    else:
-        with pytest.raises(AppError) as caught:
-            _book(client)
-        assert caught.value.code == "booking_result_unknown"
+    with pytest.raises(AppError) as caught:
+        _book(client)
+    assert caught.value.code == "booking_result_unknown"
+    assert ("較高申請編號" in caught.value.message) is recorded
     assert len(mock.booking_forms) == 1
 
 

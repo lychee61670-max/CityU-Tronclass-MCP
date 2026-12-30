@@ -85,7 +85,7 @@ def _book(client: UrpServicesClient) -> dict[str, Any]:
     )
 
 
-def test_p1_14_uppercase_workflow_my_redirect_succeeds_with_new_application(
+def test_p1_14_uppercase_workflow_my_redirect_does_not_confirm_a_new_number(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -100,10 +100,10 @@ def test_p1_14_uppercase_workflow_my_redirect_succeeds_with_new_application(
         record_application=True,
     )
 
-    result = _book(client)
-
-    assert result["status"] == "submitted"
-    assert result["submitted"] is True
+    with pytest.raises(AppError) as unknown:
+        _book(client)
+    assert unknown.value.code == "booking_result_unknown"
+    assert "較高申請編號" in unknown.value.message
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
     assert "9002" in {app_no for app_no, _ in mock.my_applications}
 
@@ -130,7 +130,7 @@ def test_p1_14_uppercase_workflow_my_redirect_without_new_application_is_unknown
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
 
 
-def test_p1_14_same_domain_detail_redirect_with_new_application_succeeds(
+def test_p1_14_same_domain_detail_redirect_and_new_number_remain_unknown(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -145,9 +145,10 @@ def test_p1_14_same_domain_detail_redirect_with_new_application_succeeds(
         record_application=True,
     )
 
-    result = _book(client)
-
-    assert result["status"] == "submitted"
+    with pytest.raises(AppError) as unknown:
+        _book(client)
+    assert unknown.value.code == "booking_result_unknown"
+    assert "較高申請編號" in unknown.value.message
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
     assert "9002" in {app_no for app_no, _ in mock.my_applications}
 

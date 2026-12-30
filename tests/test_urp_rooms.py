@@ -221,7 +221,9 @@ class RoomMockServer:
         self.post_paths: list[str] = []
         self.booking_forms: list[dict[str, list[str]]] = []
         self.workflow_post_status = 200
-        self.workflow_post_json: dict[str, Any] = {}
+        # Successful fixtures supply a direct receipt. A new row alone cannot
+        # bind a request to the selected room and rental time.
+        self.workflow_post_json: dict[str, Any] = {"success": True}
         self.workflow_post_raw_text: str | None = None
         self.workflow_post_content_type = "application/json"
         self.workflow_post_exc: Exception | None = None
@@ -670,15 +672,13 @@ def test_booking_server_error_checks_for_a_new_application_once(status: int, out
 
     client = UrpServicesClient(vault, rpm=6000, transport=httpx.MockTransport(respond))
     args = ("taipa", "2026-12-19", "10:00", "11:00", "HLG101")
-    if outcome == "recorded":
-        assert client.book_seminar_room(*args)["status"] == "submitted"
-    else:
-        with pytest.raises(AppError) as caught:
-            client.book_seminar_room(*args)
-        assert caught.value.code == "booking_result_unknown"
-        assert "切勿自動重試" in caught.value.hint
-        assert str(status) in caught.value.message
-        assert "F24TEST" not in caught.value.message
+    with pytest.raises(AppError) as caught:
+        client.book_seminar_room(*args)
+    assert caught.value.code == "booking_result_unknown"
+    assert "切勿自動重試" in caught.value.hint
+    assert str(status) in caught.value.message
+    assert "F24TEST" not in caught.value.message
+    assert ("較高申請編號" in caught.value.message) is (outcome == "recorded")
     # Never query a different account to establish whether the first booked.
     expected = ["before", "post"] if outcome == "session_changed" else ["before", "post", "after"]
     assert events == expected

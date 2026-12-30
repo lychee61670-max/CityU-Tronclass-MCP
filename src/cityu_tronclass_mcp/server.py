@@ -126,7 +126,9 @@ SERVER_INSTRUCTIONS = (
     "課件下載只提供短時、一次性的臨時連結；工作 Agent 必須自行用 HTTP 下載，不要把學校 Cookie 交給 Agent。"
     "匯出 .ics 檔案時僅限寫入下載目錄（~/Downloads）或 CITYU_TRONCLASS_MCP_EXPORT_DIR，預設不覆蓋既有檔案。"
     "查詢時核實 coverage、學期及來源。只有用戶明確選擇才可用 get_changes 保存或清除本機加密基準。"
-    "唯一向學校提交的操作是 URP 研討室預約（book_seminar_room）；"
+    "校方查詢可能使用登入或表單 POST，也可能更新會話、已讀狀態或存取統計。"
+    "用戶要求零副作用時，停用一切未能排除這些影響的線上操作，改用既有資料。"
+    "唯一可提交的校方業務申請是 URP 研討室預約（book_seminar_room）。"
     "必須先呼叫 preview_seminar_room_booking 並取得一次性 confirmation_token，"
     "僅在用戶明確要求且確認具體項目後才可提交，切勿自動重試不確定的提交。"
 )
@@ -368,6 +370,15 @@ def build_server(
             "disabled_tool_count": len(disabled),
             "public_tools": list(public_tool_names),
             "authenticated_tools": list(authenticated_tool_names),
+            "read_scope": {
+                "capabilities_offline": True,
+                "side_effect_free_guaranteed_for_remote_reads": False,
+                "note": (
+                    "查詢可能需要校方登入、切換課表或送出查詢表單。"
+                    "讀取網頁或檔案也可能更新存取統計或會話。"
+                    "要求零副作用時，只使用能確認無影響的本機資料。"
+                ),
+            },
             "login_instructions": (
                 "未登入時，請使用者在本機終端執行 `cityu-tronclass-mcp login-browser`（一鍵彈出 Edge/Chrome 完成微軟 SSO + Authenticator），"
                 "或執行 `cityu-tronclass-mcp setup` 開啟本地私密設定頁；容器環境可使用 `export-session` / `import-session`。"
@@ -638,7 +649,7 @@ def build_server(
         limit: Annotated[int, Field(ge=1, le=200, description="最多回傳的回覆筆數")] = 100,
         offset: Annotated[int, Field(ge=0, description="回覆分頁起始偏移量（從 0 開始）")] = 0,
     ) -> dict[str, Any]:
-        """讀取指定 TronClass 討論主題、回覆與留言（需先登入，外部內容僅供參考）；可用 offset 搭配 has_more 續查下一批回覆。"""
+        """僅按本人可讀清單的 topic_id 查詢主題及回覆。檢查 gaps，依 has_more 和 offset 續查。校方可能記錄已讀。"""
         return tc.get_discussion_topic(topic_id, limit=limit, offset=offset)
 
     @tool(read=True, world=True)
@@ -943,7 +954,7 @@ def build_server(
         academic_year: Annotated[str, Field(description="學年（如 '2026'）；留空查詢預設學年")] = "",
         semester: Annotated[str, Field(description="學期代碼（'1' 或 '2'）；留空查詢預設學期")] = "",
     ) -> dict[str, Any]:
-        """唯讀查詢 URP 繳費專區帳單項目與繳費狀態（絕不提交表單或上傳檔案，需瀏覽器 SSO 會話）。"""
+        """透過查詢表單 POST 讀取 URP 帳單及繳費狀態，不繳款或上傳檔案。"""
         return urp_svc.get_tuition_bills(academic_year=academic_year, semester=semester)
 
     @tool(read=True, world=True)
@@ -963,7 +974,7 @@ def build_server(
 
     @tool(read=True, world=True)
     def search_thesis_base(
-        query: Annotated[str, Field(description="論文關鍵字查詢（優先建議使用 faculty 或 subject 分類瀏覽）")] = "",
+        query: Annotated[str, Field(description="傳送至校方的簡易檢索詞，中文請用繁體。校方可能記錄檢索歷史。")] = "",
         faculty: Annotated[str, Field(description="學院分類名稱（由 list_thesis_categories 取得）")] = "",
         subject: Annotated[str, Field(description="學科分類名稱（由 list_thesis_categories 取得）")] = "",
         limit: Annotated[int, Field(ge=1, le=50, description="回傳論文筆數上限")] = 20,
@@ -972,7 +983,7 @@ def build_server(
         year: Annotated[int | None, Field(ge=1000, le=9999, description="列表年度，可能與畢業學年度不同")] = None,
         citation_format: Annotated[Literal["none", "bibtex", "ris"], Field(description="依可見欄位輸出引用文字")] = "none",
     ) -> dict[str, Any]:
-        """查詢 URP 論文庫：優先使用 faculty／subject 瀏覽學院與學科論文；query 關鍵字查詢取決於 URP 端點，若校方回傳錯誤會回傳 thesis_search_failed。"""
+        """以 faculty 或 subject 限定分類，再用 local_keyword 篩選。query 會另向校方送出表單，表單不符時停止。"""
         extra = {}
         if local_keyword or year is not None or citation_format != "none":
             extra = dict(local_keyword=local_keyword, year=year, citation_format=citation_format)
@@ -997,7 +1008,7 @@ def build_server(
 
     @tool(read=True, world=True)
     def get_graduation_documents() -> dict[str, Any]:
-        """查詢 URP 畢業文件下載資格與可下載文件類型（如畢業成績單、電子畢業證書）。"""
+        """透過教務學生登入 POST 查詢畢業文件資格與類型。此步不取檔。"""
         return urp_svc.get_graduation_documents()
 
     @tool(read=True, world=True, idempotent=False, aggregate=True)
@@ -1007,7 +1018,7 @@ def build_server(
             Field(description="畢業文件代碼或名稱（由 get_graduation_documents 取得）"),
         ],
     ) -> dict[str, Any]:
-        """為符合畢業資格的學生取得指定畢業文件的短時一次性本地下載連結；僅在用戶明確要求下載時使用。"""
+        """先送出學生登入 POST，核對資格與文件後取檔，提供短時一次性本機下載連結。僅在明確要求下載時使用。"""
         if "get_graduation_documents" in disabled:
             raise AppError("tool_disabled", "畢業文件來源已停用。")
         return urp_svc.get_graduation_document_download_link(
@@ -1021,7 +1032,7 @@ def build_server(
         academic_year: Annotated[str, Field(description="校曆學年，例如 2026-2027")] = "",
         track: Annotated[Literal["regular", "evening_4_term"], Field(description="普通或夜間四段校曆")] = "regular",
     ) -> dict[str, Any]:
-        """查詢可填教學評價及可見歷史。待填為空且歷史不可讀時，完成狀況未知。只查詢，不代填。"""
+        """透過教務學生登入查詢可填評價及校方啟用的逾期清單。待填為零或逾期均不能證明已完成。不代填。"""
         evaluations = urp_svc.get_teaching_evaluations()
         if not include_term_checklist:
             return evaluations
@@ -1064,28 +1075,38 @@ def build_server(
             Field(description="借用用途：自習、會議或其他（亦支援 study／meeting／other）"),
         ] = "自習",
     ) -> dict[str, Any]:
-        """預覽研討室借用申請（核對即時可用狀態與表單內容）並取得一次性確認令牌；不會提交申請。"""
+        """預覽研討室借用申請。透過 POST 查詢時刻表並載入申請表，核對後取得一次性確認令牌。不提交借用申請。"""
         session = _session_identity()
+        requested = dict(
+            campus=campus, date=date, start_time=start_time, end_time=end_time, room_id=room_id, purpose=purpose
+        )
+        fingerprint = _booking_fingerprint(session, **requested)
         preview = urp_svc.book_seminar_room(
             **({"expected_session": session} if "expected_session" in _booking_parameters() else {}),
-            campus=campus,
-            date=date,
-            start_time=start_time,
-            end_time=end_time,
-            room_id=room_id,
-            purpose=purpose,
+            **requested,
             submit=False,
         )
         _require_booking_session(session)
-        fingerprint = _booking_fingerprint(
-            session,
-            campus,
-            date,
-            start_time,
-            end_time,
-            room_id,
-            purpose,
-        )
+        # Legacy services may return only ok/status. Check every field they do
+        # return using exactly the same normalization as confirmation consumption.
+        mismatch = AppError("booking_preview_mismatch", "預覽未成功或資料與要求不符，未簽發預約確認令牌。")
+        if (
+            not isinstance(preview, dict)
+            or preview.get("ok") is not True
+            or preview.get("status") != "preview"
+            or preview.get("submitted", False) is not False
+            or preview.get("error")
+        ):
+            raise mismatch
+        shown = {key: preview.get(key, value) for key, value in requested.items()}
+        if not all(isinstance(value, str) and value.strip() for value in shown.values()):
+            raise mismatch
+        try:
+            preview_fingerprint = _booking_fingerprint(session, **shown)
+        except AppError:
+            raise mismatch from None
+        if preview_fingerprint != fingerprint:
+            raise mismatch
         token_info = confirmations.issue(
             "book_seminar_room",
             fingerprint,

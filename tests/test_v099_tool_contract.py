@@ -34,6 +34,8 @@ def test_every_tool_honors_visibility_and_direct_call_boundaries(monkeypatch):
             assert visible == set(names) - hidden
             result = await server.call_tool("get_capabilities", {})
             caps = json.loads(result.content[0].text)
+            assert caps["read_scope"]["capabilities_offline"] is True
+            assert caps["read_scope"]["side_effect_free_guaranteed_for_remote_reads"] is False
             assert visible == {"get_capabilities", *caps["public_tools"], *caps["authenticated_tools"]}
             assert not set(caps["public_tools"]).intersection(caps["authenticated_tools"])
             for tool in registered:

@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
+from test_v099_thesis_followup import THESIS_FORM, THESIS_INDEX
 
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.server import build_server
@@ -67,7 +68,7 @@ def source(monkeypatch):
         parsed = urlparse(url)
         calls.append(parsed)
         if parsed.path.endswith("/EasySearch"):
-            html = _CATEGORIES
+            html = THESIS_FORM + _CATEGORIES
         elif parsed.path.endswith("/SearchResult"):
             html = (
                 '<table id="tblList"><tr><th>論文題目</th><th>作者</th><th>指導教授</th>'
@@ -86,8 +87,11 @@ def source(monkeypatch):
         return httpx.Response(200, text=html, request=httpx.Request("GET", url))
 
     monkeypatch.setattr(client, "_session_client", lambda: nullcontext(None))
-    monkeypatch.setattr(client, "_open_thesis_base", lambda _: ("temporary", None))
+    index_url = "https://urp.cityu.edu.mo/thesisManagement/ThesBase?x2z=temporary"
+    index = httpx.Response(200, text=THESIS_INDEX, request=httpx.Request("GET", index_url))
+    monkeypatch.setattr(client, "_open_thesis_base", lambda _: ("temporary", index))
     monkeypatch.setattr(client, "_follow_urp_url", read)
+    monkeypatch.setattr(client, "_request_get", lambda c, url, **_: read(c, url))
     return client, calls
 
 

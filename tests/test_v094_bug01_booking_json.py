@@ -129,7 +129,7 @@ def test_bug01_unknown_status_cannot_be_overridden_by_success_fields(
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
 
 
-def test_bug01_unknown_status_confirmed_by_workflow_my_succeeds(
+def test_bug01_unknown_status_cannot_be_confirmed_by_new_number(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -139,9 +139,10 @@ def test_bug01_unknown_status_confirmed_by_workflow_my_succeeds(
     mock.workflow_post_json = {"code": 200, "status": "conflict"}
     client, counts = _client_with_counter(mock)
 
-    result = _book(client)
-
-    assert result["submitted"] is True
+    with pytest.raises(AppError) as unknown:
+        _book(client)
+    assert unknown.value.code == "booking_result_unknown"
+    assert "較高申請編號" in unknown.value.message
     assert counts["my"] == 2
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
 
@@ -300,7 +301,7 @@ def test_bug01_bare_json_one_requires_workflow_my_confirmation(
 
 
 @pytest.mark.parametrize("raw_text", ["1", "1.0", '"1"'])
-def test_bug01_bare_json_one_succeeds_only_when_workflow_my_confirms(
+def test_bug01_bare_json_one_stays_unknown_when_new_number_appears(
     raw_text: str,
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -312,9 +313,10 @@ def test_bug01_bare_json_one_succeeds_only_when_workflow_my_confirms(
     mock.workflow_post_content_type = "application/json"
     client, counts = _client_with_counter(mock)
 
-    result = _book(client)
-
-    assert result["submitted"] is True
+    with pytest.raises(AppError) as unknown:
+        _book(client)
+    assert unknown.value.code == "booking_result_unknown"
+    assert "較高申請編號" in unknown.value.message
     assert counts["my"] == 2
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
 
@@ -342,7 +344,7 @@ def test_bug01_bare_json_zero_is_not_an_immediate_failure(
 
 
 @pytest.mark.parametrize("raw_text", ["0", "0.0", '"0"'])
-def test_bug01_bare_json_zero_returns_submitted_when_application_recorded(
+def test_bug01_bare_json_zero_stays_unknown_when_new_number_appears(
     raw_text: str,
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -354,9 +356,10 @@ def test_bug01_bare_json_zero_returns_submitted_when_application_recorded(
     mock.workflow_post_content_type = "application/json"
     client, counts = _client_with_counter(mock)
 
-    result = _book(client)
-
-    assert result["submitted"] is True
+    with pytest.raises(AppError) as unknown:
+        _book(client)
+    assert unknown.value.code == "booking_result_unknown"
+    assert "較高申請編號" in unknown.value.message
     assert counts["my"] == 2
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
     assert any(app_no == "9001" for app_no, _ in mock.my_applications)

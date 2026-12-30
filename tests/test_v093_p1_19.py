@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 import pytest
+from test_v099_thesis_followup import THESIS_FORM, THESIS_INDEX
 
 from cityu_tronclass_mcp import config
 from cityu_tronclass_mcp.errors import AppError
@@ -69,9 +70,9 @@ def _make_client(
     def handler(request: httpx.Request) -> httpx.Response:
         requested_paths.append(request.url.path)
         if request.url.path == "/thesisManagement/ThesBase":
-            return httpx.Response(200, text="<html>base</html>")
+            return httpx.Response(200, text=THESIS_INDEX)
         if request.url.path == "/thesisManagement/ThesBase/EasySearch":
-            return httpx.Response(200, text=THESIS_CATEGORIES_HTML)
+            return httpx.Response(200, text=THESIS_FORM + THESIS_CATEGORIES_HTML)
         if request.url.path == "/thesisManagement/ThesBase/SearchResult":
             search_queries.append(
                 {key: request.url.params.get(key, "") for key in ("searchId", "searchKey", "searchType")}

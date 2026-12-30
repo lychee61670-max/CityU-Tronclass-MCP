@@ -330,14 +330,15 @@ def with_term_checklist(
         "track": track,
         "coverage": coverage,
         "evaluation_history_available": evaluations["history_available"],
+        "expired_evaluations_available": evaluations.get("expired_available"),
         "actions": [
-            "先查可填清單的 end_at，缺日期或歷史不可讀時回到 URP 問卷頁核實。",
+            "先查可填清單的 end_at，缺日期時回到 URP「我的問卷」核實。提交情況需另核本人回執。",
             "依所屬課程核對校曆公布日、緩考、成績待定記錄及學籍限制。",
             "正式成績齊備後，依接收單位要求選擇學歷文件。",
         ],
         "documents": document_guide(),
         "scope": (
-            "問卷為當前可填及可見歷史，不能從空清單推斷全部完成。"
+            "問卷只涵蓋當前可填及校方啟用的逾期清單，不能從空清單或計劃狀態推斷個人完成情況。"
             "成績與學籍按學年聯看，未將個人科目、問卷、特定日曆段次或緩考自動配對。"
             "請核實適用校曆及課程，正式出分以校方為準。"
         ),

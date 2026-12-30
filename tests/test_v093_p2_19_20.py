@@ -229,7 +229,7 @@ def test_p2_19_ambiguous_numeric_flag_without_confirmation_is_unknown(
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
 
 
-def test_p2_19_ambiguous_numeric_flag_succeeds_when_workflow_my_confirms(
+def test_p2_19_ambiguous_numeric_flag_and_a_list_change_do_not_confirm_booking(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -252,9 +252,10 @@ def test_p2_19_ambiguous_numeric_flag_succeeds_when_workflow_my_confirms(
         transport=httpx.MockTransport(handler),
     )
 
-    result = _book(client)
-
-    assert result["status"] == "submitted"
+    with pytest.raises(AppError) as unknown:
+        _book(client)
+    assert unknown.value.code == "booking_result_unknown"
+    assert "較高申請編號" in unknown.value.message
     assert my_calls == 2
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
 

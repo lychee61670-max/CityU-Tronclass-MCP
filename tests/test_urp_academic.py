@@ -375,7 +375,12 @@ def test_additional_urp_services_with_mock(isolated_env: Path) -> None:
                     }
                 ],
             )
+        if path == "/survey-management-api/api/system-setting":
+            assert request.url.params["keys"] == "Survey.IsShowExpiredSurvey"
+            return httpx.Response(200, json={"surveyIsShowExpiredSurvey": "true"})
         if path == "/survey-service-api/api/v1/plans/me":
+            pytest.fail("Unexpected general survey-history request")
+        if path == "/survey-service-api/api/v1/plans/me/expired":
             return httpx.Response(500, text="sort error")
         if path == "/AcadeService/MVC/StudData/DormConfirm":
             return httpx.Response(200, text="<html>menu</html>")
@@ -446,6 +451,7 @@ def test_additional_urp_services_with_mock(isolated_env: Path) -> None:
     assert evaluations["pending_count"] == 1
     assert evaluations["pending"][0]["plan_id"] == "PLAN1"
     assert evaluations["history_available"] is False
+    assert evaluations["expired_issue"] == "http_500"
     assert "ACCESS_TOKEN" not in json.dumps(evaluations, ensure_ascii=False)
     assert "USER_ID" not in json.dumps(evaluations, ensure_ascii=False)
 

@@ -378,15 +378,18 @@ def test_p0_5_room_booking_requires_positive_confirmation(
         assert gateway.value.code == "booking_result_unknown"
         assert mock.post_paths.count("/urp/ican/workflow/new") == 1
 
-    # Success HTML containing console.error or hidden validation markup is not a failure
-    # when a new application appears in the list.
+    # Hidden validation text and scripts cannot turn a list change into a failure.
+    # Neither HTML nor a new number identifies a booking receipt.
     mock = RoomMockServer()
     mock.workflow_post_raw_text = (
         "<html><script>console.error('ignore me')</script>"
         '<body><span style="display:none">日期格式錯誤</span>OK</body></html>'
     )
     mock.workflow_post_content_type = "text/html; charset=utf-8"
-    assert book(svc(mock))["status"] == "submitted"
+    with pytest.raises(AppError) as hidden_validation:
+        book(svc(mock))
+    assert hidden_validation.value.code == "booking_result_unknown"
+    assert "較高申請編號" in hidden_validation.value.message
 
     # /login or password strings hidden inside script/hidden markup are not a login page.
     mock = RoomMockServer()
@@ -396,7 +399,10 @@ def test_p0_5_room_booking_requires_positive_confirmation(
         '<form><input type="text" name="x"></form>OK</body></html>'
     )
     mock.workflow_post_content_type = "text/html; charset=utf-8"
-    assert book(svc(mock))["status"] == "submitted"
+    with pytest.raises(AppError) as hidden_login:
+        book(svc(mock))
+    assert hidden_login.value.code == "booking_result_unknown"
+    assert "較高申請編號" in hidden_login.value.message
 
     # A visible rejection page is still a definite failure.
     mock = RoomMockServer()

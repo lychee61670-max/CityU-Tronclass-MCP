@@ -1,13 +1,28 @@
-"""Local search and citation drafts for metadata already visible in URP."""
+"""URP thesis query form checks, local metadata search and citation drafts."""
 
 from __future__ import annotations
 
 import re
 import unicodedata
+from collections import Counter
 from typing import Any
+from urllib.parse import urlparse
+
+from bs4 import BeautifulSoup, Tag
 
 from .errors import AppError
 from .search_text import search_key
+from .urp_academic import THESIS_BASE_URL
+
+_THESIS_PATH = urlparse(THESIS_BASE_URL).path
+_SEARCH_SWITCHES = (
+    "IsElectronicFullText",
+    "IsTopicTitle",
+    "IsStudent",
+    "IsAdvisor",
+    "IsKeyword",
+    "IsAbstract",
+)
 
 _SEARCH_FIELDS = ("title", "author", "advisor", "degree")
 _YEAR = re.compile(r"[1-9][0-9]{3}")
@@ -21,6 +36,93 @@ _TEX_ESCAPES = str.maketrans(
         **{symbol: "\\" + symbol for symbol in "#$%&_"},
     }
 )
+
+
+def _form_changed() -> AppError:
+    return AppError(
+        "thesis_search_form_changed",
+        "無法確認 URP 論文庫簡易查詢表單，未傳送關鍵字。",
+        hint="請核對校方頁面，或指定 faculty 或 subject 搭配 local_keyword 篩選分類列表。",
+        details={"scope": "urp_keyword_search", "submitted": False},
+    )
+
+
+def _hidden(element: Tag) -> bool:
+    for node in (element, *element.parents):
+        style = "".join(str(node.get("style", "")).lower().split())
+        if (
+            node.name in {"template", "noscript"}
+            or node.has_attr("hidden")
+            or node.has_attr("disabled")
+            or str(node.get("aria-disabled", "")).lower() == "true"
+            or str(node.get("aria-hidden", "")).lower() == "true"
+            or "display:none" in style
+            or "visibility:hidden" in style
+        ):
+            return True
+    return False
+
+
+def require_keyword_panel(index_html: str, index_url: str) -> None:
+    """Only accept the fixed, visible EasySearch partial from the thesis index."""
+    soup = BeautifulSoup(index_html, "html.parser")
+    panels = soup.select("#panel-thesbase")
+    if (
+        index_url.partition("?")[0] != THESIS_BASE_URL
+        or len(panels) != 1
+        or panels[0].get("data-request-url") != f"{_THESIS_PATH}/EasySearch"
+        or _hidden(panels[0])
+        or soup.select_one("base[href]")
+    ):
+        raise _form_changed()
+
+
+def simple_search_defaults(html: str, query: str) -> dict[str, str]:
+    """Validate URP's rendered controls and reproduce its untouched simple-search defaults.
+
+    The page's submit handler sets IsAnything to true when no boxes are
+    checked. Each unchecked checkbox contributes only its hidden false field.
+    Never relay action URLs, unknown fields or field values from upstream.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    forms = soup.find_all("form")
+    if len(forms) != 1 or soup.select_one("base[href], [form]"):
+        raise _form_changed()
+    form = forms[0]
+    if (
+        form.get("action") != f"{_THESIS_PATH}/SearchResult"
+        or str(form.get("method", "")).lower() != "post"
+        or str(form.get("enctype", "application/x-www-form-urlencoded")).lower()
+        != "application/x-www-form-urlencoded"
+        or _hidden(form)
+        or any(form.has_attr(key) for key in ("target", "onsubmit", "data-ajax", "accept-charset"))
+        or form.select_one(
+            "[formaction], [formmethod], [formenctype], [formtarget], [disabled], [hidden], "
+            "[checked], [onclick], [readonly], [maxlength], [minlength], [pattern], "
+            "[data-val-length-max], [data-val-length-min], [data-val-regex-pattern], "
+            "textarea, select, template, noscript"
+        )
+    ):
+        raise _form_changed()
+    buttons = form.find_all("button")
+    if (
+        len(buttons) != 1
+        or buttons[0].get("id") != "btnSearch"
+        or buttons[0].get("type") != "submit"
+        or buttons[0].has_attr("name")
+        or _hidden(buttons[0])
+        or any(_hidden(field) for field in form.select('input[type="text"]'))
+    ):
+        raise _form_changed()
+    controls = Counter(
+        (node.get("name"), node.get("type"), node.get("value", "")) for node in form.find_all("input")
+    )
+    expected = Counter([("SearchKey", "text", ""), ("IsAnything", "hidden", "")])
+    for name in _SEARCH_SWITCHES:
+        expected.update([(name, "checkbox", "true"), (name, "hidden", "false")])
+    if controls != expected:
+        raise _form_changed()
+    return {"SearchKey": query, "IsAnything": "true", **dict.fromkeys(_SEARCH_SWITCHES, "false")}
 
 
 def validate_options(*, citation_format: str, local_keyword: str = "", year: int | None = None) -> None:

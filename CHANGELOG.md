@@ -15,6 +15,16 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 - Recognize the URP selection header and multi-cell cumulative GPA. Redact reference answers, survey URLs and assigned student IDs.
 - Limit local history to explicit checks, encrypted by account, with a clear operation. No additional campus write operations.
 
+### Follow-up fixes
+
+- Validate discussion identifiers, reply coverage and deletion flags. Keep unverified access and missing rows visible.
+- Follow the student survey page for pending and optionally expired entries. Remove the unrelated general-plan request. Preserve an unknown completion state without a personal receipt.
+- Check the thesis search form and use its default controls. Submit a keyword query at most once, with no automatic fallback to an unrelated search scope.
+- Refuse conflicting graduation eligibility, ambiguous document choices or account changes. Request the file only once.
+- Check the booking preview before issuing a confirmation. A higher application number alone cannot confirm a submission. Conflicting receipts still require manual verification.
+- Check course pagination, the selected timetable week, selection counts and attendance pagination before inferring missing links. Include per-source timings and a bounded GET retry window in course comparisons.
+- Describe authentication and query POSTs, as well as possible access and session effects, in the tool documentation.
+
 ## [0.9.8] - 2026-12-30
 
 ### Campus services

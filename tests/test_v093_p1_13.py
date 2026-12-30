@@ -74,7 +74,7 @@ def _book(client: UrpServicesClient) -> dict[str, Any]:
     )
 
 
-def test_p1_13_success_html_with_rejection_words_waits_for_after_apps(
+def test_p1_13_mixed_html_with_rejection_words_checks_list_and_stays_unknown(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -92,9 +92,10 @@ def test_p1_13_success_html_with_rejection_words_waits_for_after_apps(
     )
     mock.workflow_post_content_type = "text/html; charset=utf-8"
 
-    result = _book(_client(mock))
-
-    assert result["status"] == "submitted"
+    with pytest.raises(AppError) as unknown:
+        _book(_client(mock))
+    assert unknown.value.code == "booking_result_unknown"
+    assert "較高申請編號" in unknown.value.message
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
     assert "9002" in {app_no for app_no, _ in mock.my_applications}
 

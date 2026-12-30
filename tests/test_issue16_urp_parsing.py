@@ -58,7 +58,7 @@ def _evaluation_client(
     *,
     verify_payload: Any,
     pending: Any = None,
-    history: Any = None,
+    expired: Any = None,
     calls: list[str] | None = None,
 ) -> UrpServicesClient:
     eval_url = f"https://{config.URP_HOST}/Edurp.web/outerLoginForStudent?other=EVAL_TOK"
@@ -96,8 +96,13 @@ def _evaluation_client(
             return httpx.Response(200, json="10")
         if path == "/survey-service-api/api/v1/plans/me/canWrite":
             return httpx.Response(200, json=pending if pending is not None else [])
+        if path == "/survey-management-api/api/system-setting":
+            assert request.url.params["keys"] == "Survey.IsShowExpiredSurvey"
+            return httpx.Response(200, json={"surveyIsShowExpiredSurvey": "true"})
         if path == "/survey-service-api/api/v1/plans/me":
-            return httpx.Response(200, json=history if history is not None else [])
+            pytest.fail("Unexpected general survey-history request")
+        if path == "/survey-service-api/api/v1/plans/me/expired":
+            return httpx.Response(200, json=expired if expired is not None else [])
         return httpx.Response(404)
 
     return UrpServicesClient(
@@ -458,14 +463,14 @@ def test_urpc06_uppercase_script_ajax_error_redirect_is_not_login() -> None:
     assert looks_like_login_html(top_level, f"https://{config.URP_HOST}/ican/workflow/my") is True
 
 
-def test_urpr05_pending_ids_filter_malformed_values_and_keep_completed_without_id() -> None:
+def test_urpr05_malformed_plan_ids_do_not_merge_distinct_survey_rows() -> None:
     pending = [
         {"id": "PLAN1", "name": "Pending one", "planStatus": "InProgress"},
         {"id": None, "name": "Pending null id", "planStatus": "InProgress"},
         {"id": {"bad": "dict"}, "name": "Pending dict id", "planStatus": "InProgress"},
         {"id": ["bad"], "name": "Pending list id", "planStatus": "InProgress"},
     ]
-    history = [
+    expired = [
         {"id": "PLAN1", "name": "Already pending", "planStatus": "Completed"},
         {"id": None, "name": "Completed null id", "planStatus": "Completed"},
         {"name": "Completed missing id", "planStatus": "Completed"},
@@ -477,31 +482,31 @@ def test_urpr05_pending_ids_filter_malformed_values_and_keep_completed_without_i
     result = _evaluation_client(
         verify_payload={"access_token": "ACCESS_TOKEN"},
         pending=pending,
-        history=history,
+        expired=expired,
     ).get_teaching_evaluations()
 
     assert result["pending_count"] == 4
-    assert result["history_available"] is True
-    assert result["completed_count"] == 5
-    completed_names = {item["name"] for item in result["completed"]}
-    assert completed_names == {
-        "Completed null id",
-        "Completed missing id",
-        "Completed dict id",
-        "Completed list id",
-        "Completed normal",
-    }
-    assert "Already pending" not in completed_names
+    assert result["history_available"] is False
+    assert result["completed_count"] == 0
+    assert result["expired_available"] is True
+    rows = result["expired_without_completion_evidence"]
+    assert [item["name"] for item in rows] == [item["name"] for item in expired]
+    assert all(item["is_expired"] for item in rows)
+    assert all("plan_id" not in rows[i] for i in (1, 2, 3, 4, 6))
+    assert rows[0]["plan_id"] == result["pending"][0]["plan_id"]
 
 
 def test_urpr05_boolean_plan_ids_do_not_collide() -> None:
     result = _evaluation_client(
         verify_payload={"access_token": "ACCESS_TOKEN"},
         pending=[{"id": True, "name": "Pending bool", "planStatus": "InProgress"}],
-        history=[{"id": True, "name": "Completed bool", "planStatus": "Completed"}],
+        expired=[{"id": True, "name": "Completed bool", "planStatus": "Completed"}],
     ).get_teaching_evaluations()
 
-    assert "Completed bool" in {item["name"] for item in result["completed"]}
+    expired = result["expired_without_completion_evidence"][0]
+    assert expired["name"] == "Completed bool"
+    assert "plan_id" not in expired and "plan_id" not in result["pending"][0]
+    assert result["completed"] == []
 
 
 @pytest.mark.parametrize(
@@ -527,7 +532,7 @@ def test_urpr06_invalid_access_token_raises_auth_failed(bad_token: Any) -> None:
     client = _evaluation_client(
         verify_payload={"access_token": bad_token},
         pending=[],
-        history=[],
+        expired=[],
         calls=calls,
     )
     with pytest.raises(AppError) as err:
@@ -538,7 +543,7 @@ def test_urpr06_invalid_access_token_raises_auth_failed(bad_token: Any) -> None:
 
 @pytest.mark.parametrize("verify_payload", [["AT"], "AT", 42, None])
 def test_urpr06_non_object_verify_payload_raises_auth_failed(verify_payload: Any) -> None:
-    client = _evaluation_client(verify_payload=verify_payload, pending=[], history=[])
+    client = _evaluation_client(verify_payload=verify_payload, pending=[], expired=[])
     with pytest.raises(AppError) as err:
         client.get_teaching_evaluations()
     assert err.value.code == "urp_evaluation_auth_failed"

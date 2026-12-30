@@ -190,7 +190,7 @@ def test_term_evaluation_history_separates_expiry_from_submission() -> None:
     svc = _evaluation_client(
         verify_payload={"access_token": "ACCESS_TOKEN"},
         pending=[{"id": 7, "name": "可填", "endDatetime": "2027-01-04"}],
-        history=[
+        expired=[
             {"id": "7", "planStatus": "Completed"},
             {"id": "8", "planStatus": "Closed"},
             {"id": "9", "planStatus": "Submitted"},
@@ -200,9 +200,10 @@ def test_term_evaluation_history_separates_expiry_from_submission() -> None:
     value = svc.get_teaching_evaluations()
     assert value["pending_count"] == 1
     assert value["pending"][0]["end_at"] == "2027-01-04"
-    assert [plan["plan_id"] for plan in value["completed"]] == ["9"]
-    assert [p["plan_id"] for p in value["expired_without_completion_evidence"]] == ["8", "A"]
-    assert value["history_issue"] is None
+    assert value["completed"] == []
+    assert [p["plan_id"] for p in value["expired_without_completion_evidence"]] == ["7", "8", "9", "A"]
+    assert value["expired_issue"] is None
+    assert value["history_issue"] == "not_in_student_view"
     assert value["all_completed"] is None
 
 
@@ -210,14 +211,15 @@ def test_pending_empty_unavailable_history_is_unknown() -> None:
     svc = _evaluation_client(
         verify_payload={"access_token": "ACCESS_TOKEN"},
         pending=[],
-        history={"error": "bad"},
+        expired={"error": "bad"},
     )
     value = svc.get_teaching_evaluations()
     assert value["pending_count"] == value["completed_count"] == 0
     assert value["history_available"] is False
     assert value["completion_evidence"] == "unknown" and "未知" in value["message"]
     assert value["expired_without_completion_evidence"] is None
-    assert value["history_issue"] == "urp_parse_error"
+    assert value["history_issue"] == "not_in_student_view"
+    assert value["expired_issue"] == "urp_parse_error"
     assert value["all_completed"] is None
 
 

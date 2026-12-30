@@ -80,7 +80,7 @@ def _book(client: UrpServicesClient) -> dict[str, Any]:
     )
 
 
-def test_p113_success_html_with_policy_history_and_hidden_error_node_is_success(
+def test_p113_mixed_html_with_policy_and_hidden_error_stays_unknown(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -98,10 +98,10 @@ def test_p113_success_html_with_policy_history_and_hidden_error_node_is_success(
     )
     mock.workflow_post_content_type = "text/html; charset=utf-8"
 
-    result = _book(_client(mock))
-
-    assert result["status"] == "submitted"
-    assert result["submitted"] is True
+    with pytest.raises(AppError) as unknown:
+        _book(_client(mock))
+    assert unknown.value.code == "booking_result_unknown"
+    assert "較高申請編號" in unknown.value.message
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
     assert "9001" in {app_no for app_no, _ in mock.my_applications}
 

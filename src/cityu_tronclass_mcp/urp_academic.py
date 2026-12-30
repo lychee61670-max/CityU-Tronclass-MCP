@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from html.parser import HTMLParser
 from itertools import groupby
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -16,6 +17,7 @@ from .privacy import (
     STUDENT_UID_TOKEN_RE,
     html_to_plain_text,
     sanitize_path_identifiers,
+    scrub_private_text,
     scrub_sensitive_fields,
     strip_hidden_html,
 )
@@ -1187,75 +1189,230 @@ def _thesis_search_header_field(label: Any) -> str | None:
     return max(matches, key=lambda item: item[0])[1]
 
 
-def parse_thesis_search_result_html(html: str) -> dict[str, Any]:
-    soup = BeautifulSoup(html, "html.parser")
-    table = soup.select_one("#tblList")
-    if table is None:
-        page_text = " ".join(soup.get_text(" ", strip=True).split())
-        if "對不起" in page_text or "網路問題" in page_text:
-            raise AppError(
-                "thesis_search_failed",
-                "URP 論文庫查詢端點回傳系統錯誤，暫無法執行關鍵字查詢。",
-                hint="可改用學院／學科瀏覽（faculty / subject）或直接查看論文詳情。",
-            )
-        raise AppError("urp_parse_error", "未能解析論文庫查詢結果。")
+_THESIS_ERROR = re.compile(
+    r"對不起|对不起|[網网][路絡络][問问][題题]|系[統统](?:[錯错][誤误]|[異异]常)|"
+    r"(?:查[詢询]|[檢检]索)(?:失[敗败]|(?:[發发]生)?[錯错][誤误])|"
+    r"\b(?:search failed|(?:internal server|system|network|search) error|service unavailable)\b",
+    re.I,
+)
+_THESIS_SEARCH_HEADING = re.compile(r"(?:(?:[檢检]索|查[詢询]|搜[尋寻索])[結结]果|search results)\s*$", re.I)
+_THESIS_EMPTY = re.compile(
+    r"(?:查[無无]|[沒没]有|[暫暂]?[無无]|未找到)(?:符合[條条]件的?)?(?:[資资]料|[記记][錄录]|"
+    r"[論论]文|(?:查[詢询])?[結结]果)|no (?:matching )?(?:records|results|data)(?: found| available in table)?",
+    re.I,
+)
+_THESIS_TOTAL = re.compile(
+    r"(?:共(?:[計计有]|找到)?|[總总][計计])\s*([0-9][0-9,]{0,18})\s*[筆笔條条篇項项]|"
+    r"\b(?:of|total\s*:?)\s*([0-9][0-9,]{0,18})\s*(?:entries|records|results|items)\b",
+    re.I,
+)
+_THESIS_PAGE = re.compile(
+    r"(?:第\s*|\bpage\s+)([0-9]{1,9})\s*(?:[頁页][\s,，]*共|of|/)\s*([0-9]{1,9})(?:\s*[頁页])?",
+    re.I,
+)
 
+
+class _ThesisTableBoundary(HTMLParser):
+    """Check the source before BeautifulSoup implicitly closes a truncated table."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth = 0
+        self.closed = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "table" and (self.depth or dict(attrs).get("id") == "tblList"):
+            self.depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "table" and self.depth:
+            self.depth -= 1
+            if not self.depth:
+                self.closed = True
+
+
+def _check_thesis_message(text: str) -> None:
+    # Inline markup can split a single CJK word into separate text nodes.
+    text = re.sub(r"(?<=[\u3400-\u9fff]) (?=[\u3400-\u9fff])", "", " ".join(text.split()))
+    if _THESIS_ERROR.search(text):
+        raise AppError(
+            "thesis_search_failed",
+            "URP 論文庫查詢端點回傳系統錯誤，無法確認本次結果。",
+            hint="可改用學院／學科瀏覽（faculty / subject）或直接查看論文詳情。",
+        )
+
+
+def _thesis_result_identifier(title_cell: Any) -> int | None:
+    links = title_cell.find_all("a", href=True)
+    if not links:
+        return None
+    error = AppError("urp_parse_error", "論文庫結果含無法確認的論文詳情連結。")
+    if len(links) != 1:
+        raise error
+    href = str(links[0]["href"])
+    try:
+        url = urlparse(href)
+    except ValueError as exc:
+        raise error from exc
+    trusted_url = url.scheme == "https" and url.netloc.lower() in {URP_HOST, f"{URP_HOST}:443"}
+    if (
+        href.startswith("//")
+        or any(ord(c) <= 0x20 for c in href)
+        or url.params
+        or ((url.scheme or url.netloc) and not trusted_url)
+    ):
+        raise error
+    match = re.fullmatch(r"(?:/thesisManagement/ThesBase/|/?)TopicDetail/([0-9]{1,19})/?", url.path)
+    if not match or not (identifier := int(match[1])):
+        raise error
+    return identifier
+
+
+def _thesis_coverage(
+    soup: BeautifulSoup, outside: str, count: int, category_count: int | None, explicit_empty: bool
+) -> dict[str, Any]:
+    """Only look for upstream paging evidence outside the bibliographic rows."""
+    totals = {int((match[1] or match[2]).replace(",", "")) for match in _THESIS_TOTAL.finditer(outside)}
+    reported = next(iter(totals)) if len(totals) == 1 else None
+    next_page = previous_page = False
+    for current, last in _THESIS_PAGE.findall(outside):
+        next_page |= int(current) < int(last)
+        previous_page |= int(current) > 1
+    for node in soup.select("a, link, button"):
+        if any(
+            item.has_attr("disabled")
+            or item.get("aria-disabled") == "true"
+            or "disabled" in item.get("class", [])
+            for item in (node, *node.parents)
+        ):
+            continue
+        classes = set(node.get("class", []))
+        rels = set(node.get("rel", [])) | classes
+        label = str(node.get("aria-label") or node.get_text(strip=True)).strip().casefold()
+        next_page |= "next" in rels or label in {"下一頁", "下一页", "next", "next page"}
+        previous_page |= bool(rels & {"prev", "previous"}) or label in {
+            "上一頁",
+            "上一页",
+            "prev",
+            "previous",
+        }
+    issues = []
+    if next_page:
+        issues.append("upstream_next_page")
+    if previous_page:
+        issues.append("upstream_previous_page")
+    if len(totals) > 1:
+        issues.append("conflicting_reported_totals")
+    if reported is not None and reported != count:
+        issues.append("reported_total_mismatch")
+    if category_count is not None and category_count != count:
+        issues.append("category_count_mismatch")
+    confirmed = explicit_empty or reported == count or category_count == count
+    return {
+        "scope": "fetched_result_table",
+        "fetched_count": count,
+        "reported_total": reported,
+        "category_count": category_count,
+        "has_next_page": next_page or None,
+        "has_previous_page": previous_page or None,
+        "complete": False if issues else True if confirmed else None,
+        "issues": issues,
+        "notice": "total_results 僅計已取得表格內的匹配筆數。offset 僅在此範圍分頁，未讀取其他頁或驗證全庫。",
+    }
+
+
+def parse_thesis_search_result_html(
+    html: str, *, include_coverage: bool = False, category_count: int | None = None
+) -> dict[str, Any]:
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
+    for hidden in soup.select('[aria-hidden="true"]'):
+        hidden.decompose()
+    tables = [table.extract() for table in soup.select("table#tblList")]
+    for table in tables:
+        for caption in table.find_all("caption"):
+            soup.append(caption.extract())
+    outside = " ".join(soup.get_text(" ", strip=True).split())
+    # A query such as "network error" may appear in a result heading. An
+    # explicit error banner still takes precedence, even beside that heading.
+    for alert in soup.select("[role=alert], .alert-danger, .error"):
+        _check_thesis_message(alert.get_text(" ", strip=True))
+    messages = []
+    for text in soup.strings:
+        heading = text.find_parent(["title", "h1", "h2", "h3", "h4", "h5", "h6"])
+        if heading and _THESIS_SEARCH_HEADING.search(heading.get_text(" ", strip=True)):
+            continue
+        messages.append(text)
+    _check_thesis_message(" ".join(messages))
+    boundary = _ThesisTableBoundary()
+    boundary.feed(html)
+    boundary.close()
+    if len(tables) != 1 or not boundary.closed or boundary.depth:
+        raise AppError("urp_parse_error", "無法確認完整且唯一的論文庫查詢結果表格。")
+    table = tables[0]
     table_rows = table.find_all("tr")
-    if not table_rows:
-        raise AppError("urp_parse_error", "論文庫查詢結果表格為空。")
+    if not table_rows or table.find("table"):
+        raise AppError("urp_parse_error", "論文庫查詢結果表格為空或結構異常。")
+    for message in table.select("[role=alert], .alert-danger, [colspan]"):
+        _check_thesis_message(message.get_text(" ", strip=True))
     headers = [
         _clean_text(cell.get_text(" ", strip=True), max_chars=50)
-        for cell in table_rows[0].find_all(["th", "td"])
+        for cell in table_rows[0].find_all(["th", "td"], recursive=False)
     ]
     col: dict[str, int] = {}
     for idx, name in enumerate(headers):
         field_name = _thesis_search_header_field(name)
         if field_name is not None and field_name not in col:
             col[field_name] = idx
-    if "title" not in col:
+    if "title" not in col or len(headers) < 4:
         raise AppError("urp_parse_error", "未能識別論文庫查詢結果的標題欄位。")
 
-    def _cell(cells: list[Any], field_name: str) -> Any:
+    def _cell_text(cells: list[Any], field_name: str, max_chars: int = 120) -> str:
         idx = col.get(field_name)
-        if idx is not None and idx < len(cells):
-            return cells[idx]
-        return None
+        if idx is None:
+            return ""
+        return _clean_text(cells[idx].get_text(" ", strip=True), max_chars=max_chars)
 
     results: list[dict[str, Any]] = []
+    explicit_empty = False
     rows = table_rows[1:]
     for row in rows:
         cells = row.find_all(["th", "td"], recursive=False)
-        if not cells:
+        if len(cells) == 1:
+            message = cells[0].get_text(" ", strip=True).strip("。.!！")
+            _check_thesis_message(message)
+            if len(rows) == 1 and _THESIS_EMPTY.fullmatch(message):
+                explicit_empty = True
+                continue
+        if len(cells) != len(headers) or any(
+            cell.get(attr, "1") != "1" for cell in cells for attr in ("colspan", "rowspan")
+        ):
+            raise AppError("urp_parse_error", "論文庫查詢結果有殘缺或錯位的資料列。")
+        if (
+            all(cell.name == "th" for cell in cells)
+            and [_clean_text(cell.get_text(" ", strip=True), max_chars=50) for cell in cells] == headers
+        ):
             continue
-        if all(cell.name == "th" for cell in cells):
-            continue
-        if len(cells) < 4:
-            continue
-        title_cell = _cell(cells, "title")
-        if title_cell is None:
-            continue
-        link = title_cell.find("a", href=True)
-        href = str(link.get("href") or "") if link is not None else ""
-        match = re.search(r"/TopicDetail/([0-9]+)", href)
-        thesis_id = int(match.group(1)) if match else None
-        fulltext_cell = _cell(cells, "fulltext")
-        fulltext_text = _clean_text(fulltext_cell.get_text(" ", strip=True), max_chars=120) if fulltext_cell else ""
-        author_cell = _cell(cells, "author")
-        advisor_cell = _cell(cells, "advisor")
-        year_cell = _cell(cells, "year")
-        degree_cell = _cell(cells, "degree")
+        title_cell = cells[col["title"]]
+        title = _clean_text(title_cell.get_text(" ", strip=True), max_chars=500)
+        if not re.sub(r"[\s\u200b-\u200f\ufeff]", "", title):
+            raise AppError("urp_parse_error", "論文庫查詢結果含空白題目。")
+        thesis_id = _thesis_result_identifier(title_cell)
         results.append(
             {
                 "thesis_id": thesis_id,
-                "title": _clean_text(title_cell.get_text(" ", strip=True), max_chars=500),
-                "author": _clean_text(author_cell.get_text(" ", strip=True), max_chars=120) if author_cell else "",
-                "advisor": _clean_text(advisor_cell.get_text(" ", strip=True), max_chars=120) if advisor_cell else "",
-                "year": _clean_text(year_cell.get_text(" ", strip=True), max_chars=20) if year_cell else "",
-                "degree": _clean_text(degree_cell.get_text(" ", strip=True), max_chars=40) if degree_cell else "",
-                "fulltext_status": fulltext_text,
+                "title": title,
+                "author": _cell_text(cells, "author"),
+                "advisor": _cell_text(cells, "advisor"),
+                "year": _cell_text(cells, "year", 20),
+                "degree": _cell_text(cells, "degree", 40),
+                "fulltext_status": _cell_text(cells, "fulltext"),
             }
         )
-    return {"total_results": len(results), "results": results}
+    coverage = _thesis_coverage(soup, outside, len(results), category_count, explicit_empty)
+    payload = {"total_results": len(results), "results": results}
+    if include_coverage or coverage["complete"] is not None:
+        payload["coverage"] = coverage
+    return payload
 
 
 def _normalize_thesis_detail_label(value: Any) -> str:
@@ -1462,11 +1619,29 @@ def parse_graduation_status(payload: Any) -> dict[str, Any]:
         if not isinstance(raw_status, str):
             raise AppError("urp_parse_error", error_message)
         status = raw_status.strip()
+        # Do not let key order or casing turn contradictory evidence into permission.
+        for key, value in payload.items():
+            if not isinstance(key, str):
+                continue
+            field = re.sub(r"[^a-z0-9]", "", key.casefold())
+            if (
+                field == "status"
+                and value not in (None, "")
+                and (not isinstance(value, str) or value.strip() != status)
+            ):
+                raise AppError("urp_parse_error", error_message)
+            if field in {"eligible", "iseligible", "downloadable", "candownload"} and (
+                not isinstance(value, bool) or value != (status == "graduated")
+            ):
+                raise AppError("urp_parse_error", error_message)
     elif isinstance(payload, str):
-        status = payload.strip().strip('"').strip()
+        status = payload.strip()
+        # Some deployments return a string enclosed in one additional quote pair.
+        if status.startswith('"') and status.endswith('"'):
+            status = status[1:-1].strip()
     else:
         raise AppError("urp_parse_error", error_message)
-    if not status or status.casefold() in {"null", "undefined", "none"}:
+    if not status or '"' in status or status.casefold() in {"null", "undefined", "none"}:
         raise AppError("urp_parse_error", error_message)
     if not status.isascii():
         raise AppError("urp_parse_error", error_message)
@@ -1495,15 +1670,20 @@ def parse_graduation_status(payload: Any) -> dict[str, Any]:
 
 
 def parse_graduation_documents(payload: Any) -> list[dict[str, Any]]:
+    error_message = "URP 畢業文件清單格式異常。"
     if not isinstance(payload, list):
-        raise AppError("unexpected_upstream_schema", "URP 畢業文件清單格式異常。")
+        raise AppError("unexpected_upstream_schema", error_message)
     documents: list[dict[str, Any]] = []
     for item in payload:
-        if not isinstance(item, dict):
-            continue
-        document_id = str(item.get("Para_PhsiName") or "").strip()
-        if not document_id:
-            continue
+        if not isinstance(item, dict) or not isinstance(item.get("Para_PhsiName"), str):
+            raise AppError("unexpected_upstream_schema", error_message)
+        # This identifier will be used as a single path component for issuance.
+        document_id = item["Para_PhsiName"].strip()
+        if not re.fullmatch(r"[\w~-][\w.~-]*", document_id):
+            raise AppError("unexpected_upstream_schema", error_message)
+        for key in ("Para_DispName", "Para_DispNameInEnglish"):
+            if item.get(key) is not None and not isinstance(item[key], str):
+                raise AppError("unexpected_upstream_schema", error_message)
         documents.append(
             {
                 "document_id": document_id,
@@ -1513,6 +1693,14 @@ def parse_graduation_documents(payload: Any) -> list[dict[str, Any]]:
             }
         )
     return scrub_sensitive_fields(documents)
+
+
+def sanitize_survey_text(value: str, max_chars: int = 300) -> str:
+    """Clean a whole bounded label before clipping it mid-address or mid-token."""
+    text = _clean_text(value[:4096], max_chars=4096)
+    text = scrub_private_text(text, "<redacted>")
+    text = re.sub(r"(?i)(?:\.\.?/|/|(?<![a-z0-9]))downloads?[/?#][^\s<>]+", "<redacted>", text)
+    return sanitize_student_text(text)[:max_chars]
 
 
 def _sanitize_survey_plan(item: Any) -> dict[str, Any]:
@@ -1533,26 +1721,75 @@ def _sanitize_survey_plan(item: Any) -> dict[str, Any]:
     for source, target in mapping:
         if source in item:
             value = item[source]
-            output[target] = _clean_text(value, max_chars=300) if isinstance(value, str) else value
+            if isinstance(value, str):
+                output[target] = sanitize_survey_text(value)
+            elif (type(value) is int and target != "name") or (
+                target == "is_expired" and isinstance(value, bool)
+            ):
+                output[target] = value
+
+    def target_fields(target: dict[str, Any]) -> dict[str, Any]:
+        tid = target.get("targetId")
+        if isinstance(tid, str):
+            tid = sanitize_survey_text(tid)
+        name = target.get("name")
+        return {
+            "target_id": tid if type(tid) in (int, str) else None,
+            "name": sanitize_survey_text(name, 200) if isinstance(name, str) else "",
+        }
+
     targets = item.get("targets")
     if isinstance(targets, dict):
-        output["target"] = {
-            "target_id": scrub_sensitive_fields(targets.get("targetId")),
-            "name": _clean_text(targets.get("name"), max_chars=200),
-        }
+        output["target"] = target_fields(targets)
     elif isinstance(targets, list):
-        output["targets"] = [
-            {
-                "target_id": scrub_sensitive_fields(target.get("targetId")),
-                "name": _clean_text(target.get("name"), max_chars=200),
-            }
-            for target in targets[:20]
-            if isinstance(target, dict)
-        ]
+        output["targets"] = [target_fields(t) for t in targets[:20] if isinstance(t, dict)]
+        if len(targets) > 20:
+            output["targets_truncated"] = True
     return scrub_sensitive_fields(output)
 
 
-def parse_survey_plans(payload: Any) -> list[dict[str, Any]]:
+def _check_student_survey_page(payload: dict[str, Any], count: int, *, depth: int = 0) -> None:
+    """Refuse to treat partial envelopes as a complete personal count."""
+    error = AppError("urp_parse_error", "URP 問卷清單不完整，無法確認問卷總數。")
+    if depth > 4:
+        raise error
+    for name, value in payload.items():
+        key = re.sub(r"[^a-z0-9]", "", str(name).casefold())
+        if key in {"meta", "metadata", "pagination", "paging", "pageinfo", "pager", "links"} or (
+            key == "page" and isinstance(value, dict)
+        ):
+            if not isinstance(value, dict):
+                raise error
+            _check_student_survey_page(value, count, depth=depth + 1)
+            continue
+        if key in {"items", "plans", "data"}:
+            continue
+        token = str(value).strip().casefold() if type(value) in (bool, str, int) else ""
+        if key in {"count", "total", "totalcount", "totalitems", "totalrecords", "totalelements"}:
+            complete = token == str(count)
+        elif key in {"pages", "pagecount", "totalpages", "lastpage"}:
+            complete = token == "1" or (token == "0" and not count)
+        elif key in {"page", "currentpage", "pagenumber", "pageno", "current"}:
+            complete = token == "1"
+        elif key in {"offset", "skip", "startindex", "pageindex"}:
+            complete = token == "0"
+        elif key in {
+            "hasmore", "hasmorepages", "hasnext", "hasnextpage", "hasprevious", "haspreviouspage", "truncated"
+        }:
+            complete = token in {"false", "0"}
+        elif key in {
+            "next", "nextpage", "nextpagetoken", "nextcursor", "continuationtoken", "previous", "nextpageurl"
+        }:
+            complete = value is None or value is False or value == ""
+        elif key in {"complete", "iscomplete", "islastpage"}:
+            complete = token in {"true", "1"}
+        else:
+            continue
+        if not complete:
+            raise error
+
+
+def parse_survey_plans(payload: Any, *, student_list: bool = False) -> list[dict[str, Any]]:
     if not isinstance(payload, (dict, list)):
         raise AppError("urp_parse_error", "URP 問卷端點回傳格式異常，無法確認問卷狀態。")
     if isinstance(payload, list):
@@ -1651,18 +1888,17 @@ def parse_survey_plans(payload: Any) -> list[dict[str, Any]]:
                     "urp_parse_error", "URP 問卷端點回傳錯誤資料，無法確認問卷狀態。"
                 )
 
-        list_value = next(
-            (
-                value
-                for target_key in ("items", "plans", "data")
-                for key, value in entries
-                if key == target_key and isinstance(value, list)
-            ),
-            None,
-        )
-        if list_value is not None:
-            items = list_value
-        elif not payload:
+        lists = [
+            value
+            for target_key in ("items", "plans", "data")
+            for key, value in entries
+            if key == target_key and isinstance(value, list)
+        ]
+        if student_list and len(lists) > 1:
+            raise AppError("urp_parse_error", "URP 回傳多個問卷清單，無法核實目前範圍。")
+        if lists:
+            items = lists[0]
+        elif not payload and not student_list:
             items = []
         else:
             # Whitelist: a non-empty envelope without a recognized list
@@ -1670,8 +1906,18 @@ def parse_survey_plans(payload: Any) -> list[dict[str, Any]]:
             # keys look like unknown error/message fields.
             raise AppError("urp_parse_error", "URP 問卷端點回傳格式異常，無法確認問卷狀態。")
     plans = [plan for plan in (_sanitize_survey_plan(item) for item in items) if plan]
-    if items and not plans:
+    # Gate the student page separately so the generic parser retains its
+    # legacy empty-envelope behavior. A hollow target is not a questionnaire.
+    if (items and not plans) or (
+        student_list
+        and (
+            len(plans) != len(items)
+            or any(not (plan.get("plan_id") or plan.get("name")) for plan in plans)
+        )
+    ):
         raise AppError("urp_parse_error", "URP 問卷清單缺少可辨識欄位，無法確認問卷狀態。")
+    if student_list and isinstance(payload, dict):
+        _check_student_survey_page(payload, len(plans))
     return plans
 
 

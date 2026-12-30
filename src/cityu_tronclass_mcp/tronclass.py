@@ -15,7 +15,7 @@ from .attendance import build_course_attendance
 from .config import APPS_PANEL_BASE_URL, TRONCLASS_HOST
 from .errors import AppError
 from .http_client import TronClassHttpClient, build_valid_cookies
-from .privacy import html_to_plain_text, normalize_key_name, sanitize_path_identifiers
+from .privacy import html_to_plain_text, normalize_key_name, sanitize_path_identifiers, scrub_private_text
 from .privacy import scrub_sensitive_fields as _scrub_sensitive_fields
 
 LOAD_APPS_UID_RE = re.compile(r"loadApps\([^,]+,\s*[^,]+,\s*['\"]([^'\"]+)['\"]")
@@ -189,22 +189,7 @@ def _declared_page_count(
     if raw_pages is None:
         raw_pages = payload.get("total_pages")
     if raw_pages is not None:
-        if isinstance(raw_pages, bool):
-            return 1
-        if isinstance(raw_pages, int):
-            parsed = raw_pages
-        elif isinstance(raw_pages, float):
-            if not raw_pages.is_integer():
-                return 1
-            parsed = int(raw_pages)
-        elif isinstance(raw_pages, str):
-            text = raw_pages.strip()
-            if not text.isascii() or not text.isdigit():
-                return 1
-            parsed = int(text)
-        else:
-            return 1
-        return max(1, parsed)
+        return max(1, _optional_nonnegative_int(raw_pages) or 1)
 
     total = _optional_nonnegative_int(payload.get("total"))
     if total is None or total <= 0:
@@ -230,7 +215,10 @@ def _optional_nonnegative_int(value: Any) -> int | None:
         text = value.strip()
         if not text.isascii() or not text.isdigit():
             return None
-        parsed = int(text)
+        try:
+            parsed = int(text)
+        except ValueError:  # Python bounds conversions of very long numeric strings.
+            return None
     else:
         return None
     return parsed if parsed >= 0 else None
@@ -381,66 +369,192 @@ def _sanitize_rollcall(item: Any) -> dict[str, Any]:
     return cleaned
 
 
+def _checked_listing(data: Any, context: str) -> dict[str, Any]:
+    """A successful HTTP status can still carry a rejection or an empty envelope."""
+    from .auth import _payload_indicates_error
+
+    payload = _ensure_dict(data, context)
+    if _payload_indicates_error(payload):
+        raise AppError("upstream_error", f"TronClass {context}回傳錯誤，無法核對資料。")
+    return payload
+
+
+def _discussion_id(value: Any) -> int:
+    parsed = _optional_nonnegative_int(value)
+    if not parsed:
+        raise AppError("unexpected_upstream_schema", "TronClass 討論識別碼格式有誤。")
+    return parsed
+
+
+def _discussion_metadata(
+    sources: tuple[dict[str, Any], ...], keys: tuple[str, ...], label: str, gaps: list[str]
+) -> int | None:
+    """Keep pagination and association metadata scalar and consistent across aliases."""
+    values = {
+        _optional_nonnegative_int(source[key])
+        for source in sources
+        for key in keys
+        if source.get(key) is not None
+    }
+    if None in values:
+        gaps.append(f"invalid_{label}")
+        values.discard(None)
+    if len(values) > 1:
+        gaps.append(f"conflicting_{label}")
+        return None
+    return next(iter(values), None)
+
+
+def _page_continuation(sources: tuple[dict[str, Any], ...], gaps: list[str]) -> bool | None:
+    """Check continuation hints without using a string's Python truth value."""
+    flags: set[bool] = set()
+    for source in sources:
+        for key in ("has_more", "hasMore"):
+            value = source.get(key)
+            if value is None:
+                continue
+            flag = str(value).strip().casefold()
+            if flag in {"true", "1", "false", "0"}:
+                flags.add(flag in {"true", "1"})
+            elif "invalid_has_more" not in gaps:
+                gaps.append("invalid_has_more")
+    if len(flags) > 1:
+        gaps.append("conflicting_has_more")
+        return None
+    return next(iter(flags), None)
+
+
+def _course_page_consistent(
+    payload: dict[str, Any], page: int, pages: int, row_count: int, totals: set[int]
+) -> bool:
+    """Validate every page without extending the fetch based on untrusted hints."""
+    sources = [payload]
+    for key in ("meta", "pagination"):
+        if key in payload:
+            if not isinstance(payload[key], dict):
+                return False
+            sources.append(payload[key])
+    gaps: list[str] = []
+    more = _page_continuation(tuple(sources), gaps)
+    if gaps or (more is not None and more != (page < pages)):
+        return False
+    for source in sources:
+        for key in ("page", "current_page", "currentPage"):
+            if key in source and _optional_nonnegative_int(source[key]) != page:
+                return False
+        for key in ("pages", "total_pages", "totalPages"):
+            if key in source:
+                count = _optional_nonnegative_int(source[key])
+                if count != pages and not (count == 0 and page == pages == 1 and not row_count):
+                    return False
+        for key in ("total", "total_count", "totalCount"):
+            if key in source:
+                total = _optional_nonnegative_int(source[key])
+                if total is None:
+                    return False
+                totals.add(total)
+        for key in ("page_size", "pageSize"):
+            if key in source and (_optional_nonnegative_int(source[key]) or 0) < max(row_count, 1):
+                return False
+        if source.get("truncated") not in (None, False, "", "false", "0"):
+            return False
+        for key in ("next_page", "nextPage"):
+            if key not in source:
+                continue
+            value = source[key]
+            if page < pages:
+                if _optional_nonnegative_int(value) != page + 1:
+                    return False
+            elif value not in (None, False, "", "false", "0"):
+                return False
+    return len(totals) <= 1
+
+
+def _check_topic_id(item: dict[str, Any], requested: int) -> None:
+    if "topic_id" in item and _discussion_id(item["topic_id"]) != requested:
+        raise AppError("topic_mismatch", "TronClass 回傳的主題或回覆與指定主題不一致。")
+
+
+def _discussion_deleted(item: dict[str, Any]) -> bool:
+    return any(
+        value == 1 or (isinstance(value, str) and value.strip().casefold() in {"true", "1", "yes"})
+        for value in (item.get("is_deleted"), item.get("deleted"))
+    )
+
+
+def _discussion_fields(item: dict[str, Any], *, topic: bool) -> dict[str, Any]:
+    """Copy only supported scalar values, rejecting embedded identity objects."""
+    output: dict[str, Any] = {}
+    numeric = ("like_count",)
+    flags = ("is_deleted",)
+    if topic:
+        numeric += ("group_id", "activity_id", "category_id", "reply_count", "unread_reply_count")
+        flags += ("has_matched_replies", "is_pinned", "is_essence", "is_closed")
+    else:
+        numeric += ("topic_id",)
+    for key in numeric:
+        if key in item:
+            output[key] = _optional_nonnegative_int(item[key])
+    for key in flags:
+        if isinstance(item.get(key), bool):
+            output[key] = item[key]
+    for key in ("created_at", "updated_at"):
+        value = item.get(key)
+        if isinstance(value, str):
+            output[key] = scrub_private_text(value[:100])
+        elif type(value) in (float, int):
+            output[key] = value
+    text_fields = ("title", "content") if topic else ("content",)
+    for key in text_fields:
+        if isinstance(item.get(key), str):
+            output[key] = scrub_private_text(html_to_plain_text(item[key], max_chars=4000))
+    if isinstance(item.get("uploads"), list):
+        output["attachment_count"] = len(item["uploads"])
+    return output
+
+
 def _sanitize_discussion_topic(item: Any) -> dict[str, Any]:
     if not isinstance(item, dict):
         return {}
     output: dict[str, Any] = {}
-    field_map = (
-        ("id", "topic_id"),
-        ("title", "title"),
-        ("created_at", "created_at"),
-        ("updated_at", "updated_at"),
-        ("group_id", "group_id"),
-        ("activity_id", "activity_id"),
-        ("category_id", "category_id"),
-        ("reply_count", "reply_count"),
-        ("unread_reply_count", "unread_reply_count"),
-        ("like_count", "like_count"),
-        ("has_matched_replies", "has_matched_replies"),
-        ("is_pinned", "is_pinned"),
-        ("is_essence", "is_essence"),
-        ("is_closed", "is_closed"),
-    )
-    for source, target in field_map:
-        if source in item:
-            output[target] = _scrub_sensitive_fields(item[source])
-    if isinstance(item.get("content"), str):
-        output["content"] = html_to_plain_text(item["content"], max_chars=4000)
-    uploads = item.get("uploads")
-    if isinstance(uploads, list):
-        output["attachment_count"] = len(uploads)
+    if "id" in item or "topic_id" in item:
+        output["topic_id"] = _discussion_id(item.get("id", item.get("topic_id")))
+        _check_topic_id(item, output["topic_id"])
+    if _discussion_deleted(item):
+        return {**output, "is_deleted": True}
+    output.update(_discussion_fields(item, topic=True))
     return output
 
 
-def _sanitize_discussion_reply(item: Any, *, depth: int = 0) -> dict[str, Any]:
-    if not isinstance(item, dict) or depth > 2:
+def _sanitize_discussion_reply(
+    item: Any, *, topic_id: int, gaps: list[str], depth: int = 0
+) -> dict[str, Any]:
+    if not isinstance(item, dict):
         return {}
+    _check_topic_id(item, topic_id)
     output: dict[str, Any] = {}
-    field_map = (
-        ("id", "reply_id"),
-        ("topic_id", "topic_id"),
-        ("created_at", "created_at"),
-        ("updated_at", "updated_at"),
-        ("like_count", "like_count"),
-        ("is_deleted", "is_deleted"),
-    )
-    for source, target in field_map:
-        if source in item:
-            output[target] = _scrub_sensitive_fields(item[source])
-    if isinstance(item.get("content"), str):
-        output["content"] = html_to_plain_text(item["content"], max_chars=4000)
-    uploads = item.get("uploads")
-    if isinstance(uploads, list):
-        output["attachment_count"] = len(uploads)
+    if item.get("id") is not None:
+        output["reply_id"] = _discussion_id(item["id"])
+    if _discussion_deleted(item):
+        return {**output, "is_deleted": True}
+    output.update(_discussion_fields(item, topic=False))
     comments = item.get("comments")
-    if isinstance(comments, list):
+    if isinstance(comments, list) and comments and depth >= 2:
+        gaps.append("truncated_comments")
+        output["comments"] = []
+    elif isinstance(comments, list):
         output["comments"] = [
             entry
             for entry in (
-                _sanitize_discussion_reply(comment, depth=depth + 1) for comment in comments
+                _sanitize_discussion_reply(comment, topic_id=topic_id, gaps=gaps, depth=depth + 1)
+                for comment in comments
             )
             if entry
         ]
+        if len(output["comments"]) != len(comments):
+            gaps.append("invalid_comment")
+    elif comments is not None:
+        gaps.append("invalid_comment")
     return output
 
 
@@ -1019,6 +1133,8 @@ class TronClassClient:
 
         all_courses: list[Any] = []
         seen_course_ids: set[str] = set()
+        totals: set[int] = set()
+        consistent = True
         seen_page_fingerprints: set[str] = set()
         source_url = ""
         declared_pages = 1
@@ -1030,7 +1146,7 @@ class TronClassClient:
             data, page_source_url = self.http.get_json("/api/my-courses", params=page_params)
             if page == 1:
                 source_url = page_source_url
-            payload = _ensure_dict(data, "課程列表")
+            payload = _checked_listing(data, "課程列表")
             page_courses = payload.get("courses")
             if not isinstance(page_courses, list):
                 raise AppError("unexpected_upstream_schema", "TronClass 課程列表缺少 courses 陣列。")
@@ -1049,6 +1165,8 @@ class TronClassClient:
                         "unexpected_upstream_schema",
                         f"TronClass 課程列表宣稱共 {declared_total} 門課程，超出安全上限。",
                     )
+            if not _course_page_consistent(payload, page, declared_pages, len(page_courses), totals):
+                consistent = False
             page_fingerprint = hashlib.sha256(
                 json.dumps(
                     page_courses,
@@ -1062,9 +1180,15 @@ class TronClassClient:
             added = 0
             for item in page_courses:
                 identity = _course_record_identity(item)
-                if identity is not None:
+                if identity is None:
+                    consistent = False
+                else:
                     if identity in seen_course_ids:
+                        # A repeated course can hide a missing course on a shifting page.
+                        consistent = False
                         continue
+                    if "id" in item and "course_id" in item and str(item["course_id"]) != identity:
+                        consistent = False
                     seen_course_ids.add(identity)
                 all_courses.append(item)
                 added += 1
@@ -1083,9 +1207,11 @@ class TronClassClient:
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(courses),
-            "complete": page > declared_pages and (
-                declared_total == len(courses) if declared_total is not None
-                else "pages" in payload or "total_pages" in payload or len(page_courses) < safe_page_size
+            "complete": consistent and page > declared_pages and (
+                totals == {len(courses)} if totals else (
+                    "pages" in payload or "total_pages" in payload
+                    or len(page_courses) < min(safe_page_size, _declared_page_size(payload) or safe_page_size)
+                )
             ),
             "courses": _scrub_sensitive_fields(courses),
         }
@@ -1598,6 +1724,8 @@ class TronClassClient:
         }
 
     def list_course_discussions(self, course_id: int) -> dict[str, Any]:
+        if course_id <= 0:
+            raise AppError("invalid_course_id", "課程 ID 必須為正整數。")
         data, source_url = self.http.get_json(
             f"/api/courses/{course_id}/topic-categories",
             params={
@@ -1605,16 +1733,25 @@ class TronClassClient:
                 "include_group_topic_categories": "True",
             },
         )
-        payload = _ensure_dict(data, "課程討論區")
+        payload = _checked_listing(data, "課程討論區")
+        _verified_course_id(course_id, payload)
         categories = payload.get("topic_categories")
-        if not isinstance(categories, list):
+        if not isinstance(categories, list) or any(not isinstance(item, dict) for item in categories):
             raise AppError("unexpected_upstream_schema", "TronClass 討論區缺少 topic_categories 陣列。")
+        safe_categories = _scrub_sensitive_fields(categories)
+        for item in safe_categories:
+            _verified_course_id(course_id, item)
+            if isinstance(item.get("title"), str):
+                item["title"] = scrub_private_text(html_to_plain_text(item["title"], max_chars=4000))
+            if "activity_id" in item:
+                item["activity_id"] = _optional_nonnegative_int(item["activity_id"])
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(categories),
-            "topic_categories": _scrub_sensitive_fields(categories),
+            "access_verified": False,
+            "topic_categories": safe_categories,
         }
 
     def list_discussion_topics(
@@ -1643,25 +1780,68 @@ class TronClassClient:
                 "conditions": json.dumps(conditions, ensure_ascii=False),
             },
         )
-        payload = _ensure_dict(data, "討論區主題")
+        payload = _checked_listing(data, "討論區主題")
         result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
-        raw_topics = result.get("topics") if isinstance(result, dict) else None
+        sources = (payload, result) if result is not payload else (payload,)
+        raw_topics = result.get("topics")
         if not isinstance(raw_topics, list):
             raise AppError("unexpected_upstream_schema", "TronClass 討論區回傳缺少 topics 陣列。")
-        topics = [_sanitize_discussion_topic(item) for item in raw_topics if isinstance(item, dict)]
-        activity_id = payload.get("activity_id")
-        if activity_id is None and isinstance(result, dict):
-            activity_id = result.get("activity_id")
+        rows = [item for item in raw_topics if isinstance(item, dict)]
+        verified_course = _verified_course_id(course_id, *sources)
+        for row in rows:
+            _verified_course_id(course_id, row)
+        for source in (*sources, *rows):
+            if "category_id" in source and _discussion_id(source["category_id"]) != category_id:
+                raise AppError("category_mismatch", "TronClass 回傳的討論區分類與指定分類不一致。")
+        topics = [_sanitize_discussion_topic(item) for item in rows]
+        gaps: list[str] = []
+        topic_ids = [row["topic_id"] for row in topics if "topic_id" in row]
+        if len(topic_ids) != len(raw_topics):
+            gaps.append("invalid_topic")
+        if len(topic_ids) != len(set(topic_ids)):
+            gaps.append("duplicate_topic")
+        page_number = _discussion_metadata(sources, ("page",), "page", gaps)
+        pages = _discussion_metadata(sources, ("pages", "total_pages"), "pages", gaps)
+        total = _discussion_metadata(sources, ("total", "total_count"), "topic_totals", gaps)
+        activity_id = _discussion_metadata(sources, ("activity_id",), "activity_id", gaps)
+        declared_more = _page_continuation(sources, gaps)
+        if declared_more is not None and (
+            (pages is not None and declared_more != (safe_page < pages))
+            or (total is not None and safe_page == 1 and declared_more != (len(raw_topics) < total))
+        ):
+            gaps.append("conflicting_has_more")
+        if (page_number is not None and page_number != safe_page) or (
+            raw_topics and pages is not None and safe_page > pages
+        ):
+            gaps.append("page_mismatch")
+        # Do not assume the server honoured the requested page size. A zero-result
+        # listing may report either zero pages or one empty page.
+        if not raw_topics and (
+            declared_more is True
+            or (pages is not None and pages > 1 and safe_page <= pages)
+            or (safe_page == 1 and total)
+        ):
+            gaps.append("empty_topic_page")
+        if total is not None and (
+            total < len(raw_topics)
+            or (raw_topics and pages == safe_page == 1 and total != len(raw_topics))
+            or (pages is not None and pages > 1 and total < pages)
+        ):
+            gaps.append("total_mismatch")
         return {
             "ok": True,
-            "source_url": source_url,
+            # The upstream conditions query contains the student's search text.
+            "source_url": source_url.partition("?")[0] if keyword.strip() else source_url,
             "fetched_at": _now_iso(),
-            "course_id": _verified_course_id(course_id, payload, result),
+            "course_id": verified_course,
             "category_id": category_id,
             "activity_id": activity_id,
             "page": safe_page,
             "page_size": safe_size,
-            "pages": result.get("pages") if isinstance(result, dict) else None,
+            "pages": pages,
+            "source_total": total,
+            "page_complete": not gaps,
+            "gaps": gaps,
             "count": len(topics),
             "topics": topics,
         }
@@ -1686,22 +1866,34 @@ class TronClassClient:
                 "limit": safe_limit,
             },
         )
-        payload = _ensure_dict(data, "討論主題")
+        payload = _checked_listing(data, "討論主題")
         topic = _sanitize_discussion_topic(payload)
+        if "topic_id" in topic and topic["topic_id"] != topic_id:
+            raise AppError("topic_mismatch", "TronClass 回傳的主題與指定主題不一致。")
+        if topic.get("is_deleted"):
+            raise AppError("not_found", "TronClass 討論主題已刪除。")
+        if not topic and not isinstance(payload.get("replies"), list):
+            raise AppError("unexpected_upstream_schema", "TronClass 回傳缺少可核對的討論主題資料。")
+        gaps: list[str] = []
+        if "topic_id" not in topic:
+            gaps.append("missing_topic_id")
         replies_out: list[dict[str, Any]] = []
         raw_replies = payload.get("replies")
         page_replies: list[Any] = []
-        declared_total_replies: int | None = None
-        for key in (
-            "reply_count",
-            "total_replies",
-            "total_reply_count",
-            "total",
-            "total_count",
-        ):
-            declared_total_replies = _optional_nonnegative_int(payload.get(key))
-            if declared_total_replies is not None:
-                break
+        declared_total_replies = _discussion_metadata(
+            (payload,),
+            ("reply_count", "total_replies", "total_reply_count", "total", "total_count"),
+            "reply_totals",
+            gaps,
+        )
+        declared_offset = _discussion_metadata((payload,), ("offset",), "offset", gaps)
+        declared_page = _discussion_metadata((payload,), ("page",), "page", gaps)
+        declared_pages = _discussion_metadata((payload,), ("pages", "total_pages"), "pages", gaps)
+        declared_more = _page_continuation((payload,), gaps)
+        if declared_offset is not None and declared_offset != safe_offset:
+            gaps.append("offset_mismatch")
+        if safe_offset == 0 and declared_page is not None and declared_page != 1:
+            gaps.append("page_mismatch")
         local_truncated = False
         offset_ignored = False
         if isinstance(raw_replies, list):
@@ -1726,11 +1918,18 @@ class TronClassClient:
             replies_out = [
                 entry
                 for entry in (
-                    _sanitize_discussion_reply(reply)
+                    _sanitize_discussion_reply(reply, topic_id=topic_id, gaps=gaps)
                     for reply in page_replies
                 )
                 if entry
             ]
+        else:
+            gaps.append("missing_replies")
+        reply_ids = [row["reply_id"] for row in replies_out if "reply_id" in row]
+        if len(reply_ids) != len(page_replies):
+            gaps.append("invalid_reply")
+        if len(reply_ids) != len(set(reply_ids)):
+            gaps.append("duplicate_reply")
         explicit_has_more = payload.get("has_more")
         if isinstance(explicit_has_more, bool):
             has_more = explicit_has_more
@@ -1742,14 +1941,41 @@ class TronClassClient:
             has_more = local_truncated
         if not page_replies:
             has_more = False
+            if declared_more is True:
+                gaps.append("empty_continuation")
+        # A server may supply one complete page that has to be sliced locally.
+        # In that case the local continuation is independent of its page count.
+        if not offset_ignored and not local_truncated:
+            if declared_more is not None and declared_more != has_more:
+                gaps.append("conflicting_has_more")
+            page = declared_page if declared_page is not None else (1 if safe_offset == 0 else None)
+            if declared_pages is not None and page is not None and (
+                (page_replies and page > declared_pages) or has_more != (page < declared_pages)
+            ):
+                gaps.append("conflicting_pages")
+        if declared_total_replies is not None:
+            consumed = safe_offset + len(page_replies)
+            if (page_replies and consumed > declared_total_replies) or (
+                has_more != (consumed < declared_total_replies)
+            ):
+                gaps.append("total_mismatch")
+        elif not isinstance(explicit_has_more, bool):
+            gaps.append("unknown_reply_total")
         return {
             "ok": True,
+            "trust": "external",
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "topic": topic,
             "offset": safe_offset,
             "limit": safe_limit,
             "has_more": has_more,
+            "next_offset": safe_offset + len(page_replies) if has_more else None,
+            "source_total": declared_total_replies,
+            "topic_identity_verified": "topic_id" in topic,
+            "replies_available": isinstance(raw_replies, list),
+            "complete": safe_offset == 0 and not has_more and not gaps,
+            "gaps": list(dict.fromkeys(gaps)),
             "reply_count": len(replies_out),
             "replies": replies_out,
         }

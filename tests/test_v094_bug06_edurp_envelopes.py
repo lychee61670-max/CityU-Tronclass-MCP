@@ -207,7 +207,12 @@ def _evaluation_client(seme_payload: Any) -> UrpServicesClient:
                     }
                 ],
             )
+        if path == "/survey-management-api/api/system-setting":
+            assert request.url.params["keys"] == "Survey.IsShowExpiredSurvey"
+            return httpx.Response(200, json={"surveyIsShowExpiredSurvey": "true"})
         if path == "/survey-service-api/api/v1/plans/me":
+            pytest.fail("Unexpected general survey-history request")
+        if path == "/survey-service-api/api/v1/plans/me/expired":
             return httpx.Response(
                 200,
                 json=[
@@ -247,9 +252,12 @@ def test_bug06_seme_type_accepts_non_empty_string_or_non_bool_int(
 
     assert result["semester_type"] == expected_type
     assert result["semester_type_available"] is True
-    assert result["available"] is True
+    assert result["available"] is False
+    assert result["pending_available"] is True
     assert result["pending_count"] == 1
-    assert result["completed_count"] == 1
+    assert result["expired_available"] is True
+    assert result["expired_count"] == 1
+    assert result["completed_count"] == 0
 
 
 @pytest.mark.parametrize(
@@ -279,7 +287,8 @@ def test_bug06_seme_type_rejects_non_string_or_bool_payload_without_losing_pendi
     assert result["semester_type_available"] is False
     assert result["available"] is False
     assert result["pending_count"] == 1
-    assert result["history_available"] is True
+    assert result["expired_available"] is True
+    assert result["history_available"] is False
 
 
 @pytest.mark.parametrize(
