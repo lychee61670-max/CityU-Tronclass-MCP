@@ -24,6 +24,8 @@ from .http_client import (
     get_shared_rate_limiter,
     request_get_with_retry,
 )
+from .privacy import strip_hidden_html
+from .search_text import search_key
 
 REGISTRY_CATEGORY_BY_LANG: dict[str, int | None] = {
     "zh": 22,  # 通知公告
@@ -33,17 +35,24 @@ REGISTRY_CATEGORY_BY_LANG: dict[str, int | None] = {
 DOC_EXTENSIONS = (".pdf", ".doc", ".docx", ".xls", ".xlsx")
 
 
+def registry_search_key(value: str) -> str:
+    """Fold Registry terminology for local comparisons while preserving official wording."""
+    # The Registry uses both 成績覆核 (link) and 成績複核 (filename).
+    folded = search_key(value).replace(" ", "").replace("覆核", "复核").replace("选课", "选科")
+    return folded.replace("加/退选", "加选/退选").replace("加退选", "加选/退选")
+
+
 def _strip_html(raw_html: str) -> str:
     if not raw_html:
         return ""
-    soup = BeautifulSoup(raw_html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(raw_html), "html.parser")
     return " ".join(soup.get_text(" ", strip=True).split())
 
 
 def _extract_doc_attachments(raw_html: str, *, base_url: str = REGISTRY_FORMS_URL) -> list[dict[str, str]]:
     if not raw_html:
         return []
-    soup = BeautifulSoup(raw_html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(raw_html), "html.parser")
     attachments: list[dict[str, str]] = []
     by_url: dict[str, dict[str, str]] = {}
     explicit_title_urls: set[str] = set()
@@ -122,7 +131,7 @@ def parse_registry_post(post: dict[str, Any], *, include_full_content: bool = Fa
         "attachments": _extract_doc_attachments(content_raw, base_url=link or REGISTRY_FORMS_URL),
     }
     if include_full_content:
-        soup = BeautifulSoup(content_raw, "html.parser")
+        soup = BeautifulSoup(strip_hidden_html(content_raw), "html.parser")
         lines = [" ".join(line.split()) for line in soup.stripped_strings]
         item["content_text"] = "\n".join(line for line in lines if line)
     return item
@@ -263,9 +272,10 @@ def list_registry_notices(
 
     notices = [parse_registry_post(p, include_full_content=False) for p in posts if isinstance(p, dict)]
     total = _wp_header_count(resp, "x-wp-total")
+    total_pages = _wp_header_count(resp, "x-wp-totalpages")
+    pagination_known = total is not None and total_pages is not None
     if total is None:
         total = len(notices)
-    total_pages = _wp_header_count(resp, "x-wp-totalpages")
     if total_pages is None:
         total_pages = 1
 
@@ -278,6 +288,7 @@ def list_registry_notices(
         "page_size": safe_size,
         "total": total,
         "total_pages": total_pages,
+        "pagination_known": pagination_known,
         "count": len(notices),
         "notices": notices,
         "out_of_range": False,
@@ -323,13 +334,13 @@ def parse_registry_forms_html(
 ) -> list[dict[str, str]]:
     """Extract official downloadable application forms from Registry downloads page."""
     forms = _extract_doc_attachments(html, base_url=source_url)
-    kw = keyword.strip().lower()
+    kw = registry_search_key(keyword)
     if kw:
         forms = [
             f
             for f in forms
-            if kw in f["title"].lower()
-            or kw in unquote(Path(urlparse(f["url"]).path).name).lower()
+            if kw in registry_search_key(f["title"])
+            or kw in registry_search_key(unquote(Path(urlparse(f["url"]).path).name))
         ]
     return forms
 

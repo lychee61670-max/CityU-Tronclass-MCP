@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -10,6 +11,7 @@ from urllib.parse import urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from .academic_progress import credit_summary, grade_status, payment_evidence
 from .config import URP_HOST
 from .errors import AppError
 from .http_client import is_login_redirect_url
@@ -55,6 +57,11 @@ NON_GPA_GRADES = frozenset(
         "u",
         "tr",
         "transfer",
+        "ct",
+        "dx",
+        "x",
+        "及格",
+        "不及格",
         "合格",
         "不合格",
         "通過",
@@ -80,7 +87,8 @@ def _to_float_or_none(value: str) -> float | None:
     if not cleaned or not FLOAT_RE.match(cleaned):
         return None
     try:
-        return float(cleaned)
+        number = float(cleaned)
+        return number if math.isfinite(number) else None
     except ValueError:
         return None
 
@@ -137,7 +145,7 @@ def _normalize_semester_key(value: str) -> str:
 
 def parse_academic_records_html(html: str) -> dict[str, Any]:
     """Parse URP `scorehistory.aspx` without retaining student ID or name."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
     outer = soup.select_one("table.detailtable.table-primary")
     if outer is None:
         raise AppError("urp_parse_error", "未能解析歷年成績表格結構。")
@@ -145,12 +153,14 @@ def parse_academic_records_html(html: str) -> dict[str, Any]:
     semesters: list[dict[str, Any]] = []
     current_sem_label = ""
     official_cum_gpa: float | None = None
+    explicit_gpas: list[float | None] = []
 
     total_credits = 0.0
     graded_credits = 0.0
     weighted_gpa_sum = 0.0
     pending_count = 0
     total_courses = 0
+    skipped_rows = 0
 
     for tr in _table_direct_rows(outer):
         inner = tr.select_one("table.inner")
@@ -164,8 +174,11 @@ def parse_academic_records_html(html: str) -> dict[str, Any]:
                 # Skip header rows (any <th> cells and no <td> data cells).
                 if row.find("th") is not None and row.find("td") is None:
                     continue
-                cells = [" ".join(c.get_text(" ", strip=True).split()) for c in row.find_all(["th", "td"])]
-                if len(cells) < 6:
+                cells = [
+                    sanitize_student_text(_cell_text_without_nested_tables(c))
+                    for c in row.find_all(["th", "td"], recursive=False)
+                ]
+                if not any(cells):
                     continue
                 code_lower = cells[0].strip().lower()
                 if code_lower in {
@@ -179,31 +192,32 @@ def parse_academic_records_html(html: str) -> dict[str, Any]:
                     "course_code",
                 }:
                     continue
+                if len(cells) < 6 or not (cells[0] or cells[1]):
+                    # A partial page must not replace a complete snapshot,
+                    # or appear to establish that all results are released.
+                    skipped_rows += 1
+                    continue
                 code, name, ctype, cr_raw, grade = cells[0], cells[1], cells[2], cells[3], cells[4]
                 gpa_raw = cells[5]
                 remark = cells[6] if len(cells) > 6 else ""
 
                 cr = _to_float_or_none(cr_raw)
                 gpa = _to_float_or_none(gpa_raw)
-                grade_clean = grade.strip()
-                grade_lower = grade_clean.lower()
-                is_pending = (
-                    not grade_clean
-                    or grade_lower in {"--", "pending"}
-                    or any(label in grade_clean for label in ("尚無成績", "尚无成绩", "暫無成績", "暂无成绩"))
-                )
-                if is_pending:
+                status = grade_status(grade, name, ctype)
+                is_pending = status == "pending"
+                if is_pending or (gpa is not None and gpa > 4):
                     gpa = None
+                include_gpa = (
+                    cr is not None and gpa is not None
+                    and status not in {"pending", "in_progress", "deferred", "transferred", "exempt", "inactive"}
+                    and grade.strip().casefold() not in NON_GPA_GRADES
+                )
 
                 total_courses += 1
                 if cr is not None:
                     total_credits += cr
                     sem_credits += cr
-                    if (
-                        gpa is not None
-                        and not is_pending
-                        and grade_lower not in NON_GPA_GRADES
-                    ):
+                    if include_gpa and gpa is not None:
                         graded_credits += cr
                         weighted_gpa_sum += cr * gpa
                         sem_graded_credits += cr
@@ -218,7 +232,9 @@ def parse_academic_records_html(html: str) -> dict[str, Any]:
                         "course_type": ctype,
                         "credits": cr if cr is not None else cr_raw,
                         "grade": grade,
+                        "grade_status": status,
                         "gpa": gpa,
+                        "gpa_included": include_gpa,
                         "remark": remark,
                     }
                 )
@@ -235,28 +251,45 @@ def parse_academic_records_html(html: str) -> dict[str, Any]:
             )
             continue
 
-        direct_cells = [
-            " ".join(c.get_text(" ", strip=True).split())
-            for c in tr.find_all(["th", "td"], recursive=False)
-        ]
+        cells_in_row = tr.find_all(["th", "td"], recursive=False)
+        direct_cells = [sanitize_student_text(_cell_text_without_nested_tables(c)) for c in cells_in_row]
+        # The live score-history footer has three cells; the middle one
+        # carries class totalgpa. Other arbitrary numeric cells are not a GPA.
+        for cell, value in zip(cells_in_row, direct_cells, strict=True):
+            if "totalgpa" in cell.get("class", []):
+                explicit_gpas.append(_to_float_or_none(value))
         if len(direct_cells) == 1:
             txt = direct_cells[0]
             maybe_gpa = _to_float_or_none(txt)
-            if maybe_gpa is not None:
+            if maybe_gpa is not None and maybe_gpa <= 4:
                 official_cum_gpa = maybe_gpa
             elif txt and "科目代碼" not in txt:
                 current_sem_label = txt
 
+    if explicit_gpas:
+        official_cum_gpa = explicit_gpas[0] if len(set(explicit_gpas)) == 1 else None
+        if official_cum_gpa is not None and official_cum_gpa > 4:
+            official_cum_gpa = None
     note_el = soup.select_one("#ContentPlaceHolder1_lblMessage")
-    note = " ".join(note_el.get_text(" ", strip=True).split()) if note_el else ""
+    note = sanitize_student_text(" ".join(note_el.get_text(" ", strip=True).split())) if note_el else ""
     computed_gpa = round(weighted_gpa_sum / graded_credits, 3) if graded_credits > 0 else None
+    empty_terms = sum(not term["courses"] for term in semesters)
+    coverage_complete = bool(semesters) and not (empty_terms or skipped_rows)
 
     return {
+        "coverage": {
+            "complete": coverage_complete,
+            "skipped_rows": skipped_rows,
+            "empty_semesters": empty_terms,
+            "scope": "僅核對本次成績表的可見資料行。空表或欄位不足時，不代表無成績或已全部公布。",
+        },
+        "truncated": not coverage_complete,
         "semester_count": len(semesters),
         "course_count": total_courses,
         "pending_count": pending_count,
         "total_credits": round(total_credits, 2),
         "graded_credits": round(graded_credits, 2),
+        "credit_summary": credit_summary(semesters),
         "official_cumulative_gpa": official_cum_gpa,
         "computed_cumulative_gpa": computed_gpa,
         "note": note,
@@ -400,14 +433,39 @@ def _is_course_selection_total_row(cell_elements: list[Any], cells: list[str]) -
     return sum(bool(cell) for cell in cells) <= 3
 
 
+def _selection_term(header: Any) -> dict[str, str]:
+    """Read only the visible term label, never the whole student header or print date."""
+    labels = set()
+    for cell in header.find_all(["th", "td"], recursive=False):
+        text = "".join(_cell_text_without_nested_tables(cell).split())
+        labels.update(
+            re.findall(
+                r"(?<!\d)(20[0-9]{2})[/／-](20[0-9]{2})[學学]年度?第([一二三四])[學学]期",
+                text,
+            )
+        )
+    if len(labels) != 1:
+        return {}
+    year, end, number = labels.pop()
+    if int(end) != int(year) + 1:
+        return {}
+    return {
+        "academic_year": year,
+        "semester_label": f"第{number}學期",
+        # Other tracks may label a term differently from the URP timetable.
+        "semester_code": {"一": "10:10", "二": "10:20"}.get(number, ""),
+    }
+
+
 def parse_course_selection_html(html: str) -> dict[str, Any]:
     """Parse URP `StudentClassList` (#tblStepResultList), stripping student ID and name."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
     table = soup.select_one("#tblStepResultList")
     if table is None:
         raise AppError("urp_parse_error", "未能解析選科小表表格（#tblStepResultList）。")
 
     rows = _table_direct_rows(table)
+    term = _selection_term(rows[0]) if rows else {}
     program_grade = ""
     printed_date = ""
     if rows:
@@ -433,18 +491,21 @@ def parse_course_selection_html(html: str) -> dict[str, Any]:
 
     courses: list[dict[str, Any]] = []
     total_credits = 0.0
+    skipped_rows = 0
     for row in rows[1:]:
         if row.find_parent("tfoot") is not None or row.find_parent("thead") is not None:
             continue
         cell_elements = row.find_all(["th", "td"], recursive=False)
         if not cell_elements or all(cell.name == "th" for cell in cell_elements):
             continue
-        cells = [" ".join(cell.get_text(" ", strip=True).split()) for cell in cell_elements]
-        if len(cells) < 7:
-            continue
+        cells = [sanitize_student_text(_cell_text_without_nested_tables(cell)) for cell in cell_elements]
         if _is_course_selection_header_row(cells) or _is_course_selection_total_row(
             cell_elements, cells
         ):
+            continue
+        if len(cells) < 7:
+            if any(cells):
+                skipped_rows += 1
             continue
         cr = _to_float_or_none(cells[3])
         if cr is not None:
@@ -463,8 +524,11 @@ def parse_course_selection_html(html: str) -> dict[str, Any]:
         )
 
     return {
+        **term,
         "program_grade": program_grade,
         "printed_date": printed_date,
+        "complete": bool(courses) and skipped_rows == 0,
+        "skipped_rows": skipped_rows,
         "course_count": len(courses),
         "total_credits": round(total_credits, 2),
         "courses": courses,
@@ -631,6 +695,7 @@ def parse_study_map_html(html: str) -> dict[str, Any]:
     return {
         "program_name": program_name,
         "published": published,
+        "publication_state": "published" if published else ("unpublished" if page_unpublished else "unknown"),
         "message": message,
         "tables": tables_data,
     }
@@ -812,6 +877,7 @@ def _parse_tuition_bills_soup(soup: BeautifulSoup) -> dict[str, Any]:
         "semester_label": sem_opt.get_text(" ", strip=True) if sem_opt else "",
         "bill_count": len(bills),
         "bills": bills,
+        "payment_evidence": payment_evidence(bills, len(uploads)),
         "uploaded_receipt_count": len(uploads),
         "uploaded_receipts": uploads,
     }
@@ -903,7 +969,7 @@ class UrpRecordsMixin(UrpBaseClient):
         with self._session_client() as client:
             resp = self._open_campus_app(client, ("個人培養方案", "personal training"))
             parsed = parse_study_map_html(resp.text)
-            if not parsed["published"] and not _has_study_map_unpublished_marker(parsed["message"]):
+            if parsed["publication_state"] == "unknown":
                 self._mark_inconclusive(resp)
         return {
             "ok": True,
@@ -1186,6 +1252,22 @@ class UrpRecordsMixin(UrpBaseClient):
                 )
         sirs = scrub_sensitive_fields(raw_sirs)
         periods = scrub_sensitive_fields(raw_periods)
+        # The portal repeats private SirId values in both arrays. Join only
+        # unique keys in this response and never return the key itself.
+        def teacher_key(row: Any) -> str:
+            value = row.get("SirId") if isinstance(row, dict) else None
+            if type(value) not in (str, int):
+                return ""
+            key = _scalar_text(value)
+            return "" if key == "<redacted>" or re.fullmatch(r"0+|-\d+", key) else key
+
+        teacher_indexes: dict[str, int | None] = {}
+        for index, teacher in enumerate(raw_sirs):
+            if key := teacher_key(teacher):
+                teacher_indexes[key] = None if key in teacher_indexes else index
+        for raw, period in zip(raw_periods, periods, strict=True):
+            if isinstance(period, dict):
+                period["teacher_index"] = teacher_indexes.get(teacher_key(raw))
         return {
             "ok": True,
             "source_url": api_url,

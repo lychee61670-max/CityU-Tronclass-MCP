@@ -299,8 +299,9 @@ def parse_weekly_schedule_table(
     soup: BeautifulSoup,
     *,
     week_label: str = "",
+    covered_dates: set[str] | None = None,
 ) -> tuple[list[TimetableSession], list[dict[str, str]]]:
-    """Parse one week's schedule grid (`#ContentPlaceHolder1_ucScheduleInAWeek_tabSchedule`)."""
+    """Parse one week's grid, optionally recording the dates with readable columns."""
     table = soup.select_one("#ContentPlaceHolder1_ucScheduleInAWeek_tabSchedule")
     if table is None:
         return [], []
@@ -339,6 +340,9 @@ def parse_weekly_schedule_table(
 
     num_days = len(day_cols)
     occupied: list[list[bool]] = [[False] * num_days for _ in range(len(body_rows))]
+    # A query can straddle a term boundary or a partially rendered grid. Never
+    # turn an absent column or a dropped class into a day of apparent free time.
+    incomplete: set[int] = set()
     sessions: list[TimetableSession] = []
 
     for r_idx, row in enumerate(body_rows):
@@ -353,17 +357,23 @@ def parse_weekly_schedule_table(
 
             rowspan = _safe_int(cell.get("rowspan"), 1)
             colspan = _safe_int(cell.get("colspan"), 1)
-            for dr in range(rowspan):
-                for dc in range(colspan):
+            for dr in range(min(rowspan, len(body_rows) - r_idx)):
+                for dc in range(min(colspan, num_days - col_cursor)):
                     rr, cc = r_idx + dr, col_cursor + dc
-                    if rr < len(body_rows) and cc < num_days:
-                        occupied[rr][cc] = True
+                    occupied[rr][cc] = True
 
             blocks = _extract_cell_blocks(cell)
             day_info = day_cols[col_cursor]
             start_slot = time_slots[r_idx]
             end_row_idx = min(len(body_rows) - 1, r_idx + rowspan - 1)
             end_slot = time_slots[end_row_idx] or start_slot
+
+            if blocks and (
+                colspan != 1
+                or r_idx + rowspan > len(body_rows)
+                or (not time_slots[end_row_idx] and any(not block_time for _, block_time in blocks))
+            ):
+                incomplete.update(range(col_cursor, min(col_cursor + colspan, num_days)))
 
             if blocks and day_info["date"]:
                 for lines, block_time in blocks:
@@ -372,6 +382,7 @@ def parse_weekly_schedule_table(
                     elif start_slot and end_slot:
                         block_start, block_end = start_slot[0], end_slot[1]
                     else:
+                        incomplete.add(col_cursor)
                         continue
                     remaining = list(lines)
                     session_tag = ""
@@ -400,6 +411,16 @@ def parse_weekly_schedule_table(
 
             col_cursor += colspan
 
+    if covered_dates is not None and any(time_slots):
+        headers = [column["date"] for column in day_cols]
+        for index, column in enumerate(day_cols):
+            if (
+                column["date"]
+                and headers.count(column["date"]) == 1
+                and index not in incomplete
+                and all(row[index] for row in occupied)
+            ):
+                covered_dates.add(column["date"])
     return sessions, holidays
 
 
@@ -835,6 +856,7 @@ class UrpTimetableClient(UrpBaseClient):
 
             all_sessions: list[TimetableSession] = []
             holidays_map: dict[str, str] = {}
+            covered_dates: set[str] = set()
             for wk in selected_weeks:
                 if _rendered_schedule_first_date(soup) != wk.start_date:
                     soup = self._postback(client, page_url, soup, event_target=wk.event_target)
@@ -851,7 +873,9 @@ class UrpTimetableClient(UrpBaseClient):
                             "URP 週次切換後回傳的課表日期與預期不符，可能登入已過期或頁面格式變更。",
                             hint="請執行 `cityu-tronclass-mcp login-browser` 後重試。",
                         )
-                wk_sessions, wk_holidays = parse_weekly_schedule_table(soup, week_label=wk.week_label)
+                wk_sessions, wk_holidays = parse_weekly_schedule_table(
+                    soup, week_label=wk.week_label, covered_dates=covered_dates
+                )
                 all_sessions.extend(wk_sessions)
                 for h in wk_holidays:
                     holidays_map[h["date"]] = h["label"]
@@ -909,6 +933,10 @@ class UrpTimetableClient(UrpBaseClient):
             holidays_map = {
                 day: label
                 for day, label in holidays_map.items()
+                if (not start_iso or day >= start_iso) and (not end_iso or day <= end_iso)
+            }
+            covered_dates = {
+                day for day in covered_dates
                 if (not start_iso or day >= start_iso) and (not end_iso or day <= end_iso)
             }
 
@@ -977,6 +1005,7 @@ class UrpTimetableClient(UrpBaseClient):
                 "end_date": range_end.isoformat() if range_end else None,
             },
             "weeks_scanned": len(selected_weeks),
+            "covered_dates": sorted(covered_dates),
             "total_weeks_in_semester": len(weeks),
             "session_count": total_sessions,
             "returned_sessions": len(sliced),

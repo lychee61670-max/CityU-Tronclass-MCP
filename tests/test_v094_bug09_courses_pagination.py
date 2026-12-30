@@ -84,7 +84,8 @@ def test_bug09_list_courses_fetches_all_declared_pages_with_explicit_params(
             "status": "ongoing",
             "semester_id": 2026,
         }
-    assert list(result) == ["ok", "source_url", "fetched_at", "count", "courses"]
+    assert list(result) == ["ok", "source_url", "fetched_at", "count", "complete", "courses"]
+    assert result["complete"] is True
     assert result["ok"] is True
     assert result["count"] == 25
     assert [course["id"] for course in result["courses"]] == list(range(1, 26))

@@ -464,6 +464,11 @@ def read_calendar_pdf(
                 )
 
         try:
+            # The PDF may be served from cache for a week. Distinguish a new
+            # index lookup from a new copy (including revisions at the same URL).
+            with pdf_path.open("rb") as pdf:
+                pdf_sha256 = hashlib.file_digest(pdf, "sha256").hexdigest()
+            pdf_cached_at = datetime.fromtimestamp(pdf_path.stat().st_mtime, UTC).isoformat()
             reader = PdfReader(str(pdf_path))
             total_pages = len(reader.pages)
             if total_pages == 0:
@@ -498,6 +503,8 @@ def read_calendar_pdf(
         "total_pages": total_pages,
         "extracted_pages": limit,
         "from_cache": from_cache,
+        "pdf_cached_at": pdf_cached_at,
+        "pdf_sha256": pdf_sha256,
         "needs_visual_review": needs_visual_review,
         "note": note,
         "pages": pages,

@@ -784,11 +784,52 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
     }
 
 
+def activity_source(row: dict[str, Any]) -> str:
+    """Map an activity repeated in feeds, modules or files to its owning reader."""
+    kind = str(row.get("type") or row.get("activity_type") or "").strip().casefold().replace("-", "_")
+    if "survey" in kind:
+        return "get_teaching_evaluations"
+    if kind in {"exam", "quiz", "exam_activity", "quiz_activity"}:
+        return "list_course_exams"
+    if kind in {"homework", "assignment", "homework_activity", "assignment_activity"}:
+        return "list_course_assignments"
+    if kind in {"discussion", "forum", "discussion_activity", "forum_activity"}:
+        return "list_course_discussions"
+    if kind in {"bulletin", "announcement", "bulletin_activity", "announcement_activity"}:
+        return "list_announcements"
+    return ""
+
+
+def activity_visible(row: Any, disabled: frozenset[str]) -> bool:
+    """Honor explicit visibility and source restrictions across alternate views."""
+    return (
+        isinstance(row, dict)
+        and row.get("published", True) in (True, 1)
+        and not row.get("is_hidden")
+        and not row.get("deleted")
+        and activity_source(row) not in disabled
+    )
+
+
+def filter_course_files(listing: dict[str, Any], disabled: frozenset[str]) -> dict[str, Any]:
+    """Filter each reference independently, leaving the shared listing cache untouched."""
+    if not disabled:
+        return listing
+    files = [
+        row for row in listing["files"]
+        if activity_source({"type": row.get("activity_type")}) not in disabled
+    ]
+    if len(files) == len(listing["files"]):
+        return listing
+    return {**listing, "files": files, "file_count": len(files), "policy_filtered": True, "complete": False}
+
+
 def _index_course_modules(
     tc: TronClassClient,
     course_id: int,
     *,
     refresh: bool = False,
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     if not refresh:
         cached = _cache_lookup(_COURSE_MODULES_CACHE, tc, course_id, COURSE_MODULES_CACHE_TTL_SECONDS)
@@ -800,6 +841,8 @@ def _index_course_modules(
     except AppError as exc:
         if exc.code == "not_authenticated":
             raise
+        if diagnostics is not None:
+            diagnostics["module_error"] = exc.code
         return {}
     index: dict[str, str] = {}
 
@@ -807,7 +850,7 @@ def _index_course_modules(
         if not isinstance(items, list):
             return
         for item in items:
-            if not isinstance(item, dict):
+            if not activity_visible(item, frozenset()):
                 continue
             title = str(
                 item.get("title")
@@ -825,7 +868,11 @@ def _index_course_modules(
 
     modules = data.get("modules") if isinstance(data, dict) else None
     walk(modules, [])
-    _cache_store(_COURSE_MODULES_CACHE, tc, course_id, index, session_key)
+    if not isinstance(modules, list) or data.get("complete") is False or data.get("has_more"):
+        if diagnostics is not None:
+            diagnostics["module_error"] = "incomplete_modules"
+    else:
+        _cache_store(_COURSE_MODULES_CACHE, tc, course_id, index, session_key)
     return index
 
 
@@ -843,17 +890,26 @@ def _activity_module_id(act: dict[str, Any]) -> str:
     return ""
 
 
+def _download_permitted(value: Any) -> bool:
+    """Preserve the historical null default, reject malformed permission flags."""
+    return value is None or value is True or (isinstance(value, int) and value == 1)
+
+
 def _fetch_course_file_listing(
     tc: TronClassClient,
     course_id: int,
     *,
     include_modules: bool,
+    refresh: bool = False,
 ) -> dict[str, Any]:
     if course_id <= 0:
         raise AppError("invalid_course_id", "course_id 必須為正整數。")
     data = tc.list_course_materials(course_id)
+    diagnostics: dict[str, Any] = {}
+    if data.get("complete") is False or data.get("has_more"):
+        diagnostics["activities_incomplete"] = True
     if include_modules:
-        module_index = _index_course_modules(tc, course_id)
+        module_index = _index_course_modules(tc, course_id, refresh=refresh, diagnostics=diagnostics)
     else:
         module_index = (
             _cache_lookup(_COURSE_MODULES_CACHE, tc, course_id, COURSE_MODULES_CACHE_TTL_SECONDS) or {}
@@ -862,16 +918,29 @@ def _fetch_course_file_listing(
     files: list[dict[str, Any]] = []
     for act in data.get("activities", []):
         if not isinstance(act, dict):
+            diagnostics["malformed_rows"] = True
             continue
+        if not activity_visible(act, frozenset()):
+            continue
+        if act.get("course_id") not in (None, "") and str(act["course_id"]) != str(course_id):
+            raise AppError("course_mismatch", "TronClass 回傳的活動與指定課程不一致。")
         act_id = act.get("id")
         act_title = act.get("title") or ""
-        act_type = act.get("type") or ""
+        act_type = act.get("type") or act.get("activity_type") or ""
         module_id = _activity_module_id(act)
         module_title = module_index.get(module_id, "")
-        for up in act.get("uploads") or []:
-            if not isinstance(up, dict) or not up.get("id"):
+        uploads = act.get("uploads")
+        if not isinstance(uploads, list):
+            diagnostics["malformed_rows"] = True
+            continue
+        for up in uploads:
+            raw_id = up.get("id") if isinstance(up, dict) else None
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", str(raw_id)):
+                diagnostics["malformed_rows"] = True
                 continue
-            uid = up.get("id")
+            if up.get("is_hidden") or up.get("published", True) not in (True, 1):
+                continue
+            uid = int(raw_id)
             allow_dl = up.get("allow_download")
             path_parts = [part for part in (module_title, str(act_title).strip(), str(up.get("name") or "").strip()) if part]
             files.append(
@@ -880,8 +949,10 @@ def _fetch_course_file_listing(
                     "name": up.get("name") or "",
                     "size": up.get("size"),
                     "type": up.get("type") or "",
+                    "created_at": up.get("created_at") if isinstance(up.get("created_at"), str) else None,
+                    "updated_at": up.get("updated_at") if isinstance(up.get("updated_at"), str) else None,
                     "allow_download": allow_dl,
-                    "downloadable": allow_dl not in (False, 0),
+                    "downloadable": _download_permitted(allow_dl) and not up.get("deleted"),
                     "course_id": course_id,
                     "course_url": course_url,
                     "module_id": module_id or None,
@@ -892,8 +963,16 @@ def _fetch_course_file_listing(
                     "location_text": " → ".join(path_parts),
                 }
             )
+    # An upload can be referenced by several activities. Never let ordering
+    # turn a conflicting denial into permission to issue a ticket.
+    denied = {row["upload_id"] for row in files if not row["downloadable"]}
+    for row in files:
+        if row["upload_id"] in denied:
+            row["downloadable"] = False
     return {
         "ok": True,
+        **diagnostics,
+        "complete": not diagnostics,
         "source_url": data.get("source_url", ""),
         "fetched_at": data.get("fetched_at", datetime.now(UTC).isoformat()),
         "course_id": course_id,
@@ -911,9 +990,10 @@ def list_course_files(tc: TronClassClient, course_id: int, *, refresh: bool = Fa
             cached["from_cache"] = True
             return cached
     session_key = _course_session_key(tc)
-    listing = _fetch_course_file_listing(tc, course_id, include_modules=True)
+    listing = _fetch_course_file_listing(tc, course_id, include_modules=True, refresh=refresh)
     listing["from_cache"] = False
-    _cache_store(_COURSE_LISTING_CACHE, tc, course_id, listing, session_key)
+    if listing["complete"]:
+        _cache_store(_COURSE_LISTING_CACHE, tc, course_id, listing, session_key)
     return listing
 
 
@@ -1116,6 +1196,7 @@ def require_downloadable_upload(
     upload_id: int,
     *,
     listing: dict[str, Any] | None = None,
+    disabled: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Resolve upload ownership and enforce allow_download before any blob request."""
     if course_id <= 0:
@@ -1126,11 +1207,18 @@ def require_downloadable_upload(
         )
     if upload_id <= 0:
         raise AppError("invalid_upload_id", "upload_id 必須為正整數。")
+    if disabled & {
+        "list_course_materials", "get_course_modules", "list_course_files", "get_course_file_download_link",
+    }:
+        raise AppError("tool_disabled", "課件下載所需的資料來源已停用。")
     effective_listing = (
         listing
         if listing is not None
         else _fetch_course_file_listing(tc, course_id, include_modules=False)
     )
+    effective_listing = filter_course_files(effective_listing, disabled)
+    if effective_listing.get("course_id", course_id) != course_id:
+        raise AppError("course_mismatch", "課件清單與指定課程不一致。")
     upload = find_upload_in_listing(effective_listing, upload_id)
     if upload is None:
         raise AppError(
@@ -1138,10 +1226,10 @@ def require_downloadable_upload(
             f"upload_id={upload_id} 不在課程 {course_id} 的可見附件清單中，已拒絕下載。",
             hint="請重新呼叫 list_course_files，確認 upload_id 與 course_id 是否配對。",
         )
-    if upload.get("allow_download") in (False, 0):
+    if upload.get("downloadable") is False or not _download_permitted(upload.get("allow_download")):
         raise AppError(
             "download_not_allowed",
-            f"該課件（upload_id={upload_id}）已被授課教師設為禁止下載（allow_download=false），已拒絕下載與快取。",
+            f"該課件（upload_id={upload_id}）有禁止下載、已刪除或不一致的權限記錄，已拒絕下載與快取。",
             hint="若需閱讀內容，請直接在 TronClass 網頁線上預覽。",
         )
     return upload

@@ -157,6 +157,15 @@ def _add_valarm(
     event.add_component(alarm)
 
 
+def additional_reminders(primary: int, extra: list[int] | None) -> list[int]:
+    """Validate and deduplicate additional alerts while keeping the original one first."""
+    if extra is None:
+        return []
+    if len(extra) > 4 or any(type(v) is not int or not 1 <= v <= 10080 for v in extra):
+        raise AppError("invalid_reminder", "額外提醒最多四條，每條提前 1–10080 分鐘。")
+    return list(dict.fromkeys(v for v in extra if v != primary))
+
+
 def _render_ics_text(cal: Calendar) -> str:
     if not any(component.name == "VEVENT" for component in cal.walk()):
         raise AppError("empty_calendar_events", "沒有任何可匯出的日曆事件。")
@@ -176,6 +185,7 @@ def build_timetable_ics(
     reminder_minutes: int = 15,
     calendar_name: str = "CityU Macau 課表",
     timezone_name: str = DEFAULT_TIMEZONE,
+    extra_reminders: list[int] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Expand weekly class meetings across semester weeks into an RFC 5545 .ics string."""
     if not meetings:
@@ -183,6 +193,7 @@ def build_timetable_ics(
     if len(meetings) > MAX_MEETINGS_INPUT:
         raise AppError("too_many_meetings", f"單次最多僅支援匯入 {MAX_MEETINGS_INPUT} 筆課程時段。")
 
+    extra = additional_reminders(reminder_minutes, extra_reminders)
     tz = ZoneInfo(timezone_name)
     start_d = _parse_iso_date(semester_start_date)
     sunday_week_system = start_d.isoweekday() == 7
@@ -258,7 +269,8 @@ def build_timetable_ics(
                 desc_lines.append(f"備註：{meeting.notes}")
             event.add("description", _description_text(desc_lines))
 
-            _add_valarm(event, reminder_minutes, f"即將上課：{summary}")
+            for minutes in (reminder_minutes, *extra):
+                _add_valarm(event, minutes, f"即將上課：{summary}")
             cal.add_component(event)
             created_events += 1
 
@@ -278,6 +290,8 @@ def build_timetable_ics(
         "skipped_before_start_count": skipped_before_start,
         "reminder_minutes": reminder_minutes,
     }
+    if extra_reminders:
+        summary_info["extra_reminders"] = extra
     return ics_text, summary_info
 
 
@@ -287,8 +301,10 @@ def build_todos_ics(
     reminder_minutes: int = 60,
     calendar_name: str = "CityU Macau 作業 DDL",
     timezone_name: str = DEFAULT_TIMEZONE,
+    extra_reminders: list[int] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Convert TronClass todo/homework deadlines into an RFC 5545 .ics string."""
+    extra = additional_reminders(reminder_minutes, extra_reminders)
     tz = ZoneInfo(timezone_name)
     cal = _new_calendar(calendar_name, timezone_name)
     now_utc = datetime.now(UTC)
@@ -333,16 +349,14 @@ def build_todos_ics(
         event.add("summary", summary)
 
         desc_lines = [f"類型：{todo_type}", f"截止時間：{due_dt.strftime('%Y-%m-%d %H:%M %Z')}"]
+        if item.get("due_precision") == "date":
+            desc_lines.append("來源只提供日期，23:59 為本地匯出約定。")
         if course_id:
             desc_lines.append(f"課程頁面：{BASE_URL}/course/{course_id}/content#/")
         event.add("description", _description_text(desc_lines))
 
-        _add_valarm(
-            event,
-            reminder_minutes,
-            f"作業即將截止：{summary}",
-            related_to_end=True,
-        )
+        for minutes in (reminder_minutes, *extra):
+            _add_valarm(event, minutes, f"作業即將截止：{summary}", related_to_end=True)
         cal.add_component(event)
         created_events += 1
 
@@ -357,6 +371,8 @@ def build_todos_ics(
         "skipped_without_due": skipped_without_due,
         "reminder_minutes": reminder_minutes,
     }
+    if extra_reminders:
+        summary_info["extra_reminders"] = extra
     return ics_text, summary_info
 
 
@@ -367,11 +383,13 @@ def build_sessions_ics(
     include_cancelled: bool = False,
     calendar_name: str = "CityU Macau 課表",
     timezone_name: str = DEFAULT_TIMEZONE,
+    extra_reminders: list[int] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Convert concrete URP TimetableSession records into an RFC 5545 .ics string."""
     if not sessions:
         raise AppError("empty_sessions", "該學期未查到任何課程時段，無法生成課表 .ics。")
 
+    extra = additional_reminders(reminder_minutes, extra_reminders)
     tz = ZoneInfo(timezone_name)
     cal = _new_calendar(calendar_name, timezone_name)
     now_utc = datetime.now(UTC)
@@ -429,7 +447,8 @@ def build_sessions_ics(
         if desc_lines:
             event.add("description", _description_text(desc_lines))
 
-        _add_valarm(event, reminder_minutes, f"即將上課：{summary_title}")
+        for minutes in (reminder_minutes, *extra):
+            _add_valarm(event, minutes, f"即將上課：{summary_title}")
         cal.add_component(event)
         created_events += 1
 
@@ -445,6 +464,8 @@ def build_sessions_ics(
         "skipped_invalid_time_count": skipped_invalid_time,
         "reminder_minutes": reminder_minutes,
     }
+    if extra_reminders:
+        summary_info["extra_reminders"] = extra
     return ics_text, summary_info
 
 

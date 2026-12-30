@@ -10,6 +10,18 @@ from urllib.parse import unquote
 
 from bs4 import BeautifulSoup, Comment
 
+_PRIVATE_TEXT = re.compile(
+    r"(?i)(?:https?://|www\.|/downloads/|(?:token|signature|password|cookie|authorization)\s*[=:]\s*"
+    r"(?:(?:bearer|basic)\s+)?|bearer\s+)[^\s<>]+"
+    r"|[^\s<>@]{1,128}@[^\s<>@]{1,256}|(?<![a-z0-9])[a-z]{1,3}\d{7,}(?![a-z0-9])"
+)
+
+
+def scrub_private_text(value: str, replacement: str = "[已隱藏]") -> str:
+    """Mask credentials, addresses and student numbers embedded in bounded labels."""
+    return _PRIVATE_TEXT.sub(replacement, value)
+
+
 PERSONAL_OWNER_CONTAINERS = frozenset(
     {
         "user",
@@ -90,6 +102,10 @@ PERSONAL_ID_KEYS = frozenset({"id", "code"})
 
 SENSITIVE_EXACT_KEYS = frozenset(
     {
+        "reference_answer",
+        "reference_answers",
+        "assign_student_ids",
+        "survey_url",
         "password",
         "passwd",
         "secret",

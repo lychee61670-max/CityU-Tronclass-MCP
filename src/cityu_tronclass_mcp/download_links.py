@@ -245,10 +245,12 @@ class DownloadLinkBroker:
         local_rate_clock: Callable[[], float] = time.monotonic,
         allow_insecure_http: bool = False,
         global_failure_max_requests: int | None = None,
+        disabled_tools: frozenset[str] = frozenset(),
     ) -> None:
         self.vault = vault
         self.http_client = http_client
         self.tronclass = tronclass
+        self.disabled_tools = frozenset(disabled_tools)
         self.cache_dir = cache_dir / "agent_downloads"
         self.allow_insecure_http = bool(allow_insecure_http)
         self.public_base_url = _validate_public_base_url(
@@ -670,7 +672,9 @@ class DownloadLinkBroker:
                 size_bytes=saved_path.stat().st_size,
             )
 
-        require_downloadable_upload(self.tronclass, ticket.course_id, ticket.upload_id)
+        require_downloadable_upload(
+            self.tronclass, ticket.course_id, ticket.upload_id, disabled=self.disabled_tools,
+        )
         path, resolved_name = download_upload_to_temp(
             self.vault,
             ticket.upload_id,

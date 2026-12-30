@@ -10,7 +10,7 @@ from urllib.parse import urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 
-from .config import URP_HOST
+from .config import DEFAULT_TIMEZONE, URP_HOST
 from .errors import AppError
 from .privacy import (
     html_to_plain_text,
@@ -19,12 +19,43 @@ from .privacy import (
     strip_hidden_html,
 )
 from .urp_base import UrpBaseClient
+from .urp_rooms import (
+    ROOM_CAMPUSES,
+    _field_code,
+    _parse_compact_time,
+    format_minutes,
+    normalize_room_identifier,
+)
 
 WORKFLOW_LIST_URL = f"https://{URP_HOST}/urp/ican/workflow"
 WORKFLOW_NEW_URL = f"https://{URP_HOST}/urp/ican/workflow/new"
 WORKFLOW_MY_URL = f"https://{URP_HOST}/urp/ican/workflow/my"
 
 _HISTORY_TASK_HREF_RE = re.compile(r"/urp/ican/workflow/[^/]+/history-task")
+# Unlike the legacy display-only path parser, reading a detail requires the
+# precise same-origin relative URL shape observed on the signed-in user's page.
+_OWN_HISTORY_PATH = re.compile(
+    r"/urp/ican/workflow/[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}/history-task"
+)
+_STAGE_STATES = frozenset(
+    {
+        "完成",
+        "已完成",
+        "退件",
+        "退回",
+        "待補件",
+        "待審核",
+        "待審批",
+        "審批中",
+        "已提交",
+        "已批准",
+        "已通過",
+        "已拒絕",
+        "已撤回",
+        "已取消",
+        "已駁回",
+    }
+)
 _TEMPLATE_ID_HREF_RE = re.compile(r"templateId=\d+")
 _EN_TEMPLATE_HEADER_RE = re.compile(
     r"(?<![a-z])(?:workflows?|forms?|templates?)(?![a-z])"
@@ -274,6 +305,161 @@ def parse_my_workflow_applications(html: str) -> list[dict[str, Any]]:
     return applications
 
 
+def _own_history_path(html: str, application: dict[str, Any]) -> str:
+    """Require a unique, visible title link in the current 'my applications' table."""
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
+    matches = []
+    for table in soup.find_all("table"):
+        headers = [h.get_text(strip=True) for h in table.find_all("th") if h.find_parent("table") is table]
+        if headers[:2] != ["標題", "表單名稱"] or headers[4:6] != ["狀態", "提交時間"]:
+            continue
+        for row in table.find_all("tr"):
+            cells = row.find_all("td", recursive=False)
+            if len(cells) < 6 or row.find_parent("table") is not table:
+                continue
+            links = cells[0].find_all("a", href=True)
+            if len(links) != 1 or links[0].find_parent("tr") is not row:
+                continue
+            title = " ".join(links[0].get_text(" ", strip=True).split())
+            href = str(links[0]["href"])
+            if (
+                title.startswith(application["application_no"] + " - ")
+                and _OWN_HISTORY_PATH.fullmatch(href)
+                and sanitize_path_identifiers(href) == application["detail_path"]
+            ):
+                matches.append(href)
+    if len(matches) != 1:
+        raise AppError("application_link_unverified", "無法核實該申請的本人紀錄連結，請在 URP 查核。")
+    return matches[0]
+
+
+def _history_stages(html: str) -> list[dict[str, Any]]:
+    """Return structural evidence only, skipping all staff and comment cells."""
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
+    tables = []
+    for table in soup.find_all("table"):
+        labels = [h.get_text(strip=True) for h in table.find_all("th")]
+        if labels[:1] == ["#"] and labels[2:] == ["人員姓名", "狀態", "日期", "審批備註"]:
+            tables.append(table)
+    if len(tables) != 1:
+        return []
+    stages = []
+    for row in tables[0].find_all("tr"):
+        cells = row.find_all("td", recursive=False)
+        if len(cells) != 6 or row.find_parent("table") is not tables[0]:
+            continue
+        step = cells[0].get_text(strip=True)
+        if not re.fullmatch(r"[0-9]{1,4}", step):
+            continue
+        label = cells[1].get_text(strip=True)
+        kind = "other"
+        if label == "填寫表單":
+            kind = "submission"
+        elif "審核" in label or "審批" in label:
+            kind = "review"
+        status = cells[3].get_text(strip=True)
+        try:
+            stamp = datetime.strptime(cells[4].get_text(strip=True), "%Y-%m-%d %H:%M")
+            observed_date = stamp.isoformat(timespec="minutes")
+        except ValueError:
+            observed_date = None
+        stages.append(
+            {
+                "step": int(step),
+                "kind": kind,
+                "status": status if status in _STAGE_STATES else None,
+                "date": observed_date,
+            }
+        )
+    return stages
+
+
+def _room_request(soup: BeautifulSoup) -> dict[str, str] | None:
+    """Read only the structured RoomRental value. Never expose the original form data."""
+    forms = soup.select('input[type=hidden][name="form-json"]')
+    values = soup.select('input[type=hidden][name="form-data-json"]')
+    if len(forms) != 1 or len(values) != 1:
+        return None
+    try:
+        definition = json.loads(str(forms[0].get("value") or ""))
+        fields = definition.get("fields") if isinstance(definition, dict) else None
+        if not isinstance(fields, list):
+            return None
+        ids = [
+            str(f.get("id") or "")
+            for f in fields
+            if isinstance(f, dict)
+            and isinstance(f.get("constraints"), list)
+            and _field_code(f) == "RoomRental"
+        ]
+        if (
+            len(ids) != 1
+            or not ids[0]
+            or sum(str(f.get("id")) == ids[0] for f in fields if isinstance(f, dict)) != 1
+        ):
+            return None
+        data = json.loads(str(values[0].get("value") or ""))
+    except (ValueError, RecursionError):
+        return None
+    venue = data.get(ids[0]) if isinstance(data, dict) else None
+    if not isinstance(venue, str) or len(venue) > 512:
+        return None
+    parts = [part.strip() for part in venue.split("|")]
+    if len(parts) != 5:
+        return None
+    dates = re.fullmatch(r"date[：:]([0-9]{1,2}/[0-9]{1,2}/[0-9]{4})-\1", parts[0])
+    times = re.fullmatch(r"time[：:]([0-9]{4})-([0-9]{4})", parts[2])
+    room = re.fullmatch(
+        r"room[：:]\(((?:HLG|GDCF)[0-9]{3,5}[A-Z]?)\)([A-Z]+[0-9]{3,5}[A-Z]?)(?: .*)?", parts[4]
+    )
+    if not (dates and times and room):
+        return None
+    try:
+        day = datetime.strptime(dates[1], "%d/%m/%Y").date()
+    except ValueError:
+        return None
+    start, end = _parse_compact_time(times[1]), _parse_compact_time(times[2])
+    if (
+        start is None
+        or end is None
+        or start >= end
+        or not re.fullmatch(rf"week[：:]{day.isoweekday()}", parts[1])
+        or normalize_room_identifier(room[2]) != room[1]
+    ):
+        return None
+    campuses = [c for c in ROOM_CAMPUSES.values() if c.label[:2] in parts[3]]
+    if len(campuses) != 1 or not room[1].startswith(campuses[0].room_id_prefix):
+        return None
+    return {
+        "date": day.isoformat(),
+        "start_time": format_minutes(start),
+        "end_time": format_minutes(end),
+        "campus": campuses[0].key,
+        "room_id": room[1],
+        "timezone": DEFAULT_TIMEZONE,
+    }
+
+
+def _application_detail(html: str, application: dict[str, Any]) -> dict[str, Any]:
+    soup = BeautifulSoup(html, "html.parser")
+    ids = soup.select("input[type=hidden]#wg-form-formId")
+    if len(ids) != 1 or ids[0].get("value") != application["application_no"]:
+        raise AppError("application_mismatch", "詳情頁的申請編號不符或無法核實，已停止讀取。")
+    stages = _history_stages(html)
+    detail: dict[str, Any] = {
+        "application_no": application["application_no"],
+        "history_available": bool(stages),
+        "stages": stages,
+        "returned": True if application["status"] in {"退件", "退回"} else None,
+        "supplement_required": True if application["status"] == "待補件" else None,
+        "note": "只列可核實的流程節點。「完成」未必代表批准。退件原因、所需材料及期限請到 URP 本人申請查閱。",
+    }
+    if re.search(r"研[討讨]室|\b(?:seminar|discussion) room\b", application["form_name"], re.I):
+        detail["room_request"] = _room_request(soup)
+        detail["room_note"] = "僅顯示所申請的使用時段與地點，不能據此確認已獲批或仍有效。"
+    return detail
+
+
 def parse_workflow_template_fields(html: str) -> list[dict[str, Any]]:
     """Extract field definitions (not user-entered values) from a workflow new-form page."""
     soup = BeautifulSoup(html, "html.parser")
@@ -389,8 +575,11 @@ class UrpWorkflowsMixin(UrpBaseClient):
             ),
         }
 
-    def list_my_service_applications(self) -> dict[str, Any]:
-        """List the user's URP service applications without applicant name/student number."""
+    def list_my_service_applications(self, *, application_no: str = "") -> dict[str, Any]:
+        """List own applications, optionally checking one currently linked, verified detail."""
+        if application_no and not re.fullmatch(r"[0-9]{1,20}", application_no):
+            raise AppError("invalid_application_no", "請使用本人申請列表中的數字編號。")
+        detail = None
         with self._session_client() as client:
             resp = self._follow_ican_url(client, WORKFLOW_MY_URL)
             if not looks_like_workflow_list_page(resp.text):
@@ -412,9 +601,23 @@ class UrpWorkflowsMixin(UrpBaseClient):
                         "或由使用者本人登入 URP「我發起的申請」核查。"
                     ),
                 )
+            if application_no:
+                if str(resp.url) != WORKFLOW_MY_URL:
+                    raise AppError("application_list_unverified", "無法確認申請清單來源。")
+                applications = [a for a in applications if a["application_no"] == application_no]
+                if len(applications) != 1:
+                    raise AppError("application_not_found", "當前本人列表中沒有唯一匹配的申請。")
+                path = _own_history_path(resp.text, applications[0])
+                # No redirect, free-form URL, ID interpolation or separate session.
+                page = self._request_get(client, f"https://{URP_HOST}{path}")
+                self._ensure_urp_session_response(page, context="URP 本人申請詳情")
+                if page.status_code != 200:
+                    raise AppError("urp_fetch_failed", "無法讀取該申請詳情，請到 URP 查核。")
+                detail = _application_detail(page.text, applications[0])
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
             "count": len(applications),
             "applications": applications,
+            **({"detail": detail} if detail is not None else {}),
         }

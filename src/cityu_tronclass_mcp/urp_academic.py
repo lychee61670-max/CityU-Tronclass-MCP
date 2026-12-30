@@ -54,6 +54,9 @@ THESIS_DETAIL_FIELD_MAP = {
     "課程": "program",
     "學位類別": "degree",
     "畢業學年度": "graduation_year",
+    "論文出版年": "publication_year",
+    "語言別": "language",
+    "論文頁數": "page_count",
     "論文中文題目": "title_cn",
     "論文英文題目": "title_en",
     "中文關鍵詞": "keywords_cn",
@@ -187,6 +190,15 @@ THESIS_DETAIL_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
         "academic year",
         "year graduated",
     ),
+    "publication_year": (
+        "論文出版年",
+        "论文出版年",
+        "publication year",
+        "year of publication",
+        "thesis publication year",
+    ),
+    "language": ("語言別", "语言别", "語言", "语言", "language", "thesis language"),
+    "page_count": ("論文頁數", "论文页数", "number of pages", "page count", "thesis pages"),
     "title_cn": (
         "論文中文題目",
         "论文中文题目",
@@ -799,10 +811,19 @@ def parse_student_registration_html(html: str) -> dict[str, Any]:
                 "enrollment_status": _clean_text(item.get("Sdrg_LiveStatus"), max_chars=80),
                 "academic_status": _clean_text(item.get("Sdrg_GradStatus"), max_chars=80),
                 "registration_status": _clean_text(item.get("Sdrg_RegiStatus"), max_chars=80),
-                "is_latest": bool(item.get("Sdrg_NewestStatus")),
+                "is_latest": _portal_flag(item.get("Sdrg_NewestStatus")) is True,
             }
         )
     return {"count": len(records), "records": records}
+
+
+def _portal_flag(value: Any) -> bool | None:
+    """Do not interpret a nonempty string such as 'false' as permission."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, str)):
+        return {"true": True, "false": False, "1": True, "0": False}.get(str(value).strip().casefold())
+    return None
 
 
 def parse_student_transcript_html(html: str) -> dict[str, Any]:
@@ -816,11 +837,13 @@ def parse_student_transcript_html(html: str) -> dict[str, Any]:
     for item in transcripts_raw:
         if not isinstance(item, dict):
             continue
-        has_score = bool(item.get("IsScoreExist"))
-        can_download = bool(item.get("CanDownloadTranscript"))
+        has_score = _portal_flag(item.get("IsScoreExist"))
+        can_download = _portal_flag(item.get("CanDownloadTranscript"))
         if can_download:
             downloadable_count += 1
-        if not has_score:
+        if has_score is None or can_download is None or (not has_score and can_download):
+            status_text = "狀態待核實"
+        elif not has_score:
             status_text = "無修課資料"
         elif not can_download:
             status_text = "尚未公告"
@@ -835,10 +858,10 @@ def parse_student_transcript_html(html: str) -> dict[str, Any]:
                 ),
                 "program": _clean_text(item.get("Coll"), max_chars=300),
                 "enrollment_status": _clean_text(item.get("SdrgLiveStatus"), max_chars=80),
-                "has_score": has_score,
-                "can_download_transcript": can_download,
+                "has_score": has_score is True,
+                "can_download_transcript": can_download is True,
                 "download_status": status_text,
-                "is_latest": bool(item.get("SdrgNewestStatus")),
+                "is_latest": _portal_flag(item.get("SdrgNewestStatus")) is True,
                 "open_date": _clean_text(item.get("OpenDate"), max_chars=80),
             }
         )
@@ -846,7 +869,7 @@ def parse_student_transcript_html(html: str) -> dict[str, Any]:
     limited_semesters: list[dict[str, Any]] = []
     if isinstance(limited_raw, list):
         for item in limited_raw:
-            if isinstance(item, dict) and item.get("IsLimitedCheckScore"):
+            if isinstance(item, dict) and _portal_flag(item.get("IsLimitedCheckScore")) is True:
                 limited_semesters.append(
                     {
                         "academic_year": item.get("SemeYear"),
@@ -1646,7 +1669,10 @@ def parse_survey_plans(payload: Any) -> list[dict[str, Any]]:
             # container cannot prove there are no pending surveys, even if its
             # keys look like unknown error/message fields.
             raise AppError("urp_parse_error", "URP 問卷端點回傳格式異常，無法確認問卷狀態。")
-    return [plan for plan in (_sanitize_survey_plan(item) for item in items) if plan]
+    plans = [plan for plan in (_sanitize_survey_plan(item) for item in items) if plan]
+    if items and not plans:
+        raise AppError("urp_parse_error", "URP 問卷清單缺少可辨識欄位，無法確認問卷狀態。")
+    return plans
 
 
 def ensure_json_not_error_envelope(payload: dict[str, Any], *, context: str) -> None:

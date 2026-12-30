@@ -1,3 +1,6 @@
+# Local encrypted change history
+**/changes.enc
+
 .git
 .venv
 venv

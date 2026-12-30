@@ -55,6 +55,7 @@ def test_catalog_in_cli_and_mcp(monkeypatch, capsys):
     assert "library_session" not in caps["auth"]
     assert {name for name in caps["public_tools"] if "library" in name} == {
         "search_library_catalog",
+        "search_library_resources",
         "get_library_hours",
         "list_library_announcements",
         "read_library_announcement",

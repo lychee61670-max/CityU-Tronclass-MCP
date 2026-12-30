@@ -737,7 +737,7 @@ def test_p2_mcp_contract_optional_cli_docs_semver_redirect_and_stdio_e2e(
     # Tool schema & annotations contract
     srv = server_mod.build_server(paths=config.resolve_paths(), vault=SessionVault(config.resolve_paths()))
     tools = asyncio.run(srv.list_tools())
-    assert len(tools) == 57
+    assert len(tools) == 67
     by_name = {t.name: t for t in tools}
     for stateful in (
         "get_course_file_download_link",

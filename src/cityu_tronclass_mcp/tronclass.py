@@ -236,6 +236,25 @@ def _optional_nonnegative_int(value: Any) -> int | None:
     return parsed if parsed >= 0 else None
 
 
+def _single_response_complete(payload: dict[str, Any], rows: list[Any]) -> bool:
+    """Reject evidence of missing rows even on endpoints that usually return a single list."""
+    if any(not isinstance(row, dict) for row in rows):
+        return False
+    for meta in (payload, payload.get("meta") or {}, payload.get("pagination") or {}):
+        if not isinstance(meta, dict):
+            return False
+        for name in ("total", "total_count", "totalCount"):
+            if name in meta and _optional_nonnegative_int(meta[name]) != len(rows):
+                return False
+        for name in ("pages", "total_pages", "totalPages", "page"):
+            if name in meta and _optional_nonnegative_int(meta[name]) not in ({0, 1} if not rows else {1}):
+                return False
+        for name in ("has_more", "hasMore", "truncated", "next_page", "nextPage"):
+            if meta.get(name) not in (None, "", False, "0", "false"):
+                return False
+    return True
+
+
 def _declared_page_size(payload: dict[str, Any]) -> int | None:
     for key in ("page_size", "pageSize"):
         declared = _optional_nonnegative_int(payload.get(key))
@@ -1064,6 +1083,10 @@ class TronClassClient:
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(courses),
+            "complete": page > declared_pages and (
+                declared_total == len(courses) if declared_total is not None
+                else "pages" in payload or "total_pages" in payload or len(page_courses) < safe_page_size
+            ),
             "courses": _scrub_sensitive_fields(courses),
         }
 
@@ -1088,6 +1111,7 @@ class TronClassClient:
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(modules),
+            "complete": _single_response_complete(payload, modules),
             "modules": _scrub_sensitive_fields(modules),
         }
 
@@ -1105,6 +1129,7 @@ class TronClassClient:
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(activities),
+            "complete": _single_response_complete(payload, activities),
             "activities": _scrub_sensitive_fields(activities),
         }
 
@@ -1119,6 +1144,7 @@ class TronClassClient:
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(todo_list),
+            "complete": _single_response_complete(payload, todo_list),
             "todos": _scrub_sensitive_fields(todo_list),
         }
 
@@ -1148,6 +1174,7 @@ class TronClassClient:
         }
 
     def get_assignment_detail(self, course_id: int, activity_id: int) -> dict[str, Any]:
+        source_kind = "homework"
         try:
             data, source_url = self.http.get_json(
                 f"/api/courses/{course_id}/homework-activities/{activity_id}"
@@ -1155,6 +1182,7 @@ class TronClassClient:
         except AppError as exc:
             if exc.code != "not_found":
                 raise
+            source_kind = "activity_fallback"
             data, source_url = self.http.get_json(f"/api/activities/{activity_id}")
         payload = _ensure_dict(data, "作業詳情")
         return {
@@ -1163,6 +1191,8 @@ class TronClassClient:
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "course_id": _verified_course_id(course_id, payload),
+            "source_kind": source_kind,
+            "submission_evidence_available": isinstance(payload.get("submitted"), bool),
             "assignment": _scrub_sensitive_fields(payload, strip_html_fields=True),
         }
 
@@ -1193,19 +1223,37 @@ class TronClassClient:
         bulletins = payload.get("bulletins")
         if not isinstance(bulletins, list):
             raise AppError("unexpected_upstream_schema", "TronClass 公告列表缺少 bulletins 陣列。")
+        raw_pages = payload.get("pages")
+        if raw_pages is None:
+            raw_pages = payload.get("total_pages")
+        declared_pages = _optional_nonnegative_int(raw_pages)
+        valid_total = _optional_nonnegative_int(payload.get("total"))
+        gaps: list[str] = []
+        if raw_pages is not None and declared_pages is None:
+            gaps.append("invalid_pages")
+        if payload.get("total") is not None and valid_total is None:
+            gaps.append("invalid_total")
+        if payload.get("total_pages") is not None and (
+            _optional_nonnegative_int(payload["total_pages"]) != declared_pages
+        ):
+            gaps.append("conflicting_page_counts")
+        if declared_pages == 0 and (valid_total or bulletins):
+            gaps.append("zero_pages_with_records")
         if course_id > 0:
+            # The course endpoint normally returns a single array and receives
+            # no page parameter. Local slicing cannot retrieve missing rows.
+            if not _single_response_complete(payload, bulletins):
+                gaps.append("incomplete_course_source")
             start = (safe_page - 1) * safe_size
             page_bulletins = bulletins[start : start + safe_size]
             has_more = start + len(page_bulletins) < len(bulletins)
         else:
             page_bulletins = bulletins
-            raw_pages = payload.get("pages")
-            if raw_pages is None:
-                raw_pages = payload.get("total_pages")
+            if payload.get("page") is not None and _optional_nonnegative_int(payload["page"]) != safe_page:
+                gaps.append("unexpected_page")
             if raw_pages is not None:
                 has_more = safe_page < _declared_page_count(payload)
             else:
-                valid_total = _optional_nonnegative_int(payload.get("total"))
                 declared_page_size = _declared_page_size(payload)
                 cache_key: tuple[Any, int] = (self._session_cache_key(), safe_size)
                 with self._cache_lock:
@@ -1257,6 +1305,21 @@ class TronClassClient:
                     has_more = consumed < valid_total
                 else:
                     has_more = len(bulletins) >= effective_page_size
+            if valid_total is not None and (
+                valid_total < len(bulletins)
+                or (safe_page == 1 and has_more != (valid_total > len(bulletins)))
+            ):
+                gaps.append("total_mismatch")
+            if not bulletins and (
+                has_more
+                or (safe_page == 1 and valid_total)
+                or (safe_page > 1 and safe_page <= (declared_pages or 0))
+            ):
+                gaps.append("unexpected_empty_page")
+            if isinstance(payload.get("has_more"), bool) and payload["has_more"] != has_more:
+                gaps.append("conflicting_has_more")
+            if safe_page == 1 and not has_more and not _single_response_complete(payload, bulletins):
+                gaps.append("incomplete_org_source")
         if not page_bulletins:
             has_more = False
         return {
@@ -1268,6 +1331,11 @@ class TronClassClient:
             "page_size": safe_size,
             "count": len(page_bulletins),
             "has_more": has_more,
+            "complete": safe_page == 1 and not has_more and not gaps,
+            "page_complete": not gaps,
+            "gaps": gaps,
+            "source_total": len(bulletins) if course_id > 0 and valid_total is None else valid_total,
+            "declared_pages": declared_pages,
             "bulletins": _scrub_sensitive_fields(page_bulletins, strip_html_fields=True),
         }
 
@@ -1288,6 +1356,7 @@ class TronClassClient:
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(messages),
+            "coverage": {"scope": "current_response", "history_complete": None, "read_status_verified": False},
             "messages": _scrub_sensitive_fields(messages, strip_html_fields=True),
         }
 
@@ -1510,6 +1579,7 @@ class TronClassClient:
             "source_url": source_url,
             "fetched_at": _now_iso(),
             "count": len(exams),
+            "complete": _single_response_complete(payload, exams),
             "exams": _scrub_sensitive_fields(exams),
         }
 
@@ -1773,7 +1843,7 @@ class TronClassClient:
 
         score_data, _ = self.http.get_json(f"/api/course/{course_id}/rollcall-score")
         score = _ensure_dict(score_data, "出席分數")
-        score_count = _optional_nonnegative_int(score.get("rollcall_count")) or 0
+        score_count = _optional_nonnegative_int(score.get("rollcall_count"))
         try:
             setting_data, _ = self.http.get_json(f"/api/course/{course_id}/rollcall/setting")
         except AppError as exc:
@@ -1787,6 +1857,9 @@ class TronClassClient:
         seen_page_fingerprints: set[str] = set()
         declared_pages = 1
         declared_total: int | None = None
+        reported_total: int | None = None
+        gaps: set[str] = set()
+        has_page_count = False
         page = 1
         while page <= declared_pages:
             try:
@@ -1817,6 +1890,43 @@ class TronClassClient:
                         "unexpected_upstream_schema",
                         f"TronClass 出席紀錄宣稱共 {declared_pages} 頁，超出安全上限。",
                     )
+            # Preserve the legacy page traversal, but reject conflicting or
+            # partial metadata before treating this as a complete observation.
+            for meta in (
+                records_payload,
+                records_payload.get("meta") or {},
+                records_payload.get("pagination") or {},
+            ):
+                if not isinstance(meta, dict):
+                    gaps.add("invalid_pagination")
+                    continue
+                for name in ("pages", "total_pages", "totalPages"):
+                    if name not in meta:
+                        continue
+                    has_page_count = True
+                    reported_pages = _optional_nonnegative_int(meta[name])
+                    if (
+                        reported_pages is None
+                        or max(1, reported_pages) != declared_pages
+                        or (reported_pages == 0 and page_records)
+                    ):
+                        gaps.add("inconsistent_pages")
+                if "page" in meta and _optional_nonnegative_int(meta["page"]) != page:
+                    gaps.add("wrong_page")
+                for name in ("total", "total_count", "totalCount"):
+                    if name not in meta:
+                        continue
+                    count = _optional_nonnegative_int(meta[name])
+                    if count is None or (reported_total is not None and count != reported_total):
+                        gaps.add("inconsistent_total")
+                    reported_total = count
+                if meta.get("truncated") not in (None, "", False, "0", "false"):
+                    gaps.add("truncated")
+                if page >= declared_pages and any(
+                    meta.get(name) not in (None, "", False, "0", "false")
+                    for name in ("has_more", "hasMore", "next_page", "nextPage")
+                ):
+                    gaps.add("unread_pages")
             candidate_total = _optional_nonnegative_int(records_payload.get("total"))
             # A total below the scored count cannot justify skipping declared pages.
             if candidate_total is not None and candidate_total > 0:
@@ -1825,9 +1935,11 @@ class TronClassClient:
                         "unexpected_upstream_schema",
                         f"TronClass 出席紀錄宣稱共 {candidate_total} 筆，超出安全上限。",
                     )
-                if declared_total is None and candidate_total >= score_count:
+                if declared_total is None and candidate_total >= (score_count or 0):
                     declared_total = candidate_total
             if not page_records:
+                if page > 1 or page < declared_pages:
+                    gaps.add("early_empty_page")
                 break
             page_fingerprint = hashlib.sha256(
                 json.dumps(
@@ -1838,6 +1950,7 @@ class TronClassClient:
                 ).encode("utf-8")
             ).hexdigest()
             if page_fingerprint in seen_page_fingerprints:
+                gaps.add("repeated_page")
                 break
             seen_page_fingerprints.add(page_fingerprint)
 
@@ -1848,9 +1961,12 @@ class TronClassClient:
                 if identity is not None:
                     page_had_ids = True
                     if identity in seen_record_ids:
+                        gaps.add("duplicate_ids")
                         continue
                     seen_record_ids.add(identity)
                     added_ids += 1
+                else:
+                    gaps.add("missing_id")
                 all_raw_records.append(item)
                 if len(all_raw_records) > MAX_ATTENDANCE_RECORDS:
                     raise AppError(
@@ -1873,9 +1989,33 @@ class TronClassClient:
             raw_records,
             include_records=include_records,
         )
+        # Preserve TronClass's native calculation even when pagination evidence
+        # is insufficient for a comparison against an earlier observation.
+        # The student endpoint can return an unpaginated rollcalls array,
+        # ignoring both page and page_size. Check the total including unscored
+        # records independently of rollcall_count (the scored denominator).
+        score_total = _optional_nonnegative_int(score.get("rollcall_times"))
+        if reported_total is None and not has_page_count and score_total is None:
+            gaps.add("unknown_pagination")
+        if score.get("rollcall_times") is not None and score_total != attendance["total_record_count"]:
+            gaps.add("rollcall_times_mismatch")
+        if reported_total is not None and reported_total != attendance["total_record_count"]:
+            gaps.add("inconsistent_total")
+        if has_page_count and page < declared_pages:
+            gaps.add("unread_pages")
+        if score.get("rollcall_count") is not None and attendance["scored_record_count"] != score_count:
+            gaps.add("score_count_mismatch")
         return {
             "ok": True,
             "fetched_at": _now_iso(),
             "course_id": course_id,
+            "coverage": {
+                "complete": not gaps,
+                "pages_read": page,
+                "expected_pages": declared_pages if has_page_count or reported_total is not None else None,
+                "reported_total": reported_total,
+                "rollcall_score_total": score_total,
+                "gaps": sorted(gaps),
+            },
             **attendance,
         }

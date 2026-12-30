@@ -29,6 +29,16 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
     by_name = {tool.name: tool for tool in tools}
     expected = {
         "get_capabilities",
+        "get_learning_tasks",
+        "search_course_content",
+        "match_courses",
+        "get_changes",
+        "plan_study_slots",
+        "search_course_offerings",
+        "check_schedule_conflicts",
+        "search_library_resources",
+        "search_registry_guides",
+        "search_campus_notices",
         "list_academic_calendars",
         "read_academic_calendar",
         "search_library_catalog",
@@ -87,7 +97,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "export_timetable_to_ics",
     }
     assert expected == set(by_name.keys())
-    assert len(by_name) == 57
+    assert len(by_name) == 67
 
     for export_tool in ("export_my_timetable_to_ics", "export_todos_to_ics", "export_timetable_to_ics"):
         ann = by_name[export_tool].annotations
@@ -95,7 +105,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         assert ann.destructive_hint is True
         assert ann.read_only_hint is False
 
-    for destructive_tool in ("book_seminar_room",):
+    for destructive_tool in ("book_seminar_room", "get_changes"):
         ann = by_name[destructive_tool].annotations
         assert ann is not None
         assert ann.read_only_hint is False
@@ -120,7 +130,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
     assert res_payload["ok"] is False
     assert res_payload["error"]["code"] == "not_authenticated"
 
-    # get_capabilities must list all 57 tools cleanly and must not leak local filesystem paths
+    # get_capabilities must list all registered tools cleanly and must not leak local filesystem paths
     cap = asyncio.run(server.call_tool("get_capabilities", {}))
     assert cap.is_error is False
     cap_data = _tool_payload(cap)

@@ -6,6 +6,7 @@ import base64
 import contextlib
 import errno
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -16,7 +17,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.cookiejar import Cookie
 from pathlib import Path
@@ -201,6 +203,28 @@ def session_identity_digest(record: SessionRecord | None, *domains: str) -> str:
     return "legacy:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _change_account(record: SessionRecord) -> bytes:
+    """Only an exact account key permits continuity through a fresh login."""
+    login = session_identity_digest(record, TRONCLASS_HOST, URP_HOST)
+    if record.account_key.strip():
+        identity = "account:" + record.account_key.strip()
+    elif login.startswith("lineage:"):
+        identity = login
+    else:
+        # Never link two legacy sessions using a masked account hint.
+        identity = "legacy:" + hashlib.sha256(record.model_dump_json().encode()).hexdigest()
+    return json.dumps([record.base_url, identity]).encode()
+
+
+@dataclass(frozen=True)
+class ChangeSession:
+    """Opaque local bindings. These must never be returned through MCP."""
+
+    owner: str
+    cipher: Fernet
+    fingerprint: Callable[[bytes], str]
+
+
 def new_login_lineage_id() -> str:
     """Return an immutable lineage identifier for a new login/import event."""
     return secrets.token_urlsafe(16)
@@ -381,6 +405,52 @@ class SessionVault:
     @property
     def _meta_file(self) -> Path:
         return self.paths.data_dir / "vault.meta.json"
+
+    @property
+    def changes_file(self) -> Path:
+        return self.paths.data_dir / "changes.enc"
+
+    @contextlib.contextmanager
+    def change_session(self, host: str = "") -> Iterator[ChangeSession]:
+        """Bind one local transaction to an account, login and vault key.
+
+        Do not hold this lock during an upstream fetch. Compare the opaque
+        transaction owner again before returning data or storing a snapshot.
+        """
+        with self._locked():
+            record = self.load()
+            if record is None or self._cached_key is None:
+                raise AppError("not_authenticated", "請先在本機登入校園系統。")
+            if host and self._session_state(record, host, record.cookies) in {
+                "missing",
+                "invalid",
+                "expired",
+            }:
+                raise AppError("not_authenticated", "此資料來源的登入狀態已失效，請重新登入後查詢。")
+            # Keep the session encryption key and change-baseline key distinct.
+            key = self._cached_key[1]
+            context = _change_account(record) + b"\0" + self.logout_epoch().encode()
+            login = session_identity_digest(record, TRONCLASS_HOST, URP_HOST).encode()
+            secret = hmac.digest(key, b"cityu-changes-v1\0" + context, "sha256")
+            owner = hmac.digest(key, b"cityu-owner-v1\0" + context + b"\0" + login, "sha256")
+            field_key = hmac.digest(key, b"cityu-change-fields-v1\0" + context, "sha256")
+            yield ChangeSession(
+                owner.hex(),
+                Fernet(base64.urlsafe_b64encode(secret)),
+                lambda raw: hmac.digest(field_key, raw, "sha256").hex(),
+            )
+
+    def _changes_need_reset(self, record: SessionRecord, fernet: Fernet) -> bool:
+        """Compare against the on-disk session before replacing it, under lock."""
+        if not self.changes_file.exists():
+            return False
+        self._validate_regular_file(self.changes_file)
+        self._validate_regular_file(self.paths.session_file)
+        try:
+            previous = _parse_session_record(fernet.decrypt(self.paths.session_file.read_bytes()))
+        except (FileNotFoundError, InvalidToken, AppError):
+            return True
+        return _change_account(record) != _change_account(previous)
 
     def _keyring_disabled(self) -> bool:
         return os.environ.get("CITYU_TRONCLASS_MCP_DISABLE_KEYRING", "").strip().lower() in {
@@ -852,10 +922,16 @@ class SessionVault:
 
     def save(self, record: SessionRecord) -> None:
         with self._locked():
+            # Never keep a cached record paired with a different key if a
+            # rotation or write fails partway through.
+            self._cached_record = None
             key = self._load_or_create_key()
             fernet = Fernet(_validate_fernet_key(key))
             encrypted = fernet.encrypt(record.model_dump_json().encode("utf-8"))
+            reset_changes = self._changes_need_reset(record, fernet)
             self._atomic_write_bytes(self.paths.session_file, encrypted)
+            if reset_changes:
+                self.changes_file.unlink(missing_ok=True)
             st = self.paths.session_file.stat()
             session_stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
             try:
@@ -881,6 +957,7 @@ class SessionVault:
                 and self._cached_record[1] == key_stamp
             ):
                 return self._cached_record[2]
+            self._cached_record = None
             encrypted = session_file.read_bytes()
             candidate_keys: list[bytes] = []
             keyring_candidates: set[bytes] = set()
@@ -1004,7 +1081,8 @@ class SessionVault:
             self._cached_key_stamp = None
             self._cached_record = None
             removed = False
-            for path in (self.paths.session_file, self.paths.fallback_key_file, self._meta_file):
+            # Change baselines are private state, even with logout --keep-cache.
+            for path in (self.paths.session_file, self.paths.fallback_key_file, self._meta_file, self.changes_file):
                 try:
                     path.lstat()
                 except FileNotFoundError:

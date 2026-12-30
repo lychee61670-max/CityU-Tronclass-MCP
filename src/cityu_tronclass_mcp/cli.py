@@ -24,7 +24,7 @@ from .download_links import validate_public_base_url
 from .errors import AppError
 from .http_client import TronClassHttpClient
 from .http_server import HTTP_TOKEN_ENV, build_authenticated_http_app, is_loopback_host
-from .ics_export import build_sessions_ics, build_todos_ics, write_ics_file
+from .ics_export import build_sessions_ics, write_ics_file
 from .library_public import (
     get_library_hours,
     list_library_announcements,
@@ -38,7 +38,7 @@ from .registry_public import (
     list_registry_forms,
     list_registry_notices,
 )
-from .server import build_server
+from .server import build_server, resolve_disabled_tools
 from .setup_web import run_setup_server
 from .tronclass import TronClassClient
 from .urp_services import UrpServicesClient
@@ -200,6 +200,21 @@ def _build_parser() -> argparse.ArgumentParser:
     cal_read.add_argument("--refresh", action="store_true", help="Bypass local PDF cache")
 
     todos_p = sub.add_parser("export-todos-ics", help="Export TronClass todos to an .ics file")
+    tasks_p = sub.add_parser("tasks", help="Preview filtered tasks and deadline calendar counts")
+    for parser_, mode in ((todos_p, "todos"), (tasks_p, "courses")):
+        parser_.add_argument("--mode", choices=("todos", "courses", "details"), default=mode)
+        parser_.add_argument("--course-id", dest="course_ids", type=int, action="append")
+        parser_.add_argument("--start-date", default="")
+        parser_.add_argument("--end-date", default="")
+        parser_.add_argument("--type", choices=("all", "assignment", "exam", "other"), default="all")
+        parser_.add_argument(
+            "--status", default="all",
+            choices=("all", "pending", "actionable", "submitted", "completed", "unknown"),
+        )
+        parser_.add_argument("--include-overdue", action="store_true")
+        parser_.add_argument("--exclude-undated", action="store_true")
+    todos_p.add_argument("--selection-id", default="", help="Stop if the preview selection has changed")
+    todos_p.add_argument("--extra-reminder", type=int, action="append")
     todos_p.add_argument("--out", default="cityu-todos.ics", help="Output .ics path")
     todos_p.add_argument("--reminder", type=int, default=60, help="Reminder minutes before deadline")
     todos_p.add_argument(
@@ -621,16 +636,35 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
 
-        if command == "export-todos-ics":
+        if command in {"tasks", "export-todos-ics"}:
+            from .learning_tasks import get_learning_tasks, prepare_task_calendar
+
+            disabled = resolve_disabled_tools()
+            required = {"get_learning_tasks"} if command == "tasks" or args.mode != "todos" else {"list_todos"}
+            if command == "export-todos-ics":
+                required.add("export_todos_to_ics")
+            if required & disabled:
+                raise AppError("tool_disabled", "所需的任務工具已停用。")
             vault = SessionVault()
+            owner = session_identity_digest(vault.load(), TRONCLASS_HOST, URP_HOST)
             tc = TronClassClient(TronClassHttpClient(vault))
-            todos_resp = tc.list_todos()
-            ics_text, summary = build_todos_ics(
-                todos_resp["todos"],
-                reminder_minutes=args.reminder,
+            result = get_learning_tasks(
+                tc, disabled=disabled, mode=args.mode, course_ids=args.course_ids, start_date=args.start_date,
+                end_date=args.end_date, task_type=args.type, status=args.status,
+                include_overdue=args.include_overdue, include_undated=not args.exclude_undated,
             )
-            saved = write_ics_file(ics_text, Path(args.out), overwrite=args.overwrite)
-            _print_json({"ok": True, "output_path": str(saved), "summary": summary})
+            if owner != session_identity_digest(vault.load(), TRONCLASS_HOST, URP_HOST):
+                raise AppError("session_changed", "查詢期間登入已變更，未匯出檔案。")
+            if command == "tasks":
+                _print_json(result)
+                return 0
+            # CLI retains its existing path policy. MCP exports use the stricter download roots.
+            calendar = prepare_task_calendar(
+                result, reminder_minutes=args.reminder, extra_reminders=args.extra_reminder,
+                expected_selection_id=args.selection_id,
+            )
+            saved = write_ics_file(calendar.pop("ics_content"), Path(args.out), overwrite=args.overwrite)
+            _print_json({**calendar, "output_path": str(saved)})
             return 0
 
         if command == "timetable":

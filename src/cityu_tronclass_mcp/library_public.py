@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
@@ -27,8 +27,26 @@ from .http_client import (
     get_shared_rate_limiter,
     request_get_with_retry,
 )
+from .privacy import strip_hidden_html
+from .search_text import search_key
 
 PRIMO_PNX_API_URL = f"https://{PRIMO_HOST}/primaws/rest/pub/pnxs"
+LIBRARY_SITE = f"https://{LIBRARY_HOST}"
+
+# Links to the library's own pages only. The catalogs also link to third-party
+# databases, login providers and commercial services. Do not follow those links.
+RESOURCE_PATHS = {
+    "databases": "/buy.html",
+    "trials": "/rial.html",
+    "open": "/open.html",
+    "subject": "/services/subject-service-01.html",
+    "plagiarism": "/services/plagiarism-check.html",
+    "malahub": "/services/malahub.html",
+    "delivery": "/services/document-delivery.html",
+    "equipment": "/services/computer-borrowing.html",
+    "lectures": "/activity/2.html",
+}
+DATABASE_SOURCES = frozenset({"databases", "trials", "open"})
 
 PRIMO_SCOPE_MAP: dict[str, tuple[str, str]] = {
     "all": ("Everything", "MyInst_and_CI"),
@@ -268,11 +286,14 @@ def _get_verified_library_response(
     params: dict[str, Any] | None = None,
     accept: str = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
     transport: httpx.BaseTransport | None = None,
+    supplemental: bool = False,
 ) -> httpx.Response:
     ensure_allowed_url(url, allowed_hosts=ALLOWED_LIBRARY_HOSTS, error_code="disallowed_library_host")
     kwargs: dict[str, Any] = {
         "headers": {"User-Agent": DEFAULT_USER_AGENT, "Accept": accept},
-        "timeout": 20.0,
+        # A dated-hours query can read several supporting notices. Do not
+        # multiply the direct tool's timeout and retry budget by the page count.
+        "timeout": 5.0 if supplemental else 20.0,
         "follow_redirects": False,
         "verify": build_ssl_context(),
         "trust_env": False,
@@ -299,6 +320,7 @@ def _get_verified_library_response(
                     params=params if hop == 0 else None,
                     rate_limiter=limiter,
                     circuit_breaker=breaker,
+                    max_retries=0 if supplemental else 2,
                 )
             except httpx.HTTPError as exc:
                 if (
@@ -447,7 +469,7 @@ def search_library_catalog(
             }
         )
 
-    return {
+    result = {
         "ok": True,
         "source_url": str(resp.url),
         "fetched_at": datetime.now(UTC).isoformat(),
@@ -459,11 +481,17 @@ def search_library_catalog(
         "count": len(items),
         "items": items,
     }
+    if not docs and not total and not safe_offset:
+        result["alternative_sources"] = [
+            {"title": "澳門文獻港（館際互借）", "url": LIBRARY_SITE + RESOURCE_PATHS["malahub"]},
+            {"title": "文獻傳遞", "url": LIBRARY_SITE + RESOURCE_PATHS["delivery"]},
+        ]
+    return result
 
 
 def parse_library_hours_html(html: str) -> dict[str, Any]:
     """Parse library opening hours from `lib.cityu.edu.mo/services/openinghours1.html`."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
     container = soup.select_one("div.enter-content") or soup.select_one("main") or soup.body
     if container is None:
         raise AppError("library_parse_error", "未能解析圖書館開放時間頁面結構。")
@@ -587,7 +615,7 @@ def parse_library_announcements_html(
     limit: int = 10,
 ) -> list[dict[str, Any]]:
     """Parse announcement entries from `lib.cityu.edu.mo/announcement.html`."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
     items: list[dict[str, Any]] = []
     by_id: dict[int, dict[str, Any]] = {}
     safe_limit = max(1, min(limit, 50))
@@ -634,9 +662,12 @@ def list_library_announcements(
     *,
     limit: int = 10,
     transport: httpx.BaseTransport | None = None,
+    supplemental: bool = False,
 ) -> dict[str, Any]:
     """List recent public CityU Macau Library notices."""
-    resp = _get_verified_library_response(LIBRARY_ANNOUNCEMENTS_URL, transport=transport)
+    resp = _get_verified_library_response(
+        LIBRARY_ANNOUNCEMENTS_URL, transport=transport, supplemental=supplemental
+    )
     items = parse_library_announcements_html(resp.text, source_url=str(resp.url), limit=limit)
     return {
         "ok": True,
@@ -649,7 +680,7 @@ def list_library_announcements(
 
 def parse_library_announcement_detail_html(html: str) -> dict[str, Any]:
     """Parse a single library announcement HTML page."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(html), "html.parser")
     title_el = soup.select_one("h4.list-page-title") or soup.select_one("h1, h2")
     title = " ".join(title_el.get_text(" ", strip=True).split()) if title_el else ""
     if not title and soup.title:
@@ -689,12 +720,13 @@ def read_library_announcement(
     announcement_id: int,
     *,
     transport: httpx.BaseTransport | None = None,
+    supplemental: bool = False,
 ) -> dict[str, Any]:
     """Fetch and read a specific public library announcement by numeric ID."""
     if announcement_id <= 0:
         raise AppError("invalid_announcement_id", "圖書館公告編號必須為正整數。")
     url = f"https://{LIBRARY_HOST}/announcement/{announcement_id}.html"
-    resp = _get_verified_library_response(url, transport=transport)
+    resp = _get_verified_library_response(url, transport=transport, supplemental=supplemental)
     parsed = parse_library_announcement_detail_html(resp.text)
     return {
         "ok": True,
@@ -702,4 +734,164 @@ def read_library_announcement(
         "source_url": str(resp.url),
         "fetched_at": datetime.now(UTC).isoformat(),
         **parsed,
+    }
+
+
+def _resource_text(node: Tag | None) -> str:
+    """Keep the visible label, without embedded URLs, email addresses or link targets."""
+    if node is None:
+        return ""
+    text = " ".join(node.get_text(" ", strip=True).split())
+    return re.sub(r"(?i)(?:https?://\S+|[\w.+-]{1,100}@[\w.-]+)", "〔見原頁〕", text)
+
+
+def _database_entries(soup: BeautifulSoup) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for heading in soup.select("table tr .data-title"):
+        row = heading.find_parent("tr")
+        title = _resource_text(heading)
+        if not row or not title:
+            continue
+        entry = {
+            "title": title[:300],
+            "description": _resource_text(row.select_one(".data-detail"))[:600],
+        }
+        for note in row.find_all("td", recursive=False):
+            text = _resource_text(note)
+            if text.startswith("試用日期"):
+                entry["trial_period_text"] = text[:160]
+        items.append(entry)
+    return items
+
+
+def _lecture_dates(text: str) -> set[date]:
+    dates = set()
+    for parts in re.findall(r"(20\d{2})[年/](\d{1,2})[月/](\d{1,2})", text):
+        try:
+            dates.add(date(*map(int, parts)))
+        except ValueError:
+            continue
+    return dates
+
+
+def _lecture_entries(soup: BeautifulSoup) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for box in soup.select(".box"):
+        heading = box.select_one(".title a")
+        title = _resource_text(heading)
+        if heading is None or not title:
+            continue
+        listed = _resource_text(box.select_one(".date"))
+        # The printed date and the time in the body can disagree. Preserve both,
+        # with no inferred registration status or automatic calendar event.
+        when = _resource_text(box.select_one(".details")).split("主講", 1)[0]
+        listed_dates, detail_dates = _lecture_dates(listed), _lecture_dates(when)
+        entry = {
+            "title": title[:300],
+            "listed_date_text": listed[:100],
+            "details_text": when[:240],
+            "date_conflict": listed_dates.isdisjoint(detail_dates) if listed_dates and detail_dates else None,
+        }
+        # Rebuild only the documented public path, never an arbitrary URL or query.
+        href = str(heading.get("href") or "")
+        path = re.fullmatch(rf"(?:{re.escape(LIBRARY_SITE)})?(/activity/view/[0-9]{{1,10}}\.html)", href)
+        if path:
+            entry["url"] = LIBRARY_SITE + path[1]
+        items.append(entry)
+    return items
+
+
+def _service_entries(soup: BeautifulSoup, keyword: str) -> list[dict[str, Any]]:
+    body = soup.select_one("div.enter-content")
+    if body is None:
+        raise AppError("library_parse_error", "未能辨識圖書館服務頁正文。")
+    title = _resource_text(soup.select_one("h4.list-page-title, h1, h2")) or _resource_text(body.select_one("p"))
+    lines = []
+    # Some service guides include staff contact tables and login instructions.
+    # Keep only the service information and explicitly labelled subject navigation.
+    for node in body.select("p, li"):
+        if node.find_parent("table") or node.find(["p", "li"]):
+            continue
+        text = _resource_text(node)
+        if text == "學科導航":
+            topics = node.find_next_sibling("table")
+            if topics:
+                text += " " + _resource_text(topics)
+        if text and not re.search(r"密碼|帳號|身份證號|身分證號|學科聯繫人|password", text, re.I):
+            lines.append(text)
+    if not title or not lines:
+        raise AppError("library_parse_error", "圖書館服務頁未提供可讀指引。")
+    needle = search_key(keyword)
+    matches = [line for line in lines if needle in search_key(line)]
+    if needle in search_key(title):
+        matches = lines
+    if not matches:
+        return []
+    text = "\n".join(matches)
+    return [{"title": title[:300], "description": text[:2400], "truncated": len(text) > 2400}]
+
+
+def search_library_resources(
+    *,
+    source: str = "databases",
+    keyword: str = "",
+    page: int = 1,
+    limit: int = 20,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    """Read one page of a public resource catalog or service guide; never log in."""
+    if source not in RESOURCE_PATHS:
+        raise AppError("invalid_source", "未知的圖書館資源類別。", details={"sources": sorted(RESOURCE_PATHS)})
+    keyword = " ".join(keyword.split())
+    if len(keyword) > 120:
+        raise AppError("invalid_query", "關鍵字不可超過 120 字。")
+    if not 1 <= page <= 100 or not 1 <= limit <= 30:
+        raise AppError("invalid_pagination", "頁碼須為 1–100，筆數須為 1–30。")
+    catalog = source in DATABASE_SOURCES
+    service = not catalog and source != "lectures"
+    if service and page != 1:
+        raise AppError("invalid_pagination", "此服務指引只有單頁。")
+    params: dict[str, Any] = {}
+    if catalog and keyword:
+        params["keywords"] = keyword
+    if page > 1:
+        params["p"] = page
+    url = LIBRARY_SITE + RESOURCE_PATHS[source]
+    resp = _get_verified_library_response(url, params=params, transport=transport)
+    if resp.url.host != LIBRARY_HOST or resp.url.path != RESOURCE_PATHS[source]:
+        raise AppError("library_page_mismatch", "圖書館資源頁已重導向其他頁面，請核實原頁。")
+    soup = BeautifulSoup(strip_hidden_html(resp.text), "html.parser")
+    if service:
+        rows = _service_entries(soup, keyword)
+    else:
+        rows = _database_entries(soup) if catalog else _lecture_entries(soup)
+        if not rows and "暫時沒有添加資料" not in _resource_text(soup.select_one(".m_notice")):
+            raise AppError("library_parse_error", "未能辨識圖書館資源清單或空結果提示。")
+
+    pagination = soup.select_one(".pagination")
+    active_page = _resource_text(pagination.select_one(".active")) if pagination else ""
+    if (active_page and active_page != str(page)) or (page > 1 and rows and not active_page):
+        raise AppError("library_page_mismatch", "無法確認圖書館回傳所要求的頁碼。")
+    next_link = pagination.select_one("a.next") if pagination else None
+    has_next = bool(next_link and next_link.get("href") not in {None, "", "#"})
+    if source == "lectures" and keyword:
+        needle = search_key(keyword)
+        rows = [row for row in rows if needle in search_key(row["title"])]
+    return {
+        "ok": True,
+        "source": source,
+        "source_url": url,
+        "fetched_at": datetime.now(UTC).isoformat(),
+        "keyword": keyword,
+        "search_scope": "library_catalog_page" if catalog else "local_page",
+        "page": page,
+        "next_page": page + 1 if has_next else None,
+        "limit": limit,
+        "truncated": len(rows) > limit,
+        "count": min(limit, len(rows)),
+        "items": rows[:limit],
+        "notice": (
+            "只列指定頁面的公開資料，使用權限、試用期限、校外登入及活動日期請在圖書館原頁核實。"
+            "指引已省略聯絡與帳號資料。"
+        ),
     }

@@ -220,7 +220,7 @@ def _verify_stdio_mcp_handshake(cli_exe: Path, env: dict[str, str]) -> None:
         result_obj = list_resp.get("result")
         assert isinstance(result_obj, dict), f"Missing tools/list result: {list_resp!r}"
         tools = result_obj.get("tools", [])
-        assert isinstance(tools, list) and len(tools) == 57, f"Expected 57 MCP tools, got {len(tools)}"
+        assert isinstance(tools, list) and len(tools) == 67, f"Expected 67 MCP tools, got {len(tools)}"
 
         proc.stdin.close()
         proc.stdin = None

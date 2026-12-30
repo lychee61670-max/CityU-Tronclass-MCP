@@ -4,6 +4,17 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.9.9] - Unreleased
+
+### Planning and evidence
+
+- Add ten MCP tools for task queries, course matching, opt-in changes, course content search, study windows, public offerings and conflicts, registry guides, library resources and campus notices.
+- Share deadline selection between the task list and calendar exports. Reuse an exact five-minute preview, report differences on refresh and support additional alarms.
+- Compare course codes within the indicated term. Keep timetable candidates, group homework, incomplete pagination, missing survey history and unknown exam coverage explicit.
+- Add source-linked calendar events and date filtering, local GPA scenarios, separate credit categories, term checklists, activity evidence and thesis citations.
+- Recognize the URP selection header and multi-cell cumulative GPA. Redact reference answers, survey URLs and assigned student IDs.
+- Limit local history to explicit checks, encrypted by account, with a clear operation. No additional campus write operations.
+
 ## [0.9.8] - 2026-12-30
 
 ### Campus services

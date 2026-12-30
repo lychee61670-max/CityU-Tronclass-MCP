@@ -9,6 +9,7 @@ from urllib.parse import ParseResult, parse_qs, urlencode, urlparse
 
 import httpx
 
+from .academic_progress import document_guide, thesis_milestones
 from .config import IDENTITY_HOST, URP_HOST
 from .errors import AppError
 from .http_client import ensure_allowed_url
@@ -33,6 +34,7 @@ from .urp_academic import (
     parse_thesis_search_result_html,
 )
 from .urp_base import UrpBaseClient
+from .vault import session_identity_digest
 
 
 def _safe_urlparse(url: Any) -> ParseResult | None:
@@ -425,6 +427,7 @@ class UrpEdurpMixin(UrpBaseClient):
             **status,
             "count": len(documents),
             "documents": documents,
+            "document_guide": document_guide(),
         }
 
     def get_graduation_document_download_link(
@@ -434,6 +437,7 @@ class UrpEdurpMixin(UrpBaseClient):
         download_broker: Any = None,
     ) -> dict[str, Any]:
         """Return a short-lived local one-time brokered download URL for an eligible graduation document."""
+        owner = session_identity_digest(self.vault.load(), URP_HOST)
         query = str(document or "").strip()
         if not query:
             raise AppError("invalid_document", "請指定畢業文件名稱或文件代碼。")
@@ -490,6 +494,8 @@ class UrpEdurpMixin(UrpBaseClient):
             if self._transport is not None:
                 broker.media_transport = self._transport
 
+        if owner != session_identity_digest(self.vault.load(), URP_HOST):
+            raise AppError("session_changed", "讀取文件期間登入已變更，未簽發下載連結。")
         ticket_info = broker.issue_external_url(
             external_url=upstream_url,
             filename=f"{target['document_id']}.pdf",
@@ -525,6 +531,7 @@ class UrpEdurpMixin(UrpBaseClient):
             "fetched_at": datetime.now(UTC).isoformat(),
             "registration": registration,
             "transcript": transcript,
+            "document_guide": document_guide(),
         }
 
     def get_thesis_plan(self) -> dict[str, Any]:
@@ -534,10 +541,12 @@ class UrpEdurpMixin(UrpBaseClient):
             parsed = parse_thesis_plan_html(resp.text)
             if parsed["has_plan"] and not (parsed["tables"] or parsed["links"]):
                 self._mark_inconclusive(resp)
+                parsed["message"] = "未取得可核對的論文計劃欄位，請在 URP 確認。"
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
             **parsed,
+            "milestones": thesis_milestones(parsed),
         }
 
     def _open_thesis_base(self, client: httpx.Client) -> tuple[str, httpx.Response]:
@@ -618,8 +627,15 @@ class UrpEdurpMixin(UrpBaseClient):
         subject: str = "",
         limit: int = 20,
         offset: int = 0,
+        local_keyword: str = "",
+        year: int | None = None,
+        citation_format: str = "none",
     ) -> dict[str, Any]:
         """Search or browse the CityU thesis base."""
+        from .search_text import search_key
+        from .thesis_search import refine_theses, validate_options
+
+        validate_options(local_keyword=local_keyword, year=year, citation_format=citation_format)
         term = str(query or "").strip()
         faculty_value = str(faculty or "").strip()
         subject_value = str(subject or "").strip()
@@ -685,6 +701,18 @@ class UrpEdurpMixin(UrpBaseClient):
                     wanted,
                     preferred_type,
                 )
+                if target is None or str(target.get("search_type")).casefold() != preferred_type.casefold():
+                    # Fall back to script-insensitive labels only. Always use
+                    # the original URP category ID and search key for requests.
+                    folded = self._match_thesis_category(
+                        [dict(cat, label=search_key(cat["label"]), original=cat) for cat in valid_categories],
+                        search_key(wanted),
+                        preferred_type,
+                    )
+                    if folded and (
+                        target is None or str(folded.get("search_type")).casefold() == preferred_type.casefold()
+                    ):
+                        target = folded["original"]
                 if target is None:
                     raise AppError(
                         "thesis_category_not_found",
@@ -719,21 +747,37 @@ class UrpEdurpMixin(UrpBaseClient):
                     },
                 }
 
-            parsed = parse_thesis_search_result_html(resp.text)
-        all_results = parsed["results"]
-        sliced = all_results[safe_offset : safe_offset + safe_limit]
+            try:
+                parsed = parse_thesis_search_result_html(resp.text)
+            except AppError as exc:
+                if exc.code == "thesis_search_failed" and term:
+                    raise AppError(
+                        exc.code,
+                        exc.message,
+                        hint="請從 list_thesis_categories 選擇 faculty 或 subject，另用 local_keyword 篩選該分類。",
+                        details={"scope": "urp_keyword_search", "results_available": False},
+                    ) from exc
+                raise
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
             **filter_echo,
-            "total_results": parsed["total_results"],
-            "offset": safe_offset,
-            "count": len(sliced),
-            "results": sliced,
+            **refine_theses(
+                parsed["results"],
+                local_keyword=local_keyword,
+                year=year,
+                citation_format=citation_format,
+                limit=safe_limit,
+                offset=safe_offset,
+                category_count=filter_echo.get("matched_category", {}).get("count"),
+            ),
         }
 
-    def get_thesis_detail(self, thesis_id: int) -> dict[str, Any]:
+    def get_thesis_detail(self, thesis_id: int, *, citation_format: str = "none") -> dict[str, Any]:
         """Read a thesis detail record from the CityU thesis base."""
+        from .thesis_search import citations, validate_options
+
+        validate_options(citation_format=citation_format)
         if thesis_id <= 0:
             raise AppError("invalid_id", "論文編號必須為正整數。")
         with self._session_client() as client:
@@ -743,15 +787,20 @@ class UrpEdurpMixin(UrpBaseClient):
                 f"{THESIS_BASE_URL}/TopicDetail/{thesis_id}?{urlencode({'x2z': x2z})}",
             )
             parsed = parse_thesis_detail_html(resp.text)
-        return {
+        payload = {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
             "thesis_id": thesis_id,
             **parsed,
         }
+        if citation_format != "none":
+            payload["citations"] = citations(
+                [payload], citation_format=citation_format, year_field="publication_year"
+            )
+        return payload
 
     def get_teaching_evaluations(self) -> dict[str, Any]:
-        """Read pending teaching-evaluation questionnaires from URP's survey system."""
+        """Read current questionnaires and any visible plan-status history."""
         with self._session_client() as client:
             self._bootstrap_edurp(client)
             survey_url = self._resolve_edurp_app_url(
@@ -850,49 +899,55 @@ class UrpEdurpMixin(UrpBaseClient):
                 raise AppError("invalid_json", "教學評價問卷回應格式異常。") from exc
             pending = parse_survey_plans(pending_raw)
 
-            completed: list[dict[str, Any]] = []
-            history_available = False
-            history_resp = self._request_get(
-                client,
-                f"{SURVEY_SERVICE_API_URL}/plans/me",
-                params={"userId": user_id},
-                headers=bearer,
-                record_403=False,
-            )
-            if history_resp.status_code != 403:
-                self._ensure_urp_session_response(history_resp, context="URP 教學評價歷史")
-            if history_resp.status_code == 200:
-                try:
+            history_issue = ""
+            all_plans: list[dict[str, Any]] = []
+            try:
+                history_resp = self._request_get(
+                    client,
+                    f"{SURVEY_SERVICE_API_URL}/plans/me",
+                    params={"userId": user_id},
+                    headers=bearer,
+                    record_403=False,
+                )
+                if history_resp.status_code != 403:
+                    self._ensure_urp_session_response(history_resp, context="URP 教學評價歷史")
+                if history_resp.status_code == 200:
                     all_plans = parse_survey_plans(history_resp.json())
-                    pending_ids: set[Any] = set()
-                    for plan in pending:
-                        plan_id = plan.get("plan_id")
-                        if plan_id is None:
-                            continue
-                        try:
-                            hash(plan_id)
-                        except TypeError:
-                            continue
-                        if isinstance(plan_id, bool) or not isinstance(plan_id, (str, int)):
-                            continue
-                        pending_ids.add(plan_id)
-                    completed_statuses = {"completed", "finished", "done", "submitted"}
-                    completed = []
-                    for plan in all_plans:
-                        plan_id = plan.get("plan_id")
-                        is_hashable_scalar = (
-                            plan_id is not None
-                            and not isinstance(plan_id, bool)
-                            and isinstance(plan_id, (str, int))
-                        )
-                        if is_hashable_scalar and plan_id in pending_ids:
-                            continue
-                        if str(plan.get("status") or "").strip().lower() in completed_statuses:
-                            completed.append(plan)
-                    history_available = True
-                except (ValueError, AppError):
-                    pass
+                else:
+                    history_issue = f"http_{history_resp.status_code}"
+            except ValueError:
+                history_issue = "invalid_json"
+            except AppError as exc:
+                # A login rejection invalidates the query. A broken optional
+                # history endpoint must not hide a valid set of pending plans.
+                if exc.code in {"needs_browser_sso", "not_authenticated", "session_changed"}:
+                    raise
+                history_issue = exc.code
 
+        def plan_key(plan: dict[str, Any]) -> str:
+            value = plan.get("plan_id")
+            return str(value).strip() if type(value) in (int, str) else ""
+
+        pending_ids = {key for plan in pending if (key := plan_key(plan))}
+        completed = []
+        expired_without_completion = []
+        for plan in all_plans:
+            if plan_key(plan) in pending_ids:
+                continue
+            state = str(plan.get("status") or "").strip().casefold()
+            if state in {"completed", "finished", "done", "submitted"}:
+                completed.append(plan)
+            elif state in {"expired", "closed", "ended"} or plan.get("is_expired") is True:
+                expired_without_completion.append(plan)
+        history_available = not history_issue
+        pending_message = (
+            f"目前可填清單有 {len(pending)} 份教學評價問卷。" if pending else "目前可填問卷清單為空。"
+        )
+        history_message = (
+            "只統計可見的計劃狀態，截止不能證明已完成。"
+            if history_available
+            else "歷史不可讀，過往完成情況未知。"
+        )
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
@@ -904,9 +959,9 @@ class UrpEdurpMixin(UrpBaseClient):
             "available": semester_type_available and history_available,
             "completed_count": len(completed),
             "completed": completed,
-            "message": (
-                "目前沒有需要填寫的教學評價問卷。"
-                if not pending
-                else f"目前有 {len(pending)} 份可填寫的教學評價問卷。"
-            ),
+            "history_issue": history_issue or None,
+            "expired_without_completion_evidence": expired_without_completion if history_available else None,
+            "completion_evidence": "visible_plan_status" if history_available else "unknown",
+            "all_completed": None,
+            "message": pending_message + history_message,
         }
