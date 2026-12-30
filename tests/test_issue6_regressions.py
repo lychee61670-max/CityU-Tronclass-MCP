@@ -240,7 +240,7 @@ def test_local_download_server_rate_limits_and_recovers(isolated_env: Path) -> N
         broker.close()
 
 
-def test_material_cache_purge_waits_for_upload_lock_and_rechecks(isolated_env: Path) -> None:
+def test_material_cache_purge_skips_busy_upload_and_rechecks(isolated_env: Path) -> None:
     target = resolve_paths().materials_cache_dir
     target.mkdir(parents=True, exist_ok=True)
     cached = target / "upload_7.txt"
@@ -263,24 +263,24 @@ def test_material_cache_purge_waits_for_upload_lock_and_rechecks(isolated_env: P
     )
     worker.start()
     try:
-        time.sleep(0.15)
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
         assert orphan.exists()
         assert cached.exists()
-        # Simulate another worker refreshing the cache while cleanup waits for the upload lock.
+        # Simulate the writer refreshing the cache before the next cleanup pass.
         meta.write_text(
             json.dumps({"cached_file": cached.name, "extracted_file": "", "cached_at": time.time()}),
             encoding="utf-8",
         )
     finally:
         lock.release()
-    worker.join(timeout=5.0)
-    assert not worker.is_alive()
+    assert materials.purge_expired_material_cache(target, 3600) == 1
     assert not orphan.exists()
     assert cached.exists()
     assert meta.exists()
 
 
-def test_agent_orphan_purge_waits_for_upload_lock(isolated_env: Path) -> None:
+def test_agent_orphan_purge_skips_busy_upload(isolated_env: Path) -> None:
     vault = SessionVault(resolve_paths())
     _seed_vault(vault)
     http_cli = TronClassHttpClient(vault, rpm=6000, transport=httpx.MockTransport(lambda _r: httpx.Response(404)))
@@ -302,12 +302,12 @@ def test_agent_orphan_purge_waits_for_upload_lock(isolated_env: Path) -> None:
     worker = threading.Thread(target=broker._purge_orphan_downloads, daemon=True)
     worker.start()
     try:
-        time.sleep(0.15)
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
         assert orphan.exists()
     finally:
         lock.release()
-    worker.join(timeout=5.0)
-    assert not worker.is_alive()
+    broker._purge_orphan_downloads()
     assert not orphan.exists()
 
 

@@ -856,17 +856,30 @@ def login_via_browser(
                         else:
                             _validate_cdp_pages(latest_pages)
                         cookie_ws = _get_cdp_browser_ws(port) or target_ws
+                        before_warmup = cookies
                         refreshed = filter_allowed_cdp_cookies(_cdp_get_cookies(cookie_ws))
                         if refreshed:
                             cookies = refreshed
-                        has_urp_cookie = any(c.domain.lstrip(".").lower() == URP_HOST for c in cookies)
-                        if not has_urp_cookie:
+                        urp_cookies = [c for c in cookies if c.domain.lstrip(".") == URP_HOST]
+                        if not urp_cookies:
                             urp_warning = (
                                 "URP SSO 預熱未完成（15 秒內未取得 urp.cityu.edu.mo Cookie），"
                                 "若需查詢課表或成績請再執行一次 `login-browser`。"
                                 if not reached_urp
                                 else "已跳轉至 URP 頁面但未捕獲到 urp.cityu.edu.mo 會話 Cookie。"
                             )
+                        elif not ephemeral and not reached_urp:
+                            # A persistent profile can still contain the previous login's cookies.
+                            previous = {
+                                (c.name, c.path, c.value) for c in before_warmup
+                                if c.domain.lstrip(".") == URP_HOST
+                            }
+                            if all((c.name, c.path, c.value) in previous for c in urp_cookies):
+                                cookies = [c for c in cookies if c.domain.lstrip(".") != URP_HOST]
+                                urp_warning = (
+                                    "URP SSO 預熱逾時，未沿用瀏覽器中原有的 URP 會話。"
+                                    "如需查詢課表或成績，請再執行一次 `login-browser`。"
+                                )
                     except AppError as exc:
                         if exc.code == "unexpected_browser_target":
                             raise

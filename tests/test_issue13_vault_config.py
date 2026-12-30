@@ -965,7 +965,8 @@ def test_p2_09_bom_foreign_runners_io_errors_and_windows_backup_acl(
     monkeypatch.setattr(config, "windows_system_tool", lambda name: str(tmp_path / name))
     monkeypatch.setenv("USERDOMAIN", "TESTDOMAIN")
     monkeypatch.setattr(vault_mod, "_ACL_APPLIED_DIRS", set())
-    monkeypatch.setattr(vault_mod.sys, "platform", "win32")
+    # Only the ACL implementation should see Windows. shutil.which uses the native platform.
+    monkeypatch.setattr(config, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(
         vault_mod.subprocess,
         "run",

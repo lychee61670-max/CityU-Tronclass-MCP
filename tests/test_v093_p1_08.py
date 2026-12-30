@@ -307,3 +307,30 @@ def test_p1_08_refreshes_cookies_via_browser_ws_after_cross_origin_navigation(
         ("urp_session", "urp-cookie", config.URP_HOST),
     ]
     assert record.urp_warning == ""
+
+
+@pytest.mark.parametrize("reached,rotated", [(False, False), (False, True), (True, False)])
+def test_persistent_urp_cookie_alone_cannot_prove_warmup(monkeypatch, tmp_path, reached, rotated):
+    target = {"url": f"{config.BASE_URL}/user/index", "webSocketDebuggerUrl": _TARGET_WS}
+    pages = [target]
+    _install_harness(monkeypatch, tmp_path, pages_fn=lambda _port: pages)
+    _patch_verified_session(monkeypatch)
+
+    def navigate(*_args):
+        if reached:
+            pages.append({"url": f"https://{config.URP_HOST}/urp/home", "webSocketDebuggerUrl": _TARGET_WS})
+
+    monkeypatch.setattr(browser_login, "_cdp_navigate", navigate)
+    prior = {**_urp_cookie("previous"), "expires": 2_000_001_000, "session": False}
+    after = {**prior, "value": "rotated" if rotated else "previous"}
+    snapshots = iter([[_tronclass_cookie("tc"), prior], [_tronclass_cookie("tc"), after]])
+    monkeypatch.setattr(browser_login, "_cdp_get_cookies", lambda _ws: next(snapshots))
+
+    record = browser_login.login_via_browser(ephemeral=False)
+    assert any(c.domain == config.TRONCLASS_HOST for c in record.cookies)
+    if reached or rotated:
+        assert [c.value for c in record.cookies if c.domain == config.URP_HOST] == [after["value"]]
+        assert not record.urp_warning
+    else:
+        assert not any(c.domain == config.URP_HOST for c in record.cookies)
+        assert "login-browser" in record.urp_warning

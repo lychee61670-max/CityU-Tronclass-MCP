@@ -67,7 +67,7 @@
 ### 設計原則
 
 - **本機優先**：登入、Cookie、憑據與快取均留在本機；MCP 不託管帳號，也不在雲端保存會話。
-- **最小權限**：預設只讀取本人資料；只有兩個經明確確認的寫入工具，其餘操作不提交作業、不選課、不簽到、不繳費。
+- **最小權限**：唯一會向校方提交申請的工具是 `book_seminar_room`，須先預覽並明確確認。MCP 不提交作業、不選課、不簽到、不繳費。
 - **Agent 友善**：回傳結構化 JSON 與清楚錯誤碼；課件透過短時一次性連結交由工作 Agent 自行下載。
 - **防護預設開啟**：站點白名單、HTTPS、限速與熔斷、PII 脫敏、輸出截斷與不可信內容標記均為預設行為。
 
@@ -205,7 +205,9 @@ cityu-tronclass-mcp export-session \
       cityu-tronclass-mcp cityu-tronclass-mcp import-session --in -
 ```
 
-> 口令僅透過環境變數傳遞，請勿寫入命令參數或 shell history；匯入完成後可執行 `unset CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE`。容器預設停用 OS Keyring；若未設定 `CITYU_TRONCLASS_MCP_VAULT_KEY`，金鑰會以明文 `.vault.key` 與 `session.enc` 一起存放在資料卷中，建議透過環境變數或 Docker secret 注入金鑰。Compose 預設把下載入口設為 `http://127.0.0.1:8765`；若 Agent 從其他位址存取，請以 `CITYU_TRONCLASS_MCP_PUBLIC_URL` 覆寫為可達的 HTTPS 位址。容器預設只綁定 loopback；對外部署請設定 TLS 或受信任的 HTTPS 反向代理，詳見 [SECURITY.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md)。
+> 口令僅透過環境變數傳遞，請勿寫入命令參數或 shell history；匯入完成後可執行 `unset CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE`。容器預設停用 OS Keyring；若未設定 `CITYU_TRONCLASS_MCP_VAULT_KEY`，金鑰會以明文 `.vault.key` 與 `session.enc` 一起存放在資料卷中，建議透過環境變數或 Docker secret 注入金鑰。
+
+Compose 在容器內監聽 `0.0.0.0:8765`，只將連接埠發佈到主機的 `127.0.0.1:8765`。本機下載入口預設為 `http://127.0.0.1:8765`。如需遠端存取，請先在主機上配置受信任的 HTTPS 反向代理，再將 `CITYU_TRONCLASS_MCP_PUBLIC_URL` 設為對外的 HTTPS 網址。Compose 的 `--trust-proxy` 不會啟用 TLS，請勿直接公開容器的 HTTP 連接埠。詳見 [SECURITY.md](https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/SECURITY.md)。
 
 ### 首次登入
 

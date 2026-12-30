@@ -4,6 +4,20 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
+## [0.9.8] - 2026-12-30
+
+### Campus services
+- Redact personal details in URP forms with an empty first value and in tables with grouped headers, merged cells, blank rows or multiple row groups.
+- Check URP application history after a seminar room submission returns HTTP 5xx. If a new application cannot be confirmed, the tool returns `booking_result_unknown` even when the list is unchanged. Check your applications before trying again. The tool never repeats the submission automatically.
+- Keep inconclusive URP responses from verifying a session. Recognize logout redirects and invalidate TronClass caches when usable cookies change or the server returns a login page.
+- When browser warmup times out without reaching URP or receiving any new URP cookies, keep the TronClass login and omit the unchanged URP cookies from the persistent profile.
+- Ignore commented-out registration and booking settings, including comments after JavaScript regular expressions containing quotes.
+
+### Downloads and deployment
+- Skip busy uploads during background cleanup, recover stale partial downloads, honor custom vault cache directories and avoid counting files behind directory symlinks as deleted.
+- Keep local HTTP available in Compose while requiring HTTPS for remote origins and download URLs. Deploy a trusted HTTPS reverse proxy before enabling remote access.
+- Filter malformed library and registry links, preserve wrapped library branch names in opening hours and correct outdated descriptions of library sessions and write access.
+
 ## [0.9.7] - 2026-12-29
 
 ### Upgrade notes

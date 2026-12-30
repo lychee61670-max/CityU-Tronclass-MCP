@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+from itertools import groupby
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -343,6 +345,9 @@ SENSITIVE_TABLE_HEADER_RE = re.compile(
     r"身份證|身份证|id\s*card|passport|護照|护照)",
     re.IGNORECASE,
 )
+# Compound field names such as 中文姓名 and 聯絡電郵 are stronger evidence
+# of a key/value form than a status that merely mentions a field (電郵確認).
+SENSITIVE_FIELD_SUFFIX_RE = re.compile(SENSITIVE_TABLE_HEADER_RE.pattern + r"$", re.IGNORECASE)
 TABLE_HEADER_LABEL_RE = re.compile(
     r"(?:"
     r"科目(?:名稱|代號|編號|類別)?|學分(?:數)?|狀態|備註|"
@@ -483,6 +488,29 @@ def _html_cell_span(cell: Any, attribute: str) -> int:
         return 1
 
 
+def _table_cell_rows(
+    rows: list[Any], cell_text: Callable[[Any, int], str]
+) -> list[list[_TableCell]]:
+    """Bound spans to their actual row group, including repeated tbody elements."""
+    result: list[list[_TableCell]] = []
+    for _, group in groupby(rows, key=lambda row: id(row.parent)):
+        group_rows = list(group)
+        for index, row in enumerate(group_rows):
+            remaining = len(group_rows) - index
+            cells = [
+                _TableCell(
+                    cell_text(cell, len(result)),
+                    cell.name == "th",
+                    _html_cell_span(cell, "colspan"),
+                    min(remaining, _html_cell_span(cell, "rowspan")),
+                )
+                for cell in row.find_all(["th", "td"], recursive=False)
+            ]
+            # Empty rows still consume a row of any active rowspan.
+            result.append(cells)
+    return result
+
+
 def _is_pair_shaped_row(row: list[TableCell]) -> bool:
     """Return True when a row is laid out as one or more `(label, value)` pairs."""
     if len(row) < 2 or len(row) % 2 != 0:
@@ -556,6 +584,17 @@ def _looks_like_vertical_pair_table(rows: list[list[TableCell]]) -> bool:
         return False
     if not any(_is_sensitive_pair_row(row) for row in rows):
         return False
+    if all(_row_has_label_value_tags(row) for row in rows):
+        # A blank field can also be an empty operation column next to a
+        # sensitive header. Require a clear field name in that ambiguous case.
+        sensitive_first_row = any(_is_sensitive_table_header(text) for text, _ in rows[0])
+        if not sensitive_first_row or any(
+            SENSITIVE_FIELD_SUFFIX_RE.search(_clean_label_text(row[index][0]))
+            for row in rows[1:]
+            for index in range(0, len(row), 2)
+            if row[index + 1][0].strip()
+        ):
+            return True
     if len(rows) > 1:
         later_even_texts = [
             str(row[index][0]).strip()
@@ -632,10 +671,15 @@ def _redact_vertical_rows(rows: list[list[TableCell]]) -> list[list[str]]:
 
 
 def _horizontal_header_index(rows: list[list[TableCell]]) -> int:
+    first_nonempty = None
     for index, row in enumerate(rows):
+        if not any(text for text, _ in row):
+            continue
         if len(row) > 1:
             return index
-    return 0
+        if first_nonempty is None:
+            first_nonempty = index
+    return first_nonempty or 0
 
 
 def _sanitize_horizontal_rows(rows: list[list[TableCell]]) -> list[list[str]]:
@@ -644,18 +688,17 @@ def _sanitize_horizontal_rows(rows: list[list[TableCell]]) -> list[list[str]]:
     sensitive: set[int] = set()
     occupied_until: dict[int, int] = {}
     cleaned_rows: list[list[str]] = []
-    grouped = False
+    header_until = 0
+    table_width = 0
     for index, row in enumerate(rows):
         header = index == header_index or (
-            grouped and bool(row) and (
+            index < header_until and bool(row) and (
                 all(is_th for _, is_th in row)
-                or all(_looks_like_exact_field_label(text) for text, _ in row if text)
+                or all(_looks_like_table_header_label(text) for text, _ in row if text)
             )
         )
-        grouped = header and any(
-            getattr(cell, "colspan", 1) > 1 or getattr(cell, "rowspan", 1) > 1 for cell in row
-        )
-        banner = len(row) == 1 and getattr(row[0], "colspan", 1) > 1
+        if not header and any(text for text, _ in row):
+            header_until = 0
         column = 0
         cleaned = []
         for cell in row:
@@ -667,15 +710,20 @@ def _sanitize_horizontal_rows(rows: list[list[TableCell]]) -> list[list[str]]:
             if height > 1:
                 occupied_until.update(dict.fromkeys(columns, index + height))
             text = sanitize_student_text(cell[0])
-            if header and _is_sensitive_table_header(text):
-                sensitive.update(columns)
+            if header:
+                # A higher header can span several levels of unmerged cells.
+                header_until = max(header_until, index + height, index + (2 if width > 1 else 1))
+                if _is_sensitive_table_header(text):
+                    sensitive.update(columns)
             elif (
-                index > header_index and not header and not banner
+                index > header_index
+                and not (len(row) == 1 and column == 0 and width > 1 and width >= table_width)
                 and text.strip() and not sensitive.isdisjoint(columns)
             ):
                 text = "<redacted>"
             cleaned.append(text)
             column += width
+        table_width = max(table_width, column)
         cleaned_rows.append(cleaned)
     return cleaned_rows
 
@@ -895,33 +943,16 @@ def parse_thesis_plan_html(html: str) -> dict[str, Any]:
         rows = _direct_table_rows(table)
         if not rows:
             continue
-        raw_headers: list[TableCell] = [
-            _TableCell(
-                _cell_text_without_nested_tables(cell, max_chars=100),
-                cell.name == "th",
-                _html_cell_span(cell, "colspan"),
-                _html_cell_span(cell, "rowspan"),
-            )
-            for cell in rows[0].find_all(["th", "td"], recursive=False)
-        ]
-        raw_rows: list[list[TableCell]] = []
-        for row in rows[1:101]:
-            cells = [
-                _TableCell(
-                    _cell_text_without_nested_tables(cell, max_chars=300),
-                    cell.name == "th",
-                    _html_cell_span(cell, "colspan"),
-                    _html_cell_span(cell, "rowspan"),
-                )
-                for cell in row.find_all(["th", "td"], recursive=False)
-            ]
-            if any(text for text, _ in cells):
-                raw_rows.append(cells)
+        raw_headers, *raw_rows = _table_cell_rows(
+            rows[:101],
+            lambda cell, index: _cell_text_without_nested_tables(cell, max_chars=100 if index == 0 else 300),
+        )
         if not any(text for text, _ in raw_headers) and not raw_rows:
             continue
         if _is_no_plan_placeholder_table(raw_headers, raw_rows):
             continue
         headers, body_rows = sanitize_table_with_header_cells(raw_headers, raw_rows)
+        body_rows = [row for row in body_rows if any(row)]
         if any(headers) or body_rows:
             tables.append({"headers": headers, "rows": body_rows})
 

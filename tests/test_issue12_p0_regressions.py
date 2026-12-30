@@ -88,7 +88,6 @@ def test_p0_1_docker_compose_supplies_download_public_url_and_vault_key(
     assert "CITYU_TRONCLASS_MCP_VAULT_KEY" in compose
     assert f"image: cityu-tronclass-mcp:{cityu_tronclass_mcp.__version__}" in compose
 
-    monkeypatch.setenv("CITYU_TRONCLASS_MCP_PUBLIC_URL", "http://127.0.0.1:8765")
     token = "http-security-strong-token-987654"
     monkeypatch.setenv(http_server.HTTP_TOKEN_ENV, token)
     monkeypatch.setattr("uvicorn.run", lambda *_a, **_k: None)
@@ -101,22 +100,16 @@ def test_p0_1_docker_compose_supplies_download_public_url_and_vault_key(
         return srv
 
     monkeypatch.setattr(cli, "build_server", fake_build_server)
-    rc = cli.main(
-        [
-            "serve",
-            "--transport",
-            "streamable-http",
-            "--host",
-            "0.0.0.0",
-            "--allow-remote",
-            "--insecure-http",
-            "--allowed-hosts",
-            "127.0.0.1,localhost,[::1]",
-        ]
-    )
-    assert rc == 0
-    assert captured["download_base_url"] == "http://127.0.0.1:8765"
-    assert captured["allow_insecure_http"] is True
+    command = json.loads(next(line.split("command:", 1)[1] for line in compose.splitlines() if "command:" in line))
+    for public_url, expected in (
+        ("http://127.0.0.1:8765", "http://127.0.0.1:8765"),
+        ("https://mcp.example.com", "https://mcp.example.com"),
+        ("http://mcp.example.com", ""),
+    ):
+        monkeypatch.setenv("CITYU_TRONCLASS_MCP_PUBLIC_URL", public_url)
+        assert cli.main(command) == 0
+        assert captured["download_base_url"] == expected
+        assert captured["allow_insecure_http"] is False
 
     monkeypatch.setenv("CITYU_TRONCLASS_MCP_DISABLE_KEYRING", "1")
     monkeypatch.setenv(

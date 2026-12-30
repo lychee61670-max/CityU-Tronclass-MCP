@@ -51,12 +51,9 @@ def _extract_doc_attachments(raw_html: str, *, base_url: str = REGISTRY_FORMS_UR
         href = str(link["href"]).strip()
         try:
             abs_url = urljoin(base_url, href)
+            ensure_allowed_url(abs_url, allowed_hosts=ALLOWED_REGISTRY_HOSTS)
             parsed = urlparse(abs_url)
-            host = (parsed.hostname or "").lower()
-            _ = parsed.port
-        except ValueError:
-            continue
-        if parsed.scheme != "https" or host not in ALLOWED_REGISTRY_HOSTS:
+        except (ValueError, AppError):
             continue
         ext = Path(parsed.path).suffix.lower()
         if ext not in DOC_EXTENSIONS:

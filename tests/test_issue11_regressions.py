@@ -95,13 +95,14 @@ def test_p0_2_http_transport_security_hosts_origins_ipv6_and_download_guard(
         )
     assert wildcard_err.value.code == "invalid_allowed_hosts"
 
-    # docker-compose style: 0.0.0.0 + --insecure-http + loopback allowed_hosts accepts localhost + http Origin.
+    # docker-compose style: 0.0.0.0 + --trust-proxy + loopback allowed_hosts accepts localhost + http Origin.
     compose_app = http_server.build_authenticated_http_app(
         srv,
         host="0.0.0.0",
         allow_remote=True,
         auth_token=token,
-        allow_insecure_http=True,
+        trust_proxy=True,
+        public_url="https://mcp.example.com",
         allowed_hosts=["127.0.0.1", "localhost", "[::1]"],
     )
     init_body = {
@@ -123,6 +124,10 @@ def test_p0_2_http_transport_security_hosts_origins_ipv6_and_download_guard(
     with TestClient(compose_app, base_url="http://localhost:8765") as client:
         resp = client.post("/mcp", headers=headers, json=init_body)
         assert resp.status_code == 200
+
+        for scheme, expected in (("http", 403), ("https", 200)):
+            remote = {**headers, "Host": "mcp.example.com", "Origin": f"{scheme}://mcp.example.com"}
+            assert client.post("/mcp", headers=remote, json=init_body).status_code == expected
 
     # Non-loopback IPv6 literal preserves brackets in Host/Origin validation.
     ipv6_srv = server_mod.build_server(paths=config.resolve_paths(), vault=SessionVault(config.resolve_paths()))

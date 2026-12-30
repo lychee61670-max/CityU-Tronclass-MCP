@@ -32,6 +32,7 @@ from .http_client import (
     request_get_with_retry,
     stream_download_verified,
 )
+from .materials import _purge_stale_download
 from .vault import _cross_process_lock
 
 YEAR_PATTERN = re.compile(r"(20\d{2})\s*[-–—－/／]\s*((?:20)?\d{2})(?!\d)")
@@ -374,6 +375,8 @@ def _purge_expired_calendar_cache(cache_dir: Path, cache_ttl_seconds: int) -> No
         return
     with _calendar_cache_lock(cache_dir):
         now = time.time()
+        for part in cache_dir.glob(".dl_*.part"):
+            _purge_stale_download(part)
         for path in cache_dir.glob("*.pdf"):
             try:
                 if (now - path.stat().st_mtime) >= cache_ttl_seconds or not _is_pdf_file(path):

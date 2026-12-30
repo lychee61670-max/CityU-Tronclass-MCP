@@ -332,12 +332,35 @@ def _get_upload_lock(target_dir: Path, upload_id: int) -> threading.Lock:
         return lock
 
 
+def _upload_lock_file(target_dir: Path, upload_id: int) -> Path:
+    return target_dir / f".upload_{upload_id}.lock"
+
+
 @contextlib.contextmanager
 def upload_lock(target_dir: Path, upload_id: int):
     """Serialize cache/download work for one upload across threads and processes."""
-    lock_file = target_dir / f".upload_{upload_id}.lock"
+    lock_file = _upload_lock_file(target_dir, upload_id)
     with _get_upload_lock(target_dir, upload_id), _cross_process_lock(lock_file):
         yield
+
+
+@contextlib.contextmanager
+def _try_upload_lock(target_dir: Path, upload_id: int) -> Iterator[bool]:
+    """Best-effort cleanup must never wait for a download in this or another process."""
+    lock = _get_upload_lock(target_dir, upload_id)
+    with contextlib.ExitStack() as stack:
+        if not lock.acquire(blocking=False):
+            yield False
+            return
+        stack.callback(lock.release)
+        try:
+            stack.enter_context(_cross_process_lock(_upload_lock_file(target_dir, upload_id), timeout=0))
+        except (AppError, OSError) as exc:
+            if isinstance(exc, AppError) and exc.code != "vault_locked":
+                raise
+            yield False
+            return
+        yield True
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
@@ -906,7 +929,7 @@ def _read_upload_cache_meta(meta_path: Path) -> tuple[dict[str, Any], float] | N
     """Read and validate a cache sidecar, rejecting non-dict, non-finite, or damaged data."""
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError, TypeError):
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
         return None
     if not isinstance(meta, dict):
         return None
@@ -923,60 +946,69 @@ def _read_upload_cache_meta(meta_path: Path) -> tuple[dict[str, Any], float] | N
     return meta, cached_at
 
 
+def _purge_stale_download(
+    path: Path,
+    max_age_seconds: int = ORPHAN_DOWNLOAD_MAX_AGE_SECONDS,
+    *,
+    upload_id: int | None = None,
+) -> int:
+    """Skip fresh or busy staging files and recheck age under the writer's lock."""
+    cutoff = time.time() - max(0, max_age_seconds)
+    try:
+        if path.lstat().st_mtime > cutoff:
+            return 0
+        if upload_id is None:
+            path.unlink()
+        else:
+            with _try_upload_lock(path.parent, upload_id) as acquired:
+                if not acquired or path.lstat().st_mtime > cutoff:
+                    return 0
+                path.unlink()
+        return 1
+    except OSError:
+        return 0
+
+
 def purge_expired_material_cache(
     target_dir: Path,
     cache_ttl_seconds: int,
     *,
     orphan_max_age_seconds: int = ORPHAN_DOWNLOAD_MAX_AGE_SECONDS,
 ) -> int:
-    """Remove stale `.download` temp files (>10 min old) and expired material cache entries."""
+    """Remove stale staging files and expired material cache entries without waiting on writers."""
     if not target_dir.exists():
         return 0
     removed = 0
 
-    def _unlink_orphan_if_stale(path: Path) -> int:
-        try:
-            if (time.time() - path.stat().st_mtime) >= max(0, orphan_max_age_seconds):
-                path.unlink()
-                return 1
-        except OSError:
-            pass
-        return 0
-
+    for orphan in target_dir.glob(".dl_*.part"):
+        removed += _purge_stale_download(orphan, orphan_max_age_seconds)
     for orphan in list(target_dir.glob("*.download")):
         match = UPLOAD_ORPHAN_RE.match(orphan.name)
-        if match:
-            with upload_lock(target_dir, int(match.group(1))):
-                removed += _unlink_orphan_if_stale(orphan)
-        else:
-            removed += _unlink_orphan_if_stale(orphan)
+        removed += _purge_stale_download(
+            orphan, orphan_max_age_seconds, upload_id=int(match.group(1)) if match else None
+        )
+
+    def _expired_meta(path: Path) -> dict[str, Any] | None:
+        parsed = _read_upload_cache_meta(path)
+        if parsed is None:
+            return {}  # Damaged metadata is also eligible for removal.
+        meta, cached_at = parsed
+        return meta if time.time() - cached_at >= cache_ttl_seconds else None
 
     if cache_ttl_seconds > 0:
         for meta_path in list(target_dir.glob("upload_*.meta.json")):
             match = UPLOAD_CACHE_META_RE.match(meta_path.name)
-            if match is None:
+            if match is None or _expired_meta(meta_path) is None:
                 continue
-            with upload_lock(target_dir, int(match.group(1))):
-                expired = False
-                cached_name = ""
-                extracted_name = ""
-                try:
-                    parsed_meta = _read_upload_cache_meta(meta_path)
-                    if parsed_meta is None:
-                        expired = True
-                    else:
-                        meta, cached_at = parsed_meta
-                        cached_name = str(meta.get("cached_file") or "")
-                        extracted_name = str(meta.get("extracted_file") or "")
-                        if (time.time() - cached_at) >= cache_ttl_seconds:
-                            expired = True
-                except Exception:
-                    expired = True
-
-                if not expired:
+            with _try_upload_lock(target_dir, int(match.group(1))) as acquired:
+                if not acquired:
+                    continue
+                meta = _expired_meta(meta_path)
+                if meta is None:
                     continue
 
-                for name in (cached_name, extracted_name):
+                for field in ("cached_file", "extracted_file"):
+                    name = str(meta.get(field) or "")
                     if name:
                         rel = target_dir / Path(name).name
                         with contextlib.suppress(OSError):
@@ -990,11 +1022,14 @@ def purge_expired_material_cache(
 
     for cache_file in list(target_dir.glob("upload_*")):
         match = UPLOAD_CACHE_FILE_RE.match(cache_file.name)
-        if match is None or cache_file.name.endswith(".meta.json") or not cache_file.is_file():
+        if match is None or cache_file.name.endswith((".meta.json", ".download")) or not cache_file.is_file():
             continue
         upload_id = int(match.group(1))
-        with upload_lock(target_dir, upload_id):
-            if _meta_file_path(target_dir, upload_id).exists():
+        meta_path = _meta_file_path(target_dir, upload_id)
+        if meta_path.exists():
+            continue
+        with _try_upload_lock(target_dir, upload_id) as acquired:
+            if not acquired or meta_path.exists():
                 continue
             try:
                 if cache_file.is_file():
@@ -1009,25 +1044,22 @@ def purge_expired_material_cache(
 def clear_all_caches(paths: AppPaths | None = None) -> dict[str, int]:
     """Clear all locally cached course materials and public calendar PDFs."""
     resolved = paths or resolve_paths()
-    removed_materials = 0
-    removed_calendars = 0
-    removed_agent_downloads = 0
 
-    if resolved.materials_cache_dir.exists():
-        removed_materials = sum(1 for p in resolved.materials_cache_dir.rglob("*") if p.is_file())
-        shutil.rmtree(resolved.materials_cache_dir, ignore_errors=True)
-    if resolved.calendar_cache_dir.exists():
-        removed_calendars = sum(1 for p in resolved.calendar_cache_dir.rglob("*") if p.is_file())
-        shutil.rmtree(resolved.calendar_cache_dir, ignore_errors=True)
-    agent_downloads = resolved.cache_dir / "agent_downloads"
-    if agent_downloads.exists():
-        removed_agent_downloads = sum(1 for p in agent_downloads.rglob("*") if p.is_file())
-        shutil.rmtree(agent_downloads, ignore_errors=True)
+    def _clear(directory: Path) -> int:
+        if directory.is_symlink():
+            with contextlib.suppress(OSError):
+                directory.unlink(missing_ok=True)
+            return 0
+        if not directory.exists():
+            return 0
+        files = [p for p in directory.rglob("*") if not p.is_symlink() and p.is_file()]
+        shutil.rmtree(directory, ignore_errors=True)
+        return sum(not path.exists() for path in files)
 
     return {
-        "materials_removed": removed_materials,
-        "calendars_removed": removed_calendars,
-        "agent_downloads_removed": removed_agent_downloads,
+        "materials_removed": _clear(resolved.materials_cache_dir),
+        "calendars_removed": _clear(resolved.calendar_cache_dir),
+        "agent_downloads_removed": _clear(resolved.cache_dir / "agent_downloads"),
     }
 
 
@@ -1291,7 +1323,7 @@ def download_and_read_upload(
     resolved_tc = tronclass or TronClassClient(client)
     upload_meta = require_downloadable_upload(resolved_tc, course_id, upload_id)
 
-    target_dir = cache_dir or resolve_paths().materials_cache_dir
+    target_dir = cache_dir or (getattr(vault, "paths", None) or resolve_paths()).materials_cache_dir
     target_dir.mkdir(parents=True, exist_ok=True)
     if cache_ttl_seconds > 0:
         purge_expired_material_cache(target_dir, cache_ttl_seconds)

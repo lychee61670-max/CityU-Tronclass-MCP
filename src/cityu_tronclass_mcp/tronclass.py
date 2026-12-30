@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlparse
 from .attendance import build_course_attendance
 from .config import APPS_PANEL_BASE_URL, TRONCLASS_HOST
 from .errors import AppError
-from .http_client import TronClassHttpClient
+from .http_client import TronClassHttpClient, build_valid_cookies
 from .privacy import html_to_plain_text, normalize_key_name, sanitize_path_identifiers
 from .privacy import scrub_sensitive_fields as _scrub_sensitive_fields
 
@@ -894,26 +894,16 @@ class TronClassClient:
             return None
         if record is None:
             return None
+        # Use the same expiry, ASCII and domain-scope rules as outgoing requests.
+        cookies = list(build_valid_cookies(record, allowed_hosts={TRONCLASS_HOST}).jar)
         state = getattr(vault, "_session_state", None)
-        if callable(state) and state(record, TRONCLASS_HOST, record.cookies) in {"invalid", "expired", "missing"}:
+        if not cookies or (
+            callable(state) and state(record, TRONCLASS_HOST, cookies) in {"invalid", "expired", "missing"}
+        ):
             self.invalidate_cache()
             return None
-        cookie_parts: list[str] = []
-        for cookie in getattr(record, "cookies", None) or []:
-            domain = str(getattr(cookie, "domain", "") or "").lstrip(".").lower()
-            if domain == TRONCLASS_HOST or domain.endswith("." + TRONCLASS_HOST):
-                cookie_parts.append(
-                    "|".join(
-                        (
-                            str(getattr(cookie, "name", "") or ""),
-                            domain,
-                            str(getattr(cookie, "path", "/") or "/"),
-                            str(getattr(cookie, "value", "") or ""),
-                        )
-                    )
-                )
-        cookie_parts.sort()
-        cookie_digest = hashlib.sha256("\x1f".join(cookie_parts).encode("utf-8")).hexdigest()
+        cookie_parts = sorted((c.name, c.domain, c.path, c.value) for c in cookies)
+        cookie_digest = hashlib.sha256(json.dumps(cookie_parts).encode("utf-8")).hexdigest()
         return (
             getattr(record, "saved_at", ""),
             getattr(record, "auth_method", ""),
@@ -1345,7 +1335,7 @@ class TronClassClient:
                     return self._cached_internal_uid[0]
 
         try:
-            resp = self.http.get_raw("/", accept="text/html")
+            resp, record = self.http._get_raw_with_session("/", accept="text/html")
         except AppError as exc:
             if exc.code == "not_authenticated":
                 self.invalidate_cache()
@@ -1358,6 +1348,7 @@ class TronClassClient:
         user_found, internal_uid = _extract_global_user_id(resp.text)
         if internal_uid is None:
             if user_found:
+                self.http.vault.record_session_check(record, TRONCLASS_HOST, valid=False)
                 self.invalidate_cache()
                 raise AppError(
                     "not_authenticated",

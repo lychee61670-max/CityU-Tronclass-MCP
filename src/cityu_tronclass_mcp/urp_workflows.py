@@ -337,13 +337,13 @@ class UrpWorkflowsMixin(UrpBaseClient):
         """List URP service-application templates (read-only)."""
         with self._session_client() as client:
             resp = self._follow_ican_url(client, WORKFLOW_LIST_URL)
-        templates = parse_workflow_templates(resp.text)
-        if not templates and not looks_like_workflow_template_list_page(resp.text):
-            raise AppError(
-                "urp_parse_error",
-                "URP 服務申請表單列表頁面結構異常（可能為維護或錯誤頁），無法確認可用表單。",
-                hint="請稍後重試，或由使用者本人登入 URP 服務申請頁面查看。",
-            )
+            templates = parse_workflow_templates(resp.text)
+            if not templates and not looks_like_workflow_template_list_page(resp.text):
+                raise AppError(
+                    "urp_parse_error",
+                    "URP 服務申請表單列表頁面結構異常（可能為維護或錯誤頁），無法確認可用表單。",
+                    hint="請稍後重試，或由使用者本人登入 URP 服務申請頁面查看。",
+                )
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
@@ -374,7 +374,7 @@ class UrpWorkflowsMixin(UrpBaseClient):
                 client,
                 f"{WORKFLOW_NEW_URL}?templateId={template_id}",
             )
-        fields = parse_workflow_template_fields(form_resp.text)
+            fields = parse_workflow_template_fields(form_resp.text)
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
@@ -393,25 +393,25 @@ class UrpWorkflowsMixin(UrpBaseClient):
         """List the user's URP service applications without applicant name/student number."""
         with self._session_client() as client:
             resp = self._follow_ican_url(client, WORKFLOW_MY_URL)
-        if not looks_like_workflow_list_page(resp.text):
-            raise AppError(
-                "urp_parse_error",
-                "URP「我發起的申請」頁面結構異常（可能為維護或錯誤頁），無法確認申請紀錄。",
-                hint=(
-                    "請勿在未確認前重複提交申請；請稍後重試，"
-                    "或由使用者本人登入 URP「我發起的申請」核查。"
-                ),
-            )
-        applications = parse_my_workflow_applications(resp.text)
-        if not applications and has_visible_workflow_history_link(resp.text):
-            raise AppError(
-                "urp_parse_error",
-                "URP「我發起的申請」頁面含有申請連結，但未能解析申請紀錄結構。",
-                hint=(
-                    "請勿在未確認前重複提交申請；請稍後重試，"
-                    "或由使用者本人登入 URP「我發起的申請」核查。"
-                ),
-            )
+            if not looks_like_workflow_list_page(resp.text):
+                raise AppError(
+                    "urp_parse_error",
+                    "URP「我發起的申請」頁面結構異常（可能為維護或錯誤頁），無法確認申請紀錄。",
+                    hint=(
+                        "請勿在未確認前重複提交申請；請稍後重試，"
+                        "或由使用者本人登入 URP「我發起的申請」核查。"
+                    ),
+                )
+            applications = parse_my_workflow_applications(resp.text)
+            if not applications and has_visible_workflow_history_link(resp.text):
+                raise AppError(
+                    "urp_parse_error",
+                    "URP「我發起的申請」頁面含有申請連結，但未能解析申請紀錄結構。",
+                    hint=(
+                        "請勿在未確認前重複提交申請；請稍後重試，"
+                        "或由使用者本人登入 URP「我發起的申請」核查。"
+                    ),
+                )
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),

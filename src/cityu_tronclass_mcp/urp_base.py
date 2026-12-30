@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
+from bs4 import BeautifulSoup
 
 from .config import (
     ALLOWED_AUTH_HOSTS,
@@ -41,7 +42,7 @@ from .http_client import (
     request_post_with_retry,
 )
 from .privacy import strip_hidden_html
-from .tronclass import TronClassClient
+from .tronclass import TronClassClient, _skip_js_regex_literal
 from .vault import SessionRecord, SessionVault, session_identity_digest
 
 JS_REDIRECT_RE = re.compile(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]")
@@ -114,6 +115,11 @@ def _strip_js_comments_in_code(code: str) -> str:
                     if chars[index] not in "\r\n":
                         chars[index] = " "
                     index += 1
+                continue
+            # A quote inside a regex must not hide comments later in the script.
+            regex_end = _skip_js_regex_literal(code, index)
+            if regex_end is not None:
+                index = regex_end
                 continue
         index += 1
     return "".join(chars)
@@ -430,6 +436,23 @@ def _iter_safe_js_redirect_targets(sample: str, base_url: str = "") -> Iterator[
         yield resolved
 
 
+def _is_js_logout_stub(html: str) -> bool:
+    """Recognize a standalone logout instruction, never a page's sign-out control."""
+    if len(html) >= JS_REDIRECT_STUB_MAX_CHARS or "window.location.href" not in html:
+        return False
+    soup = BeautifulSoup(html, "html.parser")
+    if (soup.body or soup).get_text(strip=True):
+        return False
+    for script in soup.find_all("script"):
+        if script.find_parent(["template", "noscript"]) is not None:
+            continue
+        code = _strip_js_comments_in_code(str(script.string or "")).strip().rstrip(";").strip()
+        match = JS_REDIRECT_RE.fullmatch(code)
+        if match and is_logout_redirect_url(match.group(1).strip()):
+            return True
+    return False
+
+
 def looks_like_login_html(html: str, base_url: str = "") -> bool:
     """Detect login redirects/forms before hidden `<script>` tags are stripped."""
     if not html:
@@ -533,15 +556,25 @@ class UrpBaseClient:
             else:
                 # Some submissions interpret their final response after leaving
                 # this context. A login page or redirect is never proof of success.
-                if last is not None and last.url.host == URP_HOST:
+                if last is not None:
                     if self._session_rejected(last):
                         self.vault.record_session_check(record, URP_HOST, valid=False)
-                    elif last.status_code == 200 and last.request.method == "GET":
+                    elif (
+                        last.url.host == URP_HOST
+                        and last.status_code == 200
+                        and last.request.method == "GET"
+                        and not last.extensions.get("cityu_urp_inconclusive")
+                    ):
                         self.vault.record_session_check(record, URP_HOST, valid=True)
             finally:
                 # A local refresh failure must not change the result of a completed request.
                 with suppress(AppError, OSError):
                     persist_cookie_jar_updates(self.vault, record, client.cookies.jar, sent_keys=sent_keys)
+
+    @staticmethod
+    def _mark_inconclusive(response: httpx.Response) -> None:
+        """Some parsers can return a useful empty result without proving authentication."""
+        response.extensions["cityu_urp_inconclusive"] = True
 
     @staticmethod
     def _json_denies_session(response: httpx.Response) -> bool:
@@ -616,7 +649,7 @@ class UrpBaseClient:
             return True
         if looks_json:
             return False
-        return looks_like_login_html(sample, str(resp.url))
+        return looks_like_login_html(sample, str(resp.url)) or _is_js_logout_stub(sample)
 
     def _ensure_urp_session_response(self, resp: httpx.Response, *, context: str) -> None:
         """Raise `needs_browser_sso` for URP redirects, auth failures, or login pages."""

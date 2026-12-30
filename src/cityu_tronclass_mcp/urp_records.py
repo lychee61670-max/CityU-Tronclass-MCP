@@ -16,8 +16,8 @@ from .http_client import is_login_redirect_url
 from .privacy import sanitize_path_identifiers, scrub_sensitive_fields, strip_hidden_html
 from .urp_academic import (
     CLASS_SELECT_STEP_URL,
-    _html_cell_span,
     _looks_like_table_header_label,
+    _table_cell_rows,
     _TableCell,
     ensure_json_not_error_envelope,
     parse_course_selection_step,
@@ -602,36 +602,22 @@ def parse_study_map_html(html: str) -> dict[str, Any]:
     page_unpublished = _has_study_map_unpublished_marker(text)
     if content is not None:
         for tbl in content.find_all("table")[:10]:
-            raw_rows: list[list[tuple[str, bool]]] = []
-            for tr in _table_direct_rows(tbl):
-                cells = [
-                    _TableCell(
-                        _cell_text_without_nested_tables(c),
-                        c.name == "th",
-                        _html_cell_span(c, "colspan"),
-                        _html_cell_span(c, "rowspan"),
-                    )
-                    for c in tr.find_all(["th", "td"], recursive=False)
-                ]
-                if any(text for text, _ in cells):
-                    raw_rows.append(cells)
+            raw_rows = _table_cell_rows(
+                _table_direct_rows(tbl), lambda cell, _: _cell_text_without_nested_tables(cell)
+            )
             if not raw_rows or _is_study_map_unpublished_placeholder_table(
                 raw_rows,
                 page_unpublished=page_unpublished,
             ):
                 continue
             if page_unpublished:
-                raw_rows = [
-                    row
-                    for row in raw_rows
-                    if not _is_study_map_placeholder_row(
-                        row,
-                        page_unpublished=True,
-                    )
-                ]
-                if not raw_rows:
-                    continue
-            rows_out = sanitize_table_cell_rows(raw_rows)
+                # Hide placeholder text but retain the row and its own spans.
+                for index, row in enumerate(raw_rows):
+                    if _is_study_map_placeholder_row(row, page_unpublished=True):
+                        raw_rows[index] = [
+                            _TableCell("", cell[1], cell.colspan, cell.rowspan) for cell in row
+                        ]
+            rows_out = [row for row in sanitize_table_cell_rows(raw_rows) if any(row)]
             if rows_out:
                 tables_data.append(rows_out)
 
@@ -894,7 +880,7 @@ class UrpRecordsMixin(UrpBaseClient):
     def get_academic_records(self) -> dict[str, Any]:
         with self._session_client() as client:
             resp = self._open_campus_app(client, ("歷年成績", "academic record"))
-        parsed = parse_academic_records_html(resp.text)
+            parsed = parse_academic_records_html(resp.text)
         return {
             "ok": True,
             "source_url": f"https://{URP_HOST}{sanitize_path_identifiers(resp.url.path)}",
@@ -905,7 +891,7 @@ class UrpRecordsMixin(UrpBaseClient):
     def get_course_selection_list(self) -> dict[str, Any]:
         with self._session_client() as client:
             resp = self._open_campus_app(client, ("選科小表", "course list"))
-        parsed = parse_course_selection_html(resp.text)
+            parsed = parse_course_selection_html(resp.text)
         return {
             "ok": True,
             "source_url": f"https://{URP_HOST}/ClassSelectWeb/ClassList/StudentClassList",
@@ -916,7 +902,9 @@ class UrpRecordsMixin(UrpBaseClient):
     def get_study_map(self) -> dict[str, Any]:
         with self._session_client() as client:
             resp = self._open_campus_app(client, ("個人培養方案", "personal training"))
-        parsed = parse_study_map_html(resp.text)
+            parsed = parse_study_map_html(resp.text)
+            if not parsed["published"] and not _has_study_map_unpublished_marker(parsed["message"]):
+                self._mark_inconclusive(resp)
         return {
             "ok": True,
             "source_url": f"https://{URP_HOST}{sanitize_path_identifiers(resp.url.path)}",
@@ -1056,9 +1044,9 @@ class UrpRecordsMixin(UrpBaseClient):
                     hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
                 )
 
-        post_soup = BeautifulSoup(strip_hidden_html(post_resp.text), "html.parser")
-        _ensure_tuition_page_structure(post_soup)
-        parsed = _parse_tuition_bills_soup(post_soup)
+            post_soup = BeautifulSoup(strip_hidden_html(post_resp.text), "html.parser")
+            _ensure_tuition_page_structure(post_soup)
+            parsed = _parse_tuition_bills_soup(post_soup)
         if target_year and _normalize_year_key(parsed.get("academic_year", "")) != target_year:
             raise AppError(
                 "semester_not_available",

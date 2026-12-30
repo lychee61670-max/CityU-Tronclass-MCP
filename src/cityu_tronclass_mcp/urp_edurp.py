@@ -514,12 +514,12 @@ class UrpEdurpMixin(UrpBaseClient):
                 client,
                 f"{STUDENT_DATA_BASE_URL}/RegisterData",
             )
+            registration = parse_student_registration_html(register_resp.text)
             transcript_resp = self._follow_urp_url(
                 client,
                 f"{STUDENT_DATA_BASE_URL}/StudentTranscript",
             )
-        registration = parse_student_registration_html(register_resp.text)
-        transcript = parse_student_transcript_html(transcript_resp.text)
+            transcript = parse_student_transcript_html(transcript_resp.text)
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
@@ -531,7 +531,9 @@ class UrpEdurpMixin(UrpBaseClient):
         """Read the student's thesis plan list from URP."""
         with self._session_client() as client:
             resp = self._open_campus_app(client, ("論文計劃", "Thesis Plan"))
-        parsed = parse_thesis_plan_html(resp.text)
+            parsed = parse_thesis_plan_html(resp.text)
+            if parsed["has_plan"] and not (parsed["tables"] or parsed["links"]):
+                self._mark_inconclusive(resp)
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
@@ -558,7 +560,9 @@ class UrpEdurpMixin(UrpBaseClient):
                 client,
                 f"{THESIS_BASE_URL}/EasySearch?{urlencode({'x2z': x2z})}",
             )
-        parsed = parse_thesis_categories_html(easy.text)
+            parsed = parse_thesis_categories_html(easy.text)
+            if not parsed["categories"]:
+                self._mark_inconclusive(easy)
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),
@@ -715,7 +719,7 @@ class UrpEdurpMixin(UrpBaseClient):
                     },
                 }
 
-        parsed = parse_thesis_search_result_html(resp.text)
+            parsed = parse_thesis_search_result_html(resp.text)
         all_results = parsed["results"]
         sliced = all_results[safe_offset : safe_offset + safe_limit]
         return {
@@ -738,7 +742,7 @@ class UrpEdurpMixin(UrpBaseClient):
                 client,
                 f"{THESIS_BASE_URL}/TopicDetail/{thesis_id}?{urlencode({'x2z': x2z})}",
             )
-        parsed = parse_thesis_detail_html(resp.text)
+            parsed = parse_thesis_detail_html(resp.text)
         return {
             "ok": True,
             "fetched_at": datetime.now(UTC).isoformat(),

@@ -725,7 +725,9 @@ def test_p2_21_cli_error_stream_atomic_export_and_rooms_yes(
     assert rc == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert json.loads(captured.err)["error"]["code"] == "not_authenticated"
+    error = json.loads(captured.err)["error"]
+    assert error["code"] == "not_authenticated"
+    assert "TronClass" in error["message"] and "圖書館" not in error["message"]
 
     vault = SessionVault(config.resolve_paths())
     _seed_vault(vault, login_lineage_id="lineage-A", account_key="account-key-A")

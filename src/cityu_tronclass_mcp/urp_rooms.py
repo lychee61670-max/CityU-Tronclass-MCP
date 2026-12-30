@@ -20,7 +20,7 @@ from .privacy import (
     scrub_sensitive_fields,
     strip_hidden_html,
 )
-from .urp_base import extract_js_json_value, looks_like_login_html
+from .urp_base import _strip_js_comments, extract_js_json_value, looks_like_login_html
 
 
 @dataclass(frozen=True)
@@ -492,9 +492,10 @@ def parse_room_booking_config(html: str, campus: RoomCampus) -> RoomBookingConfi
             matching_floor = floors[0]
         if matching_floor is not None and matching_floor.get("Name"):
             floor_name = str(matching_floor["Name"]).strip()
-    booking_start = _parse_js_date(html, "startMinDate") or macau_today()
+    cleaned = _strip_js_comments(html)
+    booking_start = _parse_js_date(cleaned, "startMinDate") or macau_today()
 
-    date_limit_raw = re.search(r"\$scope\.dateLimitRange\s*=\s*(\d+)", html)
+    date_limit_raw = re.search(r"\$scope\.dateLimitRange\s*=\s*(\d+)", cleaned)
     date_limit_days = int(date_limit_raw.group(1)) if date_limit_raw else 6
 
     duration = _extract_js_json(html, "reservationDuration")

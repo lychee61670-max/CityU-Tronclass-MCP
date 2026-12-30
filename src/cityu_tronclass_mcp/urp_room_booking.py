@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, date, datetime
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -14,7 +15,7 @@ from bs4 import BeautifulSoup
 
 from .config import TRONCLASS_HOST, URP_HOST
 from .errors import AppError
-from .http_client import is_login_redirect_url
+from .http_client import is_login_redirect_url, is_logout_redirect_url
 from .privacy import strip_hidden_html
 from .urp_base import UrpBaseClient
 from .urp_rooms import (
@@ -539,25 +540,23 @@ class UrpRoomBookingMixin(UrpBaseClient):
         expected_session: str | None = None,
     ) -> dict[str, str] | None:
         try:
-            if client is None:
-                with self._session_client(expected_session=expected_session) as verify_client:
-                    return self._fetch_application_snapshot(
-                        verify_client,
-                        campus_key=campus_key,
-                    )
-            resp = self._follow_ican_url(client, WORKFLOW_MY_URL)
-            if resp.status_code != 200 or self._looks_like_login_response(resp):
-                return None
-            if not looks_like_workflow_list_page(resp.text):
-                return None
-            applications = parse_my_workflow_applications(resp.text)
-            if not applications and has_visible_workflow_history_link(resp.text):
-                return None
-            return self._application_snapshot(
-                applications,
-                campus_key=campus_key,
+            session = nullcontext(client) if client is not None else self._session_client(
+                expected_session=expected_session
             )
+            with session as verify_client:
+                resp = self._follow_ican_url(verify_client, WORKFLOW_MY_URL)
+                if resp.status_code != 200 or self._looks_like_login_response(resp):
+                    return None
+                snapshot = None
+                if looks_like_workflow_list_page(resp.text):
+                    applications = parse_my_workflow_applications(resp.text)
+                    if applications or not has_visible_workflow_history_link(resp.text):
+                        snapshot = self._application_snapshot(applications, campus_key=campus_key)
+                if snapshot is None:
+                    self._mark_inconclusive(resp)
+                return snapshot
         except Exception:
+            # The session must see a login rejection before this best-effort read degrades.
             return None
 
     def get_seminar_room_availability(
@@ -1056,6 +1055,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
             if (
                 next_host != URP_HOST
                 or is_login_redirect_url(next_url)
+                or is_logout_redirect_url(next_url)
                 or "/login" in next_path
                 or "/signin" in next_path
             ):
@@ -1076,12 +1076,21 @@ class UrpRoomBookingMixin(UrpBaseClient):
                         "或到 URP「我發起的申請」檢查是否已產生新單號。"
                     ),
                 )
-        elif status in (502, 504):
-            raise AppError(
-                "booking_result_unknown",
-                f"URP 閘道在提交時逾時（HTTP {status}），無法確認學校是否已收到申請。",
-                hint="切勿自動重試；請先呼叫 list_my_service_applications 或到 URP「我發起的申請」檢查是否已產生新單號。",
+        elif 500 <= status < 600:
+            # A server error can follow a committed write. Even an unchanged
+            # list cannot rule out a delayed update, so never retry the POST.
+            after_apps = self._fetch_application_snapshot(
+                campus_key=campus_info.key, expected_session=expected_session
             )
+            if not _has_new_confirmed_application(before_apps, after_apps):
+                raise AppError(
+                    "booking_result_unknown",
+                    f"URP 提交時發生伺服器錯誤（HTTP {status}），無法確認預約申請是否已建立。",
+                    hint=(
+                        "切勿自動重試；請先呼叫 list_my_service_applications "
+                        "或到 URP「我發起的申請」檢查是否已產生新單號。"
+                    ),
+                )
         elif not (200 <= status < 300):
             if status in (401, 403):
                 raise AppError(

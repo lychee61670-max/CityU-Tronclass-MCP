@@ -202,7 +202,8 @@ def test_dockerfile_defaults_safe_and_compose_opts_in_explicitly() -> None:
     assert '"127.0.0.1:8765:8765"' in compose
     assert "command:" in compose
     assert "--allow-remote" in compose
-    assert "--insecure-http" in compose
+    assert "--trust-proxy" in compose
+    assert "--insecure-http" not in compose
 
 
 def test_issue1_regression_test_names_do_not_collide_with_issue_numbers() -> None:

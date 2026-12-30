@@ -566,7 +566,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not status.get("tronclass_session"):
                     raise AppError(
                         "not_authenticated",
-                        "目前尚未登入 TronClass（或僅含圖書館會話），無法執行線上驗證。",
+                        "目前尚未登入 TronClass，無法執行線上驗證。",
                         hint="請執行 `cityu-tronclass-mcp login-browser` 完成登入後重試。",
                     )
                 tc = TronClassClient(TronClassHttpClient(vault))

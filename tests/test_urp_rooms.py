@@ -597,12 +597,13 @@ def test_book_seminar_room_validates_and_never_retries_non_idempotent_post(
     assert race.value.code == "room_unavailable"
     assert mock.post_paths.count("/urp/ican/workflow/new") == 0
 
-    # A 503 on booking submission must NOT be retried (prevents duplicate applications).
+    # Even two empty snapshots cannot rule out a delayed write after a 503.
     mock.available_room_ids = None
     mock.workflow_post_status = 503
-    with pytest.raises(AppError) as failed:
+    with pytest.raises(AppError) as unavailable:
         client.book_seminar_room("taipa", "2026-12-19", "10:00", "11:00", "HLG101")
-    assert failed.value.code == "urp_booking_failed"
+    assert unavailable.value.code == "booking_result_unknown"
+    assert "切勿自動重試" in unavailable.value.hint
     assert mock.post_paths.count("/urp/ican/workflow/new") == 1
 
     # Validation errors from URP are redacted before being returned to the Agent.
@@ -624,3 +625,60 @@ def test_book_seminar_room_validates_and_never_retries_non_idempotent_post(
     assert "我發起的申請" in unknown.value.hint
     # 503, 400, and timeout each produced exactly one POST (never retried).
     assert mock.post_paths.count("/urp/ican/workflow/new") == 3
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"),
+    [
+        (500, "recorded"),
+        (502, "recorded"),
+        (503, "recorded"),
+        (504, "recorded"),
+        (599, "recorded"),
+        (500, "unchanged"),
+        (503, "other_campus"),
+        (500, "missing_before"),
+        (503, "missing_after"),
+        (503, "session_changed"),
+    ],
+)
+def test_booking_server_error_checks_for_a_new_application_once(status: int, outcome: str) -> None:
+    mock = RoomMockServer()
+    mock.my_applications = [("8000", "圖書館（氹仔校區）研討室借用申請")]
+    mock.record_successful_booking = outcome not in {"unchanged", "other_campus"}
+    vault = _seed_vault()
+    events = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        normal = mock.handler(request)
+        if request.url.path == "/urp/ican/workflow/my":
+            phase = "after" if mock.booking_forms else "before"
+            events.append(phase)
+            if outcome == f"missing_{phase}":
+                return httpx.Response(200, text="<html>Maintenance</html>")
+        if request.method == "POST" and request.url.path == "/urp/ican/workflow/new":
+            events.append("post")
+            if outcome == "other_campus":
+                mock.my_applications.append(("9001", "金龍校區研討室借用申請"))
+            if outcome == "session_changed":
+                record = vault.load()
+                assert record is not None
+                vault.save(record.model_copy(update={"login_lineage_id": "another-login"}))
+            # The workflow may already have been saved before the server failed.
+            return httpx.Response(status, json={"error": "F24TEST"})
+        return normal
+
+    client = UrpServicesClient(vault, rpm=6000, transport=httpx.MockTransport(respond))
+    args = ("taipa", "2026-12-19", "10:00", "11:00", "HLG101")
+    if outcome == "recorded":
+        assert client.book_seminar_room(*args)["status"] == "submitted"
+    else:
+        with pytest.raises(AppError) as caught:
+            client.book_seminar_room(*args)
+        assert caught.value.code == "booking_result_unknown"
+        assert "切勿自動重試" in caught.value.hint
+        assert str(status) in caught.value.message
+        assert "F24TEST" not in caught.value.message
+    # Never query a different account to establish whether the first booked.
+    expected = ["before", "post"] if outcome == "session_changed" else ["before", "post", "after"]
+    assert events == expected

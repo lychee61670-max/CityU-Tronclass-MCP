@@ -36,11 +36,11 @@ from .materials import (
     _expect_pdf_for_filename,
     _filename_extension,
     _filename_from_content_disposition,
+    _purge_stale_download,
     _safe_filename,
     _validate_pdf_payload,
     download_upload_to_temp,
     require_downloadable_upload,
-    upload_lock,
 )
 from .tronclass import TronClassClient
 from .vault import SessionVault
@@ -594,20 +594,13 @@ class DownloadLinkBroker:
         if not self.cache_dir.exists():
             return
 
-        def _unlink_if_stale(path: Path) -> None:
-            with contextlib.suppress(OSError):
-                if (time.time() - path.stat().st_mtime) >= ORPHAN_AGENT_DOWNLOAD_MAX_AGE_SECONDS:
-                    path.unlink(missing_ok=True)
-
         for path in self.cache_dir.glob(".dl_*.part"):
-            _unlink_if_stale(path)
+            _purge_stale_download(path, ORPHAN_AGENT_DOWNLOAD_MAX_AGE_SECONDS)
         for path in list(self.cache_dir.glob(".agent_*.part")):
             match = AGENT_ORPHAN_UPLOAD_RE.match(path.name)
-            if match:
-                with upload_lock(self.cache_dir, int(match.group(1))):
-                    _unlink_if_stale(path)
-            else:
-                _unlink_if_stale(path)
+            _purge_stale_download(
+                path, ORPHAN_AGENT_DOWNLOAD_MAX_AGE_SECONDS, upload_id=int(match.group(1)) if match else None
+            )
 
     def prepare_consumed_ticket(self, ticket: DownloadTicket) -> PreparedDownload:
         self._purge_orphan_downloads()

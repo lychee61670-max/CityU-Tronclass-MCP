@@ -16,8 +16,9 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
+from http.cookiejar import Cookie
 from pathlib import Path
 from typing import Any
 
@@ -86,7 +87,8 @@ def _cross_process_lock(lock_path: Path, timeout: float = 5.0):
             raise AppError("vault_locked", "本地鎖定檔不是安全的一般檔案。") from exc
         raise
     locked = False
-    deadline = time.monotonic() + max(0.01, float(timeout))
+    # A zero timeout is a single non-blocking attempt for opportunistic cleanup.
+    deadline = time.monotonic() + max(0.0, float(timeout))
     try:
         if sys.platform == "win32":
             import msvcrt
@@ -1138,7 +1140,7 @@ class SessionVault:
             if len(self._session_checks) > 8:
                 del self._session_checks[next(iter(self._session_checks))]
 
-    def _session_state(self, record: SessionRecord, host: str, cookies: list[StoredCookie]) -> str:
+    def _session_state(self, record: SessionRecord, host: str, cookies: Iterable[StoredCookie | Cookie]) -> str:
         candidates = [
             c for c in cookies
             if c.domain.lstrip(".").lower() == host

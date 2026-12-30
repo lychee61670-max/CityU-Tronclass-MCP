@@ -98,7 +98,6 @@ HOURS_LI_DIRECT_TEXT_SKIP_TAGS = frozenset(
         "dd",
         "details",
         "dialog",
-        "div",
         "dl",
         "dt",
         "fieldset",
@@ -106,12 +105,8 @@ HOURS_LI_DIRECT_TEXT_SKIP_TAGS = frozenset(
         "figure",
         "footer",
         "form",
-        "h1",
-        "h2",
         "h3",
         "h4",
-        "h5",
-        "h6",
         "header",
         "hgroup",
         "hr",
@@ -123,7 +118,6 @@ HOURS_LI_DIRECT_TEXT_SKIP_TAGS = frozenset(
         "p",
         "pre",
         "script",
-        "section",
         "style",
         "table",
         "tbody",
@@ -136,10 +130,11 @@ HOURS_LI_DIRECT_TEXT_SKIP_TAGS = frozenset(
         "ul",
     }
 )
+HOURS_LI_WRAPPER_TAGS = frozenset({"div", "section", "h1", "h2", "h5", "h6"})
 
 
 def _direct_li_text(node: Tag) -> str:
-    """Extract text directly owned by an <li>, skipping nested block elements."""
+    """Keep wrapped headings, skipping hidden content and blocks parsed separately."""
     parts: list[str] = []
 
     def _collect(element: Tag) -> None:
@@ -156,6 +151,11 @@ def _direct_li_text(node: Tag) -> str:
                 parts.append(" ")
                 continue
             if tag_name in HOURS_LI_DIRECT_TEXT_SKIP_TAGS:
+                continue
+            if tag_name in HOURS_LI_WRAPPER_TAGS:
+                parts.append(" ")
+                _collect(child)
+                parts.append(" ")
                 continue
             _collect(child)
 
@@ -596,12 +596,9 @@ def parse_library_announcements_html(
         href = str(link.get("href") or "").strip()
         try:
             abs_url = urljoin(source_url, href)
+            ensure_allowed_url(abs_url, allowed_hosts=(LIBRARY_HOST,))
             parsed = urlparse(abs_url)
-            host = (parsed.hostname or "").lower()
-            _ = parsed.port
-        except ValueError:
-            continue
-        if parsed.scheme != "https" or host != LIBRARY_HOST:
+        except (ValueError, AppError):
             continue
         m = ANN_ID_RE.search(parsed.path)
         if not m:

@@ -1458,7 +1458,9 @@ class TronClassHttpClient:
     def _probe_confirms_session(probe: httpx.Response) -> bool:
         return TronClassHttpClient._semester_probe_state(probe) == "verified"
 
-    def _observe_session(self, record: SessionRecord, response: httpx.Response) -> bool:
+    def _observe_session(
+        self, record: SessionRecord, response: httpx.Response, *, allow_identity_redirect: bool = False
+    ) -> bool:
         """Record decisive signals and return whether this was a successful semester probe."""
         host = response.url.host
         if host not in {TRONCLASS_HOST, URP_HOST}:
@@ -1468,9 +1470,13 @@ class TronClassHttpClient:
         elif 300 <= response.status_code < 400:
             location = response.headers.get("location", "").strip()
             with contextlib.suppress(ValueError):
-                if location and is_login_redirect_url(urljoin(str(response.url), location)):
+                target = urljoin(str(response.url), location)
+                if location and (
+                    is_logout_redirect_url(target)
+                    or (not allow_identity_redirect and is_login_redirect_url(target))
+                ):
                     self.vault.record_session_check(record, host, valid=False)
-        elif host == TRONCLASS_HOST and response.url.path == "/api/my-semesters":
+        elif not allow_identity_redirect and host == TRONCLASS_HOST and response.url.path == "/api/my-semesters":
             state = self._semester_probe_state(response)
             if state == "invalid":
                 self.vault.record_session_check(record, host, valid=False)
@@ -1492,6 +1498,27 @@ class TronClassHttpClient:
         follow_redirects: bool = True,
         max_hops: int = 8,
     ) -> httpx.Response:
+        response, _ = self._get_raw_with_session(
+            path_or_url,
+            params=params,
+            accept=accept,
+            allow_identity_redirect=allow_identity_redirect,
+            follow_redirects=follow_redirects,
+            max_hops=max_hops,
+        )
+        return response
+
+    def _get_raw_with_session(
+        self,
+        path_or_url: str,
+        *,
+        accept: str,
+        params: dict[str, Any] | None = None,
+        allow_identity_redirect: bool = False,
+        follow_redirects: bool = True,
+        max_hops: int = 8,
+    ) -> tuple[httpx.Response, SessionRecord]:
+        """Keep parser observations bound to the login that sent the request."""
         record = self._load_session()
         cookies = build_valid_cookies(record, allowed_hosts=ALLOWED_AUTH_HOSTS)
         if not cookies.jar:
@@ -1534,27 +1561,25 @@ class TronClassHttpClient:
                         hint="請檢查本機網路或學校 TronClass 服務是否可達。",
                     ) from exc
 
-                if not allow_identity_redirect or response.status_code == 401:
-                    self._observe_session(record, response)
+                self._observe_session(record, response, allow_identity_redirect=allow_identity_redirect)
                 if 300 <= response.status_code < 400:
                     if not follow_redirects:
                         persist_cookie_jar_updates(
                             self.vault, record, client.cookies.jar, sent_keys=sent_keys
                         )
-                        return response
+                        return response, record
                     location = response.headers.get("location", "")
                     location = location.strip() if isinstance(location, str) else location
                     if not location:
                         persist_cookie_jar_updates(
                             self.vault, record, client.cookies.jar, sent_keys=sent_keys
                         )
-                        return response
+                        return response, record
                     try:
                         next_url = urljoin(current_url, location)
                     except ValueError as exc:
                         raise AppError("disallowed_host", "TronClass 重導向位址無效。") from exc
                     if is_logout_redirect_url(next_url):
-                        self.vault.record_session_check(record, TRONCLASS_HOST, valid=False)
                         raise _not_authenticated_error("會話已失效")
                     if allow_identity_redirect and is_external_sso_url(next_url):
                         raise _external_sso_app_error(next_url, status_code=response.status_code)
@@ -1569,7 +1594,7 @@ class TronClassHttpClient:
                     raise self._check_403_reason(client, str(response.url), record)
 
                 persist_cookie_jar_updates(self.vault, record, client.cookies.jar, sent_keys=sent_keys)
-                return response
+                return response, record
 
         raise AppError("too_many_redirects", "TronClass 重導向次數過多。")
 
@@ -1633,7 +1658,7 @@ class TronClassHttpClient:
         *,
         params: dict[str, Any] | None = None,
     ) -> tuple[Any, str]:
-        response = self.get_raw(path_or_url, params=params, accept="application/json")
+        response, record = self._get_raw_with_session(path_or_url, params=params, accept="application/json")
         if response.status_code == 404:
             raise AppError(
                 "not_found",
@@ -1645,7 +1670,9 @@ class TronClassHttpClient:
                 f"TronClass 回傳異常狀態碼 HTTP {response.status_code}",
             )
         content_type = response.headers.get("content-type", "")
-        if "text/html" in content_type.lower() and "/login" in str(response.url):
+        if "text/html" in content_type.lower() and is_login_redirect_url(str(response.url)):
+            if response.url.host in {TRONCLASS_HOST, URP_HOST}:
+                self.vault.record_session_check(record, response.url.host, valid=False)
             raise _not_authenticated_error("伺服器回傳登入頁面")
         try:
             return response.json(), str(response.url)
