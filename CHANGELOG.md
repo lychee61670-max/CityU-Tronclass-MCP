@@ -17,6 +17,7 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 ### Follow-up fixes
 
+- Reject partial JSON responses and explicit upstream errors in course data. Check supplied course identifiers before using a result.
 - Validate discussion identifiers, reply coverage and deletion flags. Keep unverified access and missing rows visible.
 - Follow the student survey page for pending and optionally expired entries. Remove the unrelated general-plan request. Preserve an unknown completion state without a personal receipt.
 - Check the thesis search form and use its default controls. Submit a keyword query at most once, with no automatic fallback to an unrelated search scope.

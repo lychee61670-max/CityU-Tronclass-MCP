@@ -369,13 +369,21 @@ def _sanitize_rollcall(item: Any) -> dict[str, Any]:
     return cleaned
 
 
-def _checked_listing(data: Any, context: str) -> dict[str, Any]:
+def _checked_listing(
+    data: Any, context: str, *, course_id: int | None = None, course_detail: bool = False
+) -> dict[str, Any]:
     """A successful HTTP status can still carry a rejection or an empty envelope."""
     from .auth import _payload_indicates_error
 
     payload = _ensure_dict(data, context)
-    if _payload_indicates_error(payload):
+    # A course's own "code" can be a numeric catalog identifier, not an
+    # HTTP response code. Explicit success and error flags still apply.
+    if _payload_indicates_error(payload, identity_context=course_detail):
         raise AppError("upstream_error", f"TronClass {context}回傳錯誤，無法核對資料。")
+    if course_id is not None:
+        _verified_course_id(course_id, payload)
+        if course_detail and "id" in payload and _optional_nonnegative_int(payload["id"]) != course_id:
+            raise AppError("course_mismatch", "TronClass 回傳的課程詳情與指定課程不一致。")
     return payload
 
 
@@ -1218,17 +1226,18 @@ class TronClassClient:
 
     def get_course(self, course_id: int) -> dict[str, Any]:
         data, source_url = self.http.get_json(f"/api/courses/{course_id}")
+        payload = _checked_listing(data, "課程詳情", course_id=course_id, course_detail=True)
         return {
             "ok": True,
             "trust": "external",
             "source_url": source_url,
             "fetched_at": _now_iso(),
-            "course": _scrub_sensitive_fields(_ensure_dict(data, "課程詳情"), strip_html_fields=True),
+            "course": _scrub_sensitive_fields(payload, strip_html_fields=True),
         }
 
     def get_course_modules(self, course_id: int) -> dict[str, Any]:
         data, source_url = self.http.get_json(f"/api/courses/{course_id}/modules")
-        payload = _ensure_dict(data, "課程章節")
+        payload = _checked_listing(data, "課程章節", course_id=course_id)
         modules = payload.get("modules")
         if not isinstance(modules, list):
             raise AppError("unexpected_upstream_schema", "TronClass 課程章節缺少 modules 陣列。")
@@ -1246,7 +1255,7 @@ class TronClassClient:
             f"/api/courses/{course_id}/activities",
             params={"sub_course_id": 0},
         )
-        payload = _ensure_dict(data, "課程活動")
+        payload = _checked_listing(data, "課程活動", course_id=course_id)
         activities = payload.get("activities")
         if not isinstance(activities, list):
             raise AppError("unexpected_upstream_schema", "TronClass 課程活動缺少 activities 陣列。")
@@ -1285,7 +1294,7 @@ class TronClassClient:
             f"/api/courses/{course_id}/homework-activities",
             params={"page": max(1, page), "page_size": max(1, min(page_size, 100))},
         )
-        payload = _ensure_dict(data, "課程作業")
+        payload = _checked_listing(data, "課程作業", course_id=course_id)
         items = payload.get("homework_activities")
         if not isinstance(items, list):
             raise AppError("unexpected_upstream_schema", "TronClass 課程作業缺少 homework_activities 陣列。")
@@ -1687,16 +1696,17 @@ class TronClassClient:
 
     def list_course_grades(self, course_id: int) -> dict[str, Any]:
         data, source_url = self.http.get_json(f"/api/courses/{course_id}/exam-scores")
+        payload = _checked_listing(data, "課程成績", course_id=course_id)
         return {
             "ok": True,
             "source_url": source_url,
             "fetched_at": _now_iso(),
-            "grades": _scrub_sensitive_fields(_ensure_dict(data, "課程成績")),
+            "grades": _scrub_sensitive_fields(payload),
         }
 
     def list_course_exams(self, course_id: int) -> dict[str, Any]:
         data, source_url = self.http.get_json(f"/api/courses/{course_id}/exam-list")
-        payload = _ensure_dict(data, "考試列表")
+        payload = _checked_listing(data, "考試列表", course_id=course_id)
         exams = payload.get("exams")
         if not isinstance(exams, list):
             raise AppError("unexpected_upstream_schema", "TronClass 考試列表缺少 exams 陣列。")
@@ -1711,7 +1721,7 @@ class TronClassClient:
 
     def list_course_instructors(self, course_id: int) -> dict[str, Any]:
         data, source_url = self.http.get_json(f"/api/courses/{course_id}/instructors")
-        payload = _ensure_dict(data, "授課教師")
+        payload = _checked_listing(data, "授課教師", course_id=course_id)
         instructors = payload.get("instructors")
         if not isinstance(instructors, list):
             raise AppError("unexpected_upstream_schema", "TronClass 授課教師缺少 instructors 陣列。")
@@ -1733,8 +1743,7 @@ class TronClassClient:
                 "include_group_topic_categories": "True",
             },
         )
-        payload = _checked_listing(data, "課程討論區")
-        _verified_course_id(course_id, payload)
+        payload = _checked_listing(data, "課程討論區", course_id=course_id)
         categories = payload.get("topic_categories")
         if not isinstance(categories, list) or any(not isinstance(item, dict) for item in categories):
             raise AppError("unexpected_upstream_schema", "TronClass 討論區缺少 topic_categories 陣列。")
@@ -2029,7 +2038,7 @@ class TronClassClient:
 
     def list_course_classrooms(self, course_id: int) -> dict[str, Any]:
         data, source_url = self.http.get_json(f"/api/courses/{course_id}/classroom-list")
-        payload = _ensure_dict(data, "課程線下課堂")
+        payload = _checked_listing(data, "課程線下課堂", course_id=course_id)
         classrooms = payload.get("classrooms")
         if not isinstance(classrooms, list):
             raise AppError("unexpected_upstream_schema", "TronClass 課堂列表缺少 classrooms 陣列。")

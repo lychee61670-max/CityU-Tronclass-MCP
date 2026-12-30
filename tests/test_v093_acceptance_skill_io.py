@@ -120,8 +120,23 @@ def test_missing_package_resource_falls_back_to_source_checkout(
         joinpath_error=joinpath_error,
     )
 
+    # Simulate the source location explicitly even when the suite is run
+    # against a wheel. The wheel need not have a second checkout next to it.
+    checkout = Path(__file__).resolve().parents[1]
+    source = checkout / "src" / "cityu_tronclass_mcp" / "clients.py"
+    assert source.is_file()
+    monkeypatch.setattr(clients, "__file__", str(source))
     text = clients.read_bundled_skill_markdown()
     assert "name: cityu-tronclass" in text
+    assert text == (checkout / "skills" / "cityu-tronclass" / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_real_skill_content_matches_the_checked_out_guide() -> None:
+    # No fake resources, path overrides, or CWD fallback.
+    guide = Path(__file__).resolve().parents[1] / "skills" / "cityu-tronclass" / "SKILL.md"
+    expected = guide.read_text(encoding="utf-8")
+    assert "name: cityu-tronclass" in expected
+    assert clients.read_bundled_skill_markdown() == expected
 
 
 def test_missing_package_and_source_resources_raise_skill_not_found(

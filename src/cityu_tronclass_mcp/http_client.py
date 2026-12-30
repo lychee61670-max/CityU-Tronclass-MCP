@@ -1727,7 +1727,9 @@ class TronClassHttpClient:
                 "not_found",
                 f"請求的資源不存在：{sanitize_path_identifiers(response.url.path)}",
             )
-        if response.status_code >= 400:
+        # No caller uses a Range header for JSON. Even syntactically valid
+        # JSON in a partial response is not proof of a complete course list.
+        if response.status_code == 206 or response.status_code >= 400:
             raise AppError(
                 "upstream_error",
                 f"TronClass 回傳異常狀態碼 HTTP {response.status_code}",
