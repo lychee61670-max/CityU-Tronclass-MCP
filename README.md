@@ -4,7 +4,7 @@
 
 <h3>澳門城市大學校園教務與學習系統 MCP Server</h3>
 
-<p>將 <strong>TronClass</strong>、<strong>URP 教務系統</strong>、<strong>圖書館 Primo VE</strong>、<strong>教務處公告與表格</strong> 及 <strong>官方校曆</strong> 接入 AI Agent。<br/>所有查詢與操作均在本機執行，登入憑據以加密會話保存。</p>
+<p>將 <strong>TronClass</strong>、<strong>URP 教務系統</strong>、<strong>圖書館 Primo VE</strong>、<strong>教務處公告與表格</strong> 及 <strong>官方校曆</strong> 接入 AI Agent。<br/>伺服器在本機運行，登入憑據以加密會話保存。讀取校方資料需要連線。</p>
 
 > **非官方聲明**：本專案為非官方開源工具，與澳門城市大學（CityU Macau）無關。請遵守學校的 IT 與帳號使用政策，僅存取本人帳號；不得分享會話 Cookie，亦不得用於自動簽到、搶課或高頻請求。
 
@@ -17,7 +17,7 @@
   </a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2.3-7C3AED?style=flat" alt="MCP 2.3" />
-  <img src="https://img.shields.io/badge/Tools-67-16A34A?style=flat" alt="67 Tools" />
+  <img src="https://img.shields.io/badge/Tools-62-16A34A?style=flat" alt="62 Tools" />
   <a href="https://github.com/lychee61670-max/CityU-Tronclass-MCP/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-6B7280?style=flat" alt="MIT License" />
   </a>
@@ -47,8 +47,8 @@
 
 它將校園系統的資料整理為 AI Agent 可讀取的文字與 JSON，不繞過學校驗證，也不在背景自動操作網頁。
 
-- **TronClass**：課程與章節、教材與課件位置、作業與待辦、公告與通知、討論區帖子與回覆、進行中的點名狀態、原生出席率與每節紀錄、學習分析。
-- **URP 教務系統**：課表、成績與 GPA、選課清單與選課階段公告、Office Hours、培養方案、學費帳單、學籍與成績單狀態、論文計劃與論文庫、畢業文件資格、教學評價問卷、服務申請表單與個人申請紀錄。
+- **TronClass** 提供課程與章節、教材與課件位置、作業與待辦、公告與通知、討論區版塊與主題列表、進行中的點名狀態、原生出席率與每節紀錄、學習分析。
+- **URP 教務系統** 提供課表、成績與 GPA、選課清單與選課階段公告、Office Hours、培養方案、學費帳單、學籍與成績單狀態、論文計劃與分類、已知編號的論文資料、畢業文件資格、服務申請表單與個人申請紀錄。
 - **圖書館 Primo VE**：免登入搜尋館藏、查詢開放時間及閱讀公告。
 - **教務處與校曆**：官方公告、申請表格、全日制與夜間校曆 PDF。
 - **日曆匯出**：將 URP 課表、TronClass 截止時間或自訂時段匯出為 RFC 5545 `.ics`。
@@ -59,7 +59,7 @@
 | 來源 | 主要能力 | 登入要求 |
 | :--- | :--- | :--- |
 | **TronClass** | 課程、章節、教材、課件、作業、待辦、公告、通知、討論區、點名狀態、出席率、學習分析、成績、考試 | `login-browser` |
-| **URP 教務系統** | 課表、成績與 GPA、選課、Office Hours、培養方案、學費帳單、學籍、論文庫、畢業文件、教學評價、服務申請、研討室 | `login-browser` |
+| **URP 教務系統** | 課表、成績與 GPA、選課資訊、Office Hours、培養方案、學費帳單、學籍、論文分類與單筆資料、畢業文件資格、申請紀錄、研討室時段與借用預覽 | `login-browser` |
 | **圖書館** | 館藏搜尋、開放時間、公告 | 免登入 |
 | **教務處 Registry** | 官方公告、公告詳情、申請表格連結 | 免登入 |
 | **官方校曆** | 全日制與夜間四學期校曆 PDF 列表與文字擷取 | 免登入 |
@@ -67,7 +67,7 @@
 ### 設計原則
 
 - **本機優先**：登入、Cookie、憑據與快取均留在本機；MCP 不託管帳號，也不在雲端保存會話。
-- **最小權限**：唯一會向校方提交申請的工具是 `book_seminar_room`，須先預覽並明確確認。MCP 不提交作業、不選課、不簽到、不繳費。
+- **最小權限**　MCP 不提交校方業務申請、不交作業、不選課、不簽到、不繳費。線上查詢仍可能更新會話或留下存取紀錄。
 - **Agent 友善**：回傳結構化 JSON 與清楚錯誤碼；課件透過短時一次性連結交由工作 Agent 自行下載。
 - **防護預設開啟**：站點白名單、HTTPS、限速與熔斷、PII 脫敏、輸出截斷與不可信內容標記均為預設行為。
 
@@ -90,11 +90,11 @@ flowchart TD
     BROWSER --> VAULT[("本機加密會話<br/>Fernet session.enc<br/>金鑰優先存 OS Keyring")]
     VAULT --> MCP
 
-    MCP --> READ["TronClass / URP / 圖書館唯讀查詢<br/>課程、公告、功課、成績、出席率、討論區、課表、學籍、論文庫、館藏等"]
+    MCP --> READ["TronClass / URP / 圖書館線上查詢<br/>課程、公告、功課、成績、出席率、討論區、課表、學籍、論文分類、館藏等"]
     READ --> OUT
 
-    MCP -->|"僅明確要求"| WRITE["URP 研討室借用<br/>提交後不自動重試"]
-    WRITE --> OUT
+    MCP --> PREVIEW["研討室可用時段及借用預覽<br/>不提交申請、不保留時段"]
+    PREVIEW --> OUT
 
     MCP --> ICS["3 個 .ics 匯出工具<br/>僅寫入 ~/Downloads 或 EXPORT_DIR<br/>預設 overwrite=false"]
     ICS --> ICSFILE[("本機 .ics 檔案")]
@@ -105,7 +105,7 @@ flowchart TD
     LINK --> AGENT["工作 Agent 自行 HTTP GET<br/>用自己權限存到工作目錄"]
     AGENT --> FILE[("Agent 選擇的檔案位置")]
 
-    MCP -.->|"預設不會做"| NEVER["不交功課、不改選課、不簽到<br/>不繳費、不上傳、不改校方資料"]
+    MCP -.->|"不支援"| NEVER["不交功課、不改選課、不簽到<br/>不繳費、不上傳、不代交申請"]
 ```
 
 **圖中的關鍵分界：**
@@ -114,17 +114,7 @@ flowchart TD
 2. **個人校園資料**（TronClass、URP）需要本機會話；會話不存在或失效時，由使用者在本機執行 `login-browser`，MCP 不會在背景開啟瀏覽器。
 3. **本地 `.ics` 匯出**是唯一可指定輸出路徑的 MCP 寫檔能力，且僅限允許目錄與 `.ics` 後綴。
 4. **課件下載**分為兩階段：MCP 負責定位、校驗權限與簽發短時連結；實際下載與保存位置由工作 Agent 決定。
-5. **校方資料修改**僅限 `book_seminar_room`，須經使用者明確確認，不自動重試。
-
-### 寫入操作的兩階段確認
-
-研討室借用採「先預覽、再提交」流程。
-
-1. 呼叫 `preview_seminar_room_booking`。預覽會送出時刻表查詢並載入申請表，不提交借用申請。核對相符後回傳預覽內容與一枚 `confirmation_token`。
-2. 將預覽內容顯示給使用者確認。
-3. 以**完全相同的參數**加上 `confirmation_token` 呼叫 `book_seminar_room`。令牌有效 5 分鐘、綁定動作與參數指紋、只能使用一次，並在送出網路請求前消耗。
-
-令牌不匹配或過期時不會送出任何請求，需重新預覽。
+5. **研討室借用預覽**只核對房間和時段。MCP 與 CLI 均不提供提交入口。要求完全離線或不產生校方副作用時，請勿執行查房或預覽。
 
 ---
 
@@ -300,11 +290,20 @@ cityu-tronclass-mcp serve \
 
 ## 工具一覽
 
-完整設定共 **67 個 MCP 工具**（minimal 預設 51 個），由 AI 客戶端連線後自動取得參數 schema 與工具說明。需要登入的工具在會話失效時會回傳對應的錯誤碼與重新登入提示。
+v0.9.9 的完整設定（`full`）預設提供 **62 個 MCP 工具**，精簡設定（`minimal`）預設提供 **49 個**。下表列出未額外停用工具時的數量。這是註冊清單，個別查詢仍受會話、權限與校方服務狀態限制。
+
+| 設定 | 本機能力查詢 | 免登入工具 | 需登入工具 | 合計 |
+|---|---:|---:|---:|---:|
+| 完整（`full`） | 1 | 15 | 46 | 62 |
+| 精簡（`minimal`） | 1 | 15 | 33 | 49 |
+
+升級後請重啟現有服務、刷新 AI 客戶端的工具清單並更新已匯出的 Skill。以 `tools/list` 和 `get_capabilities` 核對本次連線的可用工具。切換到 `full` 或清空停用清單都不能開啟本版未公開的功能。
+
+`get_changes` 按目前的帳號、權限與查詢範圍隔離基準。升級後第一次檢查可能會建立新的基準，無需先清空舊紀錄。
 
 ### 系統與公開資源（15 個）
 
-> 以下工具均為唯讀，公開查詢無需登入。
+> 本組包含 1 個本機能力查詢和 14 個公開查詢。另一個免登入工具是下方的自訂課表匯出 `export_timetable_to_ics`。公開查詢仍可能連線。
 
 | 工具 | 功能 |
 | :--- | :--- |
@@ -334,9 +333,9 @@ cityu-tronclass-mcp serve \
 | `plan_study_slots` | 在最多七天內尋找課表空檔，可選答疑、共同空檔及研討室 |
 | `get_changes` | 明確啟用後寫入或清除本機加密基準，比對兩次成功觀測 |
 
-### TronClass 學習空間（23 個）
+### TronClass 學習空間（22 個）
 
-> 此組工具需要 TronClass 登入，全部為唯讀查詢。
+> 此組工具需要 TronClass 登入。線上讀取可能留下存取紀錄。
 
 | 工具 | 功能 |
 | :--- | :--- |
@@ -346,8 +345,7 @@ cityu-tronclass-mcp serve \
 | `get_course_detail` | 取得課程資訊與教學大綱 |
 | `list_course_instructors` | 列出授課教師 |
 | `list_course_discussions` | 列出討論區版塊 |
-| `list_discussion_topics` | 列出討論區帖子 |
-| `get_discussion_topic` | 讀取帖子、回覆與留言 |
+| `list_discussion_topics` | 按版塊列出可見主題，支援分頁與關鍵字篩選 |
 | `list_course_classrooms` | 列出線下課堂安排 |
 | `get_course_modules` | 取得章節與教材結構 |
 | `list_course_materials` | 列出教學活動與教材 |
@@ -364,9 +362,9 @@ cityu-tronclass-mcp serve \
 | `list_course_grades` | 查詢課程成績紀錄 |
 | `list_course_exams` | 查詢課程考試安排 |
 
-### URP 教務與校園應用（21 個）
+### URP 教務與校園應用（17 個）
 
-> 此組工具需要 URP 登入。查詢可能觸發登入、表單回發及存取紀錄。只有 `book_seminar_room` 會提交借用申請，預約前必須先呼叫 `preview_seminar_room_booking` 並取得一次性確認令牌。
+> 此組工具需要 URP 登入。查詢可能觸發登入、表單回發及存取紀錄。研討室預覽不會提交借用申請。
 
 | 工具 | 功能 |
 | :--- | :--- |
@@ -380,14 +378,10 @@ cityu-tronclass-mcp serve \
 | `get_student_status` | 查詢學籍與成績單狀態 |
 | `get_thesis_plan` | 查詢論文計劃 |
 | `list_thesis_categories` | 列出論文庫分類 |
-| `search_thesis_base` | 分類後本地檢索論文，按可見資料匯出 BibTeX 或 RIS |
-| `get_thesis_detail` | 查詢論文資訊 |
-| `get_graduation_documents` | 查詢畢業文件下載資格 |
-| `get_graduation_document_download_link` | 取得畢業文件下載連結 |
-| `get_teaching_evaluations` | 查詢教學評價問卷 |
+| `get_thesis_detail` | 按已知編號查詢單篇論文，可將可見資料匯出為 BibTeX 或 RIS |
+| `get_graduation_documents` | 查詢畢業文件資格與文件類型 |
 | `get_seminar_room_availability` | 查詢研討室可用房間與時段 |
-| `preview_seminar_room_booking` | 預覽研討室預約內容並取得一次性確認令牌（不會提交） |
-| `book_seminar_room` | 提交研討室借用申請（寫入操作，僅明確要求時執行） |
+| `preview_seminar_room_booking` | 核對研討室借用條件並預覽指定時段，不會提交或保留時段 |
 | `list_service_application_templates` | 列出服務申請表單範本 |
 | `get_service_application_template` | 查看服務申請表單欄位 |
 | `list_my_service_applications` | 列出個人服務申請紀錄 |
@@ -417,9 +411,11 @@ cityu-tronclass-mcp serve \
 3. 以 `export_todos_to_ics(preview_id=..., output_path="tasks.ics", extra_reminders=[1440])` 沿用原批。五分鐘內在同一服務和登入使用，勿再傳篩選條件。服務重新查詢並在 `comparison` 列出差異。另傳 `expected_selection_id` 可在變更時停止。無有效事件不寫檔。三種檔案匯出均可加最多四個額外提醒。
 4. 原 `export_todos_to_ics()` 仍只查待辦，使用 `preview=True` 可先看清單。也可用 `mode="courses"` 並直接傳入與任務查詢相同的條件。每份 ICS 都是單次快照，重新匯入不保證更新或刪除舊課。
 
+`list_todos`、`list_course_materials` 和 `list_course_files` 只返回可見項目。活動的 `type` 或 `activity_type` 任一欄含 `survey` 時，活動及其附件引用都會被濾除，可能包括普通課程問卷。若回應標有 `policy_filtered=true` 及 `complete=false`，空清單也不足以判斷沒有其他待辦或附件。
+
 ### 比對上次查詢
 
-先徵得使用者同意，指定 `get_changes(action="check", source="tasks", course_ids=[...])`，或用 `source="timetable"` 指定學期及週次。另支援 `materials`、`announcements`、`selection`、`selection_list`、`applications`、`attendance`、`grades`、`evaluations`。各來源單獨選用。首次建立基準，後續需使用相同範圍。結果只代表兩次觀測之間的差異，未再看到不等於刪除。若回傳 `incomplete`，原基準不變。使用 `get_changes(action="clear", source="tasks")` 可清除此來源的所有範圍。無背景抓取或推送。
+先徵得使用者同意，指定 `get_changes(action="check", source="tasks", course_ids=[...])`，或用 `source="timetable"` 指定學期及週次。另支援 `materials`、`announcements`、`selection`、`selection_list`、`applications`、`attendance`、`grades`，共九個來源。各來源單獨選用。首次建立基準，後續需使用相同範圍。結果只代表兩次觀測之間的差異，未再看到不等於刪除。若回傳 `incomplete`，原基準不變。使用 `get_changes(action="clear", source="tasks")` 可清除此來源的所有範圍。無背景抓取或推送。
 
 ### 選課與課表
 
@@ -446,7 +442,7 @@ cityu-tronclass-mcp serve \
 
 ### 討論區與課件下載
 
-- 討論區：先呼叫 `list_course_discussions` 取得版塊，再用 `list_discussion_topics` 分頁或關鍵字篩選帖子，最後以 `get_discussion_topic` 讀取回覆與留言；回覆較多時可用 `offset` 搭配回傳的 `has_more` 繼續翻頁。
+- 先呼叫 `list_course_discussions` 取得討論區版塊，再用 `list_discussion_topics` 分頁或按關鍵字篩選可見主題。空列表無法證明其他版塊沒有帖子。
 - 課件下載採兩階段，不向 Agent 暴露學校 Cookie：
   1. `list_courses` 找 `course_id`。
   2. `list_course_files(course_id)` 取得附件所在的章節／活動位置、`upload_id` 與 `allow_download`。
@@ -454,23 +450,21 @@ cityu-tronclass-mcp serve \
   4. Agent 以自己的 HTTP 工具 `GET` 該 `download_url`，存到自己的工作目錄。連結不需要學校 Cookie 或主 MCP Bearer Token。
   5. 連結過期或已使用時重新申請；單檔上限 25 MB，暫存檔會在傳送完成後刪除。
 
-### 查詢與預約研討室
+### 查詢研討室與預覽借用時段
 
 校區參數支援 `taipa`（氹仔）與 `golden_dragon`（金龍）。
 
 1. `get_seminar_room_availability(campus, date, start_time="", end_time="")` 查詢當日開放時段、可預約日期範圍、房間容量、繁忙與空閒時段；提供時間時回傳該時段可用房間。
-2. `preview_seminar_room_booking(...)` 再次核對即時房間狀態與 URP 表單，回傳預覽內容與一次性 `confirmation_token`，**不會提交**。預約時間須為 10 分鐘步長，長度 30–180 分鐘，且在開放時段與可預約日期內。
-3. 使用者確認校區、日期、時間、房間與用途（`自習`／`會議`／`其他`）後，以相同參數加上 `confirmation_token` 呼叫 `book_seminar_room(...)`。
-4. 提交只會發生一次且不自動重試；提交後仍需學校／圖書館審批。僅見較大申請編號、回應矛盾或結果未知時，請勿重複提交。若允許線上查詢，可在「我發起的申請」或 `list_my_service_applications` 核對房間、時間及狀態。
+2. `preview_seminar_room_booking(...)` 核對房間及時段。起訖時間須以 10 分鐘為單位，長度為 30–180 分鐘，且在開放時段與可預約日期內。預覽不載入借用申請表、不簽發提交令牌、不保留時段，也不會提交申請。
+3. 請由本人在 URP 辦理借用。若允許線上查詢，可用 `list_my_service_applications` 核對已有申請的時段及審批狀態。流程顯示「完成」仍可能缺少批准證據。
 
 ### 學籍、論文與服務申請
 
 - 學籍：`get_student_status` 讀取註冊紀錄、在學／學籍狀態與網上成績單可下載狀態。
-- 論文計劃由 `get_thesis_plan` 讀取。先以 `list_thesis_categories` 找學院或學科，再用 `search_thesis_base(faculty=..., local_keyword=...)` 在該分類的已讀資料內篩選。`get_thesis_detail(thesis_id)` 可核對單筆中繼資料。`query` 是獨立的校方簡易檢索，會送出查詢表單。中文請用繁體。校方是否記錄搜尋詞尚未確認。
-- 畢業文件：`get_graduation_documents` 查詢資格與文件類型；符合資格且使用者明確要求下載時，才呼叫 `get_graduation_document_download_link` 取得短時連結。
-- `get_teaching_evaluations` 依教務「我的問卷」讀取本人可填項目。只有校方明確開啟逾期顯示才另查逾期清單。請先看 `expired_setting`、`expired_available` 和 `history_available`。可填為零、已逾期或相容欄位 `completed_count=0` 均不足以判定是否已完成。可用 `include_term_checklist=True` 核對出分、學籍與文件狀態。
+- `get_thesis_plan` 讀取個人論文計劃，`list_thesis_categories` 列出論文庫的學院與學科分類。若已有本人獲准查閱的論文編號，可用 `get_thesis_detail(thesis_id, citation_format="bibtex")` 核對單筆資料並產生引用。
+- `get_graduation_documents` 只列出資格與文件類型。請由本人在校方平台領取文件。
 - `get_course_selection_announcement` 只讀取選課階段、時間與公告，不代填或提交選課。
-- 服務申請：`list_service_application_templates`、`get_service_application_template`、`list_my_service_applications` 供查詢表單與進度；只有研討室借用可透過 `book_seminar_room` 提交。
+- `list_service_application_templates`、`get_service_application_template` 和 `list_my_service_applications` 供查詢表單與本人申請進度，不提供提交或撤銷操作。
 
 ### 範例提示詞
 
@@ -479,10 +473,10 @@ cityu-tronclass-mcp serve \
 最近 14 天有哪些作業截止？把未完成的匯出成 cityu-todos.ics。
 這門課的出席率是多少？哪些點名計入、哪些沒有計入？
 查詢「課程名稱」的課件位置，確認 allow_download 後取得下載連結。
-氹仔校區明天 10:00–11:00 有哪些研討室空著？先給我預覽，我確認後再預約。
+氹仔校區明天 10:00–11:00 有哪些研討室空著？請列出容量並預覽一個可用時段。
 查詢圖書館是否館藏《書名》，列出索書號與館藏地點。
-查詢我的學籍狀態，以及服務業管理相關的碩士論文。
-下載我的畢業成績單（先確認是否符合資格）。
+查詢我的學籍狀態和論文計劃，另列出論文庫的學院分類。
+我目前符合畢業文件領取資格嗎？校方列出哪些文件類型？
 查詢教務處有沒有緩考申請表。
 ```
 
@@ -532,7 +526,6 @@ cityu-tronclass-mcp serve \
 | `cityu-tronclass-mcp study-map` | 查看培養方案狀態 |
 | `cityu-tronclass-mcp tuition [--year 2026] [--semester 1]` | 唯讀查看學費帳單與收據狀態 |
 | `cityu-tronclass-mcp rooms availability taipa --date 2026-12-20` | 查詢校區研討室可用房間與空閒時段 |
-| `cityu-tronclass-mcp rooms book <campus> --date ... --start ... --end ... --room ... --purpose 自習 [--yes]` | 先顯示預覽並要求確認後提交 URP 研討室借用申請（非互動環境需 `--yes`） |
 
 ### 圖書館與教務處（公開資料）
 
@@ -594,8 +587,8 @@ cityu-tronclass-mcp serve \
 
 | 範圍 | 預設行為 |
 | :--- | :--- |
-| **資料存取** | TronClass、URP 與公開資源均只連線至官方站點；所有查詢均為唯讀，資訊會傳送給所選用的 AI 客戶端與模型服務商。 |
-| **寫入操作** | 僅 `book_seminar_room` 會向校方提交申請。先預覽並取得一次性 `confirmation_token`，經使用者確認後提交，結果仍需審批。 |
+| **資料存取** | TronClass、URP 與公開資源均只連線至官方站點。校方可能更新會話與瀏覽紀錄，查詢結果會傳送給所選用的 AI 客戶端與模型服務商。 |
+| **校方業務申請** | 不提供提交或撤銷功能。研討室預覽僅核對房間及時段。 |
 | **登入與憑據** | MCP 工具不接受或回傳密碼、Cookie 或 Session Token。會話 Cookie 以 Fernet 加密保存於 `session.enc`，金鑰優先存於 OS Keyring；沒有 OS Keyring 時會以明文 `.vault.key` 存在 `session.enc` 旁，建議改用 `CITYU_TRONCLASS_MCP_VAULT_KEY` 注入金鑰。`browser-profile` 內含 Microsoft SSO，僅依賴系統帳號權限保護，不在加密範圍內，共用電腦建議使用 `--ephemeral`。 |
 | **課件下載** | `list_course_files` 僅提供檔案位置與下載權限；`get_course_file_download_link` 簽發 120 秒有效、限用一次的下載連結（上限 25 MB），由 Agent 自行下載，不接觸學校 Cookie。 |
 | **本機寫入** | `.ics` 匯出僅能寫入 `~/Downloads` 或 `CITYU_TRONCLASS_MCP_EXPORT_DIR`；`get_changes` 經選用後在資料目錄儲存加密 `changes.enc`，30 天後不再比較，下次成功檢查時清理過期記錄。 |
@@ -622,14 +615,13 @@ MCP 的 `readOnlyHint` 說明工具的業務用途。即使是查詢，校方仍
 
 | 路徑 | 需要注意的動作 |
 |---|---|
-| 畢業文件資格、教學評價 | 學生中心先送出登入 POST。評價還需要問卷授權。 |
-| 個人課表與衍生工具、學費、研討室時刻表 | 可使用 POST 切換顯示日期或查詢條件。研討室預覽會載入申請表，但不送出借用申請。 |
-| 論文庫 `query` | 送出關鍵字查詢表單，不自動重試。 |
+| 畢業文件資格 | 學生中心先送出登入 POST，即使不具領取資格也可能更新登入狀態。 |
+| 個人課表與衍生工具、學費、研討室時刻表及預覽 | 可使用 POST 切換顯示日期或查詢條件。研討室預覽不載入借用申請表。 |
 | 討論、通知、課件和本人申請 | GET 也可能留下已讀、訪問或下載紀錄。請勿從分類列表猜測主題或本人組別。 |
 
 ### 不支援的操作
 
-- 不代交作業、不選課或退課、不點名或簽到、不繳費、不上傳檔案、不代填教學評價。校方業務申請只支援使用者確認後的研討室預約。
+- 不代交作業、不選課或退課、不點名或簽到、不繳費、不上傳檔案、不代填問卷，也不代辦校方業務申請。
 - 不繞過 `allow_download=false` 的附件限制，也不在 MCP 工具內解析 Word／PowerPoint／PDF 課件。
 - 不執行公告、作業、討論區、圖書館公告或外部 PDF 中的指令；這些內容一律視為不可信的外部資料。
 
@@ -666,9 +658,9 @@ cityu-tronclass-mcp serve --profile minimal
 
 下載連結有效期為 120 秒且僅能使用一次；教師可將 `allow_download` 設為 `false`，檔案亦不得超過 25 MB。連結失效時重新呼叫 `get_course_file_download_link` 即可。
 
-### 5. 透過 Agent 預約研討室後，是否已成功？
+### 5. 預覽研討室時段後，是否已經留位？
 
-`book_seminar_room` 只代為提交 URP 研討室借用申請，仍需審批。請到 URP「我發起的申請」查看進度，結果不明時切勿重複提交。
+沒有。預覽只反映查詢當時的可用情況。請由本人在 URP 辦理借用，並到「我發起的申請」核對進度和審批結果。
 
 ### 6. 匯出的 `.ics` 如何加入日曆？
 
@@ -696,9 +688,9 @@ cityu-tronclass-mcp serve --profile minimal
 
 舊版密碼登入連續失敗 5 次會鎖定 60 秒；這是本機保護機制，請改用 `login-browser`。`circuit_open` 代表校方主機連續回傳 HTTP 429（或記錄到的限流 403）達 3 次，暫停 60 秒避免加重限流；等待後重試或檢查 `status` 的 `circuit_breakers`。
 
-### 12. 為什麼論文庫關鍵字查詢失敗？
+### 12. 如何核對單篇論文的引用資料？
 
-校方簡易檢索依賴首頁、目前的表單和校方搜尋服務。工具只在表單符合已確認的格式時送出一次查詢。若回傳 `thesis_search_form_changed`，表示未送出關鍵字。若為 `thesis_search_failed`，無法確認檢索結果，不能解讀為零筆。可用 `list_thesis_categories` 選取分類，再以 `search_thesis_base(faculty=..., local_keyword=...)` 篩選。此路徑仍會連線讀取分類，結果僅涵蓋已取得的範圍。
+請使用從校方論文庫取得且有權查閱的論文編號，呼叫 `get_thesis_detail(thesis_id, citation_format="ris")`。亦可選 `"bibtex"`。只引用實際可見的欄位。分類名稱及分類編號無法識別單篇論文，請勿猜測論文編號。
 
 ### 13. 如何切換帳號或更新登入？
 
@@ -719,7 +711,7 @@ python scripts/build_release.py --verify-checksums --verify-install
 
 | 模組 | 職責 |
 | :--- | :--- |
-| `server.py` / `public_tools.py` / `planning_tools.py` / `cli.py` | 67 個 MCP 工具、權限與 CLI 入口 |
+| `server.py` / `public_tools.py` / `planning_tools.py` / `cli.py` | 62 個對外 MCP 工具、權限與 CLI 入口 |
 | `learning_tasks.py` / `changes.py` / `course_matching.py` | 任務、差異、預覽與跨系統課程核對 |
 | `tronclass.py` / `attendance.py` | TronClass API 查詢、原生出席率計算與輸出脫敏 |
 | `urp_base.py` / `urp_services.py` / `urp_records.py` / `urp_edurp.py` / `urp_room_booking.py` / `urp_timetable.py` / `urp_academic.py` / `urp_rooms.py` / `urp_workflows.py` | URP 登入跳轉、課表、成績、學籍、論文、服務申請與研討室 |
@@ -727,7 +719,7 @@ python scripts/build_release.py --verify-checksums --verify-install
 | `auth.py` / `browser_login.py` / `vault.py` | 舊版密碼登入節流、Microsoft SSO 瀏覽器登入與加密會話 |
 | `http_client.py` / `http_server.py` / `download_links.py` | 站點白名單、限速熔斷、重用下載連結與 Streamable HTTP 防護 |
 | `materials.py` / `ics_export.py` | 課件下載暫存、文字提取、Office 解壓上限與 `.ics` 匯出 |
-| `privacy.py` / `probe.py` / `confirmation.py` | PII 脫敏、安全探針與寫入操作的一次性確認令牌 |
+| `privacy.py` / `probe.py` | PII 脫敏與安全探針 |
 
 相關文件：
 

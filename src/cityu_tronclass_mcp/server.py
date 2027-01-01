@@ -9,7 +9,6 @@ import logging
 import os
 import re
 import sys
-import threading
 import traceback
 from collections.abc import Iterable
 from functools import wraps
@@ -25,7 +24,6 @@ from . import library_public as _library
 from . import registry_public as _registry
 from .calendar_public import fetch_calendar_index, read_calendar_pdf
 from .config import DEFAULT_TIMEZONE, TRONCLASS_HOST, URP_HOST, AppPaths, resolve_paths
-from .confirmation import ConfirmationStore
 from .download_links import DownloadLinkBroker, register_download_broker
 from .errors import AppError
 from .http_client import TronClassHttpClient
@@ -41,6 +39,7 @@ from .materials import activity_source, activity_visible, filter_course_files, r
 from .materials import list_course_files as fetch_course_files
 from .planning_tools import register_planning_tools
 from .public_tools import register_public_tools
+from .tool_policy import WITHHELD_TOOLS
 from .tronclass import TronClassClient
 from .urp_rooms import (
     format_minutes,
@@ -69,13 +68,10 @@ MINIMAL_PROFILE_DISABLED_TOOLS = frozenset(
         "get_student_status",
         "get_thesis_plan",
         "get_graduation_documents",
-        "get_graduation_document_download_link",
-        "get_teaching_evaluations",
         "get_course_learning_analytics",
         "get_course_attendance",
         "list_my_service_applications",
         "preview_seminar_room_booking",
-        "book_seminar_room",
     }
 )
 _DEBUG_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+[^\s,;'\"}\]]+")
@@ -128,9 +124,7 @@ SERVER_INSTRUCTIONS = (
     "查詢時核實 coverage、學期及來源。只有用戶明確選擇才可用 get_changes 保存或清除本機加密基準。"
     "校方查詢可能使用登入或表單 POST，也可能更新會話、已讀狀態或存取統計。"
     "用戶要求零副作用時，停用一切未能排除這些影響的線上操作，改用既有資料。"
-    "唯一可提交的校方業務申請是 URP 研討室預約（book_seminar_room）。"
-    "必須先呼叫 preview_seminar_room_booking 並取得一次性 confirmation_token，"
-    "僅在用戶明確要求且確認具體項目後才可提交，切勿自動重試不確定的提交。"
+    "借用預覽只核對房間與時段，不簽發憑證，也不能提交或取消申請。"
 )
 
 
@@ -182,7 +176,9 @@ def resolve_disabled_tools(
     requested.difference_update(
         {"get_capabilities", "get_library_account", "preview_library_renewal", "renew_library_loans"}
     )
-    return frozenset(requested)
+    # Mandatory exclusions also apply to indirect readers, including when the
+    # caller explicitly supplies an empty list. There is no opt-in profile.
+    return frozenset(requested) | WITHHELD_TOOLS
 
 
 def _to_call_result(
@@ -216,13 +212,12 @@ def build_server(
     resolved_paths = paths or getattr(vault, "paths", None) or resolve_paths()
     normalized_profile = (profile or "full").strip().lower()
     disabled = resolve_disabled_tools(disabled_tools=disabled_tools, profile=normalized_profile)
+    configurable_disabled = disabled - WITHHELD_TOOLS
     session_vault = vault or SessionVault(resolved_paths)
     client_http = http_client or TronClassHttpClient(session_vault)
     tc = tronclass or TronClassClient(client_http)
     urp = urp_client or UrpTimetableClient(session_vault, tronclass=tc)
     urp_svc = urp_services or UrpServicesClient(session_vault, tronclass=tc)
-    confirmations = ConfirmationStore()
-    booking_lock = threading.Lock()
 
     def _session_identity() -> str:
         return session_identity_digest(session_vault.load(), URP_HOST, TRONCLASS_HOST)
@@ -230,14 +225,6 @@ def build_server(
     def _require_booking_session(expected: str) -> None:
         if _session_identity() != expected:
             raise AppError("confirmation_mismatch", "會話已變更，請重新預覽研討室預約。")
-
-    def _booking_parameters() -> set[str]:
-        # A **kwargs service can silently ignore hooks. Only explicit parameters
-        # opt into session binding and deferred confirmation consumption.
-        try:
-            return set(inspect.signature(urp_svc.book_seminar_room).parameters)
-        except (TypeError, ValueError):
-            return set()
 
     def _booking_fingerprint(
         session: str,
@@ -308,6 +295,8 @@ def build_server(
         aggregate: bool = False,
     ):
         def decorate(fn):
+            if fn.__name__ in WITHHELD_TOOLS:
+                raise RuntimeError("A withheld tool cannot be registered")
             known_tool_names.add(fn.__name__)
             if fn.__name__ in disabled:
                 return fn
@@ -367,7 +356,7 @@ def build_server(
             "version": __version__,
             "auth": auth_status,
             "profile": normalized_profile,
-            "disabled_tool_count": len(disabled),
+            "disabled_tool_count": len(configurable_disabled),
             "public_tools": list(public_tool_names),
             "authenticated_tools": list(authenticated_tool_names),
             "read_scope": {
@@ -427,6 +416,10 @@ def build_server(
         """下載並提取澳門城市大學官方校曆 PDF 文字（免登入）。track 可選 regular 或 evening_4_term。"""
         if "list_academic_calendars" in disabled:
             raise AppError("tool_disabled", "校曆索引已停用。")
+        if start_date or end_date or event_type:
+            from .calendar_events import validate_calendar_filters
+
+            validate_calendar_filters(start_date=start_date, end_date=end_date, event_type=event_type)
         result = read_calendar_pdf(
             academic_year=academic_year,
             track=track,
@@ -533,7 +526,7 @@ def build_server(
 
     @tool(read=True, world=True)
     def list_todos() -> dict[str, Any]:
-        """列出 TronClass 目前所有待辦事項與作業截止時間（需先登入）。"""
+        """列出 TronClass 可見的待辦與作業截止時間。若來源受限，complete 為 false（需先登入）。"""
         return _visible_activities(tc.list_todos(), "todos")
 
     def _visible_activities(result: dict[str, Any], key: str) -> dict[str, Any]:
@@ -549,7 +542,10 @@ def build_server(
                 if isinstance(item.get(field), str):
                     item[field] = scrub_private_text(item[field][:4096])
             rows.append(item)
-        return protect_unpublished_scores({**result, key: rows, "count": len(rows)}, disabled)
+        visible = {**result, key: rows, "count": len(rows)}
+        if len(rows) != len(result[key]):
+            visible.update(policy_filtered=True, complete=False)
+        return protect_unpublished_scores(visible, disabled)
 
     @tool(read=True, world=True)
     def list_course_assignments(
@@ -642,15 +638,6 @@ def build_server(
             page_size=page_size,
             keyword=keyword,
         )
-
-    @tool(read=True, world=True)
-    def get_discussion_topic(
-        topic_id: Annotated[int, Field(ge=1, description="討論帖子 topic_id")],
-        limit: Annotated[int, Field(ge=1, le=200, description="最多回傳的回覆筆數")] = 100,
-        offset: Annotated[int, Field(ge=0, description="回覆分頁起始偏移量（從 0 開始）")] = 0,
-    ) -> dict[str, Any]:
-        """僅按本人可讀清單的 topic_id 查詢主題及回覆。檢查 gaps，依 has_more 和 offset 續查。校方可能記錄已讀。"""
-        return tc.get_discussion_topic(topic_id, limit=limit, offset=offset)
 
     @tool(read=True, world=True)
     def list_course_classrooms(
@@ -973,30 +960,6 @@ def build_server(
         return urp_svc.list_thesis_categories()
 
     @tool(read=True, world=True)
-    def search_thesis_base(
-        query: Annotated[str, Field(description="傳送至校方的簡易檢索詞，中文請用繁體。校方可能記錄檢索歷史。")] = "",
-        faculty: Annotated[str, Field(description="學院分類名稱（由 list_thesis_categories 取得）")] = "",
-        subject: Annotated[str, Field(description="學科分類名稱（由 list_thesis_categories 取得）")] = "",
-        limit: Annotated[int, Field(ge=1, le=50, description="回傳論文筆數上限")] = 20,
-        offset: Annotated[int, Field(ge=0, description="分頁偏移量")] = 0,
-        local_keyword: Annotated[str, Field(max_length=120, description="只篩選本次已取得的資料，支援繁簡中英文")] = "",
-        year: Annotated[int | None, Field(ge=1000, le=9999, description="列表年度，可能與畢業學年度不同")] = None,
-        citation_format: Annotated[Literal["none", "bibtex", "ris"], Field(description="依可見欄位輸出引用文字")] = "none",
-    ) -> dict[str, Any]:
-        """以 faculty 或 subject 限定分類，再用 local_keyword 篩選。query 會另向校方送出表單，表單不符時停止。"""
-        extra = {}
-        if local_keyword or year is not None or citation_format != "none":
-            extra = dict(local_keyword=local_keyword, year=year, citation_format=citation_format)
-        return urp_svc.search_thesis_base(
-            **extra,
-            query=query,
-            faculty=faculty,
-            subject=subject,
-            limit=limit,
-            offset=offset,
-        )
-
-    @tool(read=True, world=True)
     def get_thesis_detail(
         thesis_id: Annotated[int, Field(ge=1, description="論文庫編號 thesis_id")],
         citation_format: Annotated[Literal["none", "bibtex", "ris"], Field(description="依可見欄位輸出引用文字")] = "none",
@@ -1010,37 +973,6 @@ def build_server(
     def get_graduation_documents() -> dict[str, Any]:
         """透過教務學生登入 POST 查詢畢業文件資格與類型。此步不取檔。"""
         return urp_svc.get_graduation_documents()
-
-    @tool(read=True, world=True, idempotent=False, aggregate=True)
-    def get_graduation_document_download_link(
-        document: Annotated[
-            str,
-            Field(description="畢業文件代碼或名稱（由 get_graduation_documents 取得）"),
-        ],
-    ) -> dict[str, Any]:
-        """先送出學生登入 POST，核對資格與文件後取檔，提供短時一次性本機下載連結。僅在明確要求下載時使用。"""
-        if "get_graduation_documents" in disabled:
-            raise AppError("tool_disabled", "畢業文件來源已停用。")
-        return urp_svc.get_graduation_document_download_link(
-            document,
-            download_broker=download_broker,
-        )
-
-    @tool(read=True, world=True, aggregate=True)
-    def get_teaching_evaluations(
-        include_term_checklist: Annotated[bool, Field(description="另讀允許的校曆、學籍及成績等來源核對期末事項")] = False,
-        academic_year: Annotated[str, Field(description="校曆學年，例如 2026-2027")] = "",
-        track: Annotated[Literal["regular", "evening_4_term"], Field(description="普通或夜間四段校曆")] = "regular",
-    ) -> dict[str, Any]:
-        """透過教務學生登入查詢可填評價及校方啟用的逾期清單。待填為零或逾期均不能證明已完成。不代填。"""
-        evaluations = urp_svc.get_teaching_evaluations()
-        if not include_term_checklist:
-            return evaluations
-        from .academic_progress import with_term_checklist
-
-        return with_term_checklist(
-            evaluations, urp_svc, disabled, academic_year=academic_year, track=track, calendar_loader=load_calendar,
-        )
 
     @tool(read=True, world=True)
     def get_seminar_room_availability(
@@ -1075,30 +1007,25 @@ def build_server(
             Field(description="借用用途：自習、會議或其他（亦支援 study／meeting／other）"),
         ] = "自習",
     ) -> dict[str, Any]:
-        """預覽研討室借用申請。透過 POST 查詢時刻表並載入申請表，核對後取得一次性確認令牌。不提交借用申請。"""
+        """預覽研討室房間與時段。查詢時刻表需要 POST，不開啟申請表，不鎖位或提交。"""
         session = _session_identity()
         requested = dict(
             campus=campus, date=date, start_time=start_time, end_time=end_time, room_id=room_id, purpose=purpose
         )
         fingerprint = _booking_fingerprint(session, **requested)
-        preview = urp_svc.book_seminar_room(
-            **({"expected_session": session} if "expected_session" in _booking_parameters() else {}),
-            **requested,
-            submit=False,
-        )
+        preview = urp_svc.preview_seminar_room_booking(**requested, expected_session=session)
         _require_booking_session(session)
-        # Legacy services may return only ok/status. Check every field they do
-        # return using exactly the same normalization as confirmation consumption.
-        mismatch = AppError("booking_preview_mismatch", "預覽未成功或資料與要求不符，未簽發預約確認令牌。")
+        # Reject errors and inconsistent details even from custom services.
+        mismatch = AppError("booking_preview_mismatch", "預覽未成功或資料與要求不符。")
         if (
             not isinstance(preview, dict)
             or preview.get("ok") is not True
             or preview.get("status") != "preview"
-            or preview.get("submitted", False) is not False
+            or preview.get("submitted") is not False
             or preview.get("error")
         ):
             raise mismatch
-        shown = {key: preview.get(key, value) for key, value in requested.items()}
+        shown = {key: preview.get(key) for key in requested}
         if not all(isinstance(value, str) and value.strip() for value in shown.values()):
             raise mismatch
         try:
@@ -1107,87 +1034,20 @@ def build_server(
             raise mismatch from None
         if preview_fingerprint != fingerprint:
             raise mismatch
-        token_info = confirmations.issue(
-            "book_seminar_room",
-            fingerprint,
-            precheck_payload=fingerprint,
-        )
-        return {**preview, **token_info}
-
-    @tool(read=False, world=True, destructive=True)
-    def book_seminar_room(
-        campus: Annotated[
-            str,
-            Field(description="研討室校區：taipa（氹仔）或 golden_dragon（金龍）"),
-        ],
-        date: Annotated[str, Field(description="預約日期（YYYY-MM-DD）")],
-        start_time: Annotated[str, Field(description="開始時間（HH:MM，10 分鐘步長）")],
-        end_time: Annotated[str, Field(description="結束時間（HH:MM，10 分鐘步長，時長 30–180 分鐘）")],
-        room_id: Annotated[str, Field(description="研討室房間編號（如 HLG101 或 GDCF2026）")],
-        purpose: Annotated[
-            str,
-            Field(description="借用用途：自習、會議或其他（亦支援 study／meeting／other）"),
-        ] = "自習",
-        confirmation_token: Annotated[
-            str,
-            Field(description="由 preview_seminar_room_booking 簽發並經使用者明確確認的一次性確認令牌"),
-        ] = "",
-    ) -> dict[str, Any]:
-        """向 URP 服務申請提交指定校區研討室預約（taipa 氹仔／golden_dragon 金龍；purpose：自習／會議／其他）。必須先呼叫 preview_seminar_room_booking 並取得 confirmation_token；僅在用戶明確要求時提交；提交後仍需學校審批。"""
-        with booking_lock:
-            session = _session_identity()
-            fingerprint = _booking_fingerprint(
-                session,
-                campus,
-                date,
-                start_time,
-                end_time,
-                room_id,
-                purpose,
+        # No token, form data, submission hint or service-defined extension
+        # may turn a preview into a second route to a withdrawn action.
+        details = {
+            key: preview[key]
+            for key in (
+                "campus_label", "floor_name", "weekday_label", "duration_minutes",
+                "room_name", "capacity", "venue_description", "approval_required",
             )
-            confirmations.ensure_present(
-                confirmation_token,
-                "book_seminar_room",
-                precheck_payload=fingerprint,
-            )
-            consumed = threading.Event()
-
-            def _consume_before_submit() -> None:
-                _require_booking_session(session)
-                confirmations.consume(
-                    confirmation_token,
-                    "book_seminar_room",
-                    fingerprint,
-                )
-                consumed.set()
-
-            parameters = _booking_parameters()
-            call_kwargs: dict[str, Any] = {
-                "campus": campus,
-                "date": date,
-                "start_time": start_time,
-                "end_time": end_time,
-                "room_id": room_id,
-                "purpose": purpose,
-            }
-            if "expected_session" in parameters:
-                call_kwargs["expected_session"] = session
-            if "on_before_submit" in parameters:
-                call_kwargs["on_before_submit"] = _consume_before_submit
-                result = urp_svc.book_seminar_room(**call_kwargs)
-                if not consumed.is_set():
-                    # Compatibility fallback for duck-typed services that accept
-                    # the hook parameter but never invoke it.
-                    confirmations.consume(
-                        confirmation_token,
-                        "book_seminar_room",
-                        fingerprint,
-                    )
-                return result
-            # Compatibility fallback for services without the hook: consume the
-            # token before calling them so an invalid token can never submit.
-            _consume_before_submit()
-            return urp_svc.book_seminar_room(**call_kwargs)
+            if key in preview and (preview[key] is None or type(preview[key]) in (str, int, bool))
+        }
+        return {
+            **shown, **details, "ok": True, "status": "preview", "submitted": False,
+            "message": "僅供核對房間及時段，未鎖位、未提交申請。",
+        }
 
     @tool(read=True, world=True)
     def list_service_application_templates() -> dict[str, Any]:
@@ -1286,7 +1146,7 @@ def build_server(
     register_public_tools(tool, disabled)
     register_planning_tools(tool, tc, urp, urp_svc, session_vault, disabled)
 
-    unknown_disabled = sorted(disabled - known_tool_names)
+    unknown_disabled = sorted(configurable_disabled - known_tool_names)
     if unknown_disabled:
         raise AppError(
             "invalid_disabled_tool",
@@ -1294,26 +1154,31 @@ def build_server(
             details={"unknown_tools": unknown_disabled},
         )
 
-    if disabled:
-        original_call_tool = server.call_tool
+    # Withdrawn names have no handler. Let the SDK reject them exactly like
+    # any unknown name, without a suggestion that switching profiles can help.
+    original_call_tool = server.call_tool
+    preview_fields = frozenset(inspect.signature(preview_seminar_room_booking).parameters)
 
-        async def _call_tool_with_disabled_guard(
-            name: str,
-            arguments: dict[str, Any],
-            context: Any = None,
-        ) -> Any:
-            if name in disabled:
-                err = AppError(
-                    "tool_disabled",
-                    f"工具 `{name}` 已被停用，不會向模型開放。",
-                    hint=(
-                        f"請從環境變數 {DISABLE_TOOLS_ENV} 移除此工具，"
-                        "或改用 `--profile full`。"
-                    ),
-                ).to_result()
-                return _to_call_result(err, is_error=True)
-            return await original_call_tool(name, arguments, context)
+    async def _guard_call(name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        if name in configurable_disabled:
+            err = AppError(
+                "tool_disabled",
+                f"工具 `{name}` 已被停用，不會向模型開放。",
+                hint=(
+                    f"請從環境變數 {DISABLE_TOOLS_ENV} 移除此工具，"
+                    "或改用 `--profile full`。"
+                ),
+            ).to_result()
+            return _to_call_result(err, is_error=True)
+        # The SDK otherwise drops extra keys during validation. Even an
+        # accidental submission request must stop before a timetable lookup.
+        if name == "preview_seminar_room_booking" and not preview_fields.issuperset(arguments):
+            err = AppError(
+                "invalid_preview_arguments", "僅可傳入查房參數，未進行時段查詢。"
+            ).to_result()
+            return _to_call_result(err, is_error=True)
+        return await original_call_tool(name, arguments, context)
 
-        server.call_tool = _call_tool_with_disabled_guard  # type: ignore[method-assign]
+    server.call_tool = _guard_call  # type: ignore[method-assign]
 
     return server

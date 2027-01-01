@@ -569,10 +569,7 @@ class UrpWorkflowsMixin(UrpBaseClient):
             "description": template.get("description") or "",
             "field_count": len(fields),
             "fields": fields,
-            "submission_note": (
-                "URP 學生活動空間／研討室借用可使用 book_seminar_room；"
-                "其他服務申請目前僅提供表單與欄位檢視，請由使用者本人在 URP 提交。"
-            ),
+            "submission_note": "只提供表單與欄位檢視，請由使用者本人在 URP 辦理。",
         }
 
     def list_my_service_applications(self, *, application_no: str = "") -> dict[str, Any]:

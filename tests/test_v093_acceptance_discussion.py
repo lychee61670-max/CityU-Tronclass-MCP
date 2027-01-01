@@ -1,4 +1,4 @@
-"""Acceptance regression tests for MCP discussion-topic pagination."""
+"""Retained parameter validation and pagination with no externally registered topic reader."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
+from retained.fixtures import AdapterFixture
 
 from cityu_tronclass_mcp import server as server_mod
 from cityu_tronclass_mcp.config import resolve_paths
@@ -54,20 +55,16 @@ class _FakeTronClass:
 def _build_server() -> tuple[Any, _FakeTronClass]:
     paths = resolve_paths()
     fake_tronclass = _FakeTronClass()
-    server = server_mod.build_server(
-        paths=paths,
-        vault=SessionVault(paths),
-        tronclass=fake_tronclass,  # type: ignore[arg-type]
-        allow_local_download_server=False,
-    )
+    live = server_mod.build_server(paths=paths, vault=SessionVault(paths), tronclass=fake_tronclass)
+    assert "get_discussion_topic" not in {t.name for t in asyncio.run(live.list_tools())}
+    server = AdapterFixture(vault=SessionVault(paths), tronclass=fake_tronclass)
     return server, fake_tronclass
 
 
-def test_acceptance_discussion_topic_schema_exposes_offset() -> None:
+def test_retained_discussion_topic_schema_exposes_offset() -> None:
     server, _fake_tronclass = _build_server()
-    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
-    tool = tools["get_discussion_topic"]
-    schema = tool.input_schema
+    tool = server.adapters["get_discussion_topic"]
+    schema = tool.parameters
     offset_schema = schema["properties"]["offset"]
 
     assert offset_schema["type"] == "integer"
@@ -80,10 +77,10 @@ def test_acceptance_discussion_topic_schema_exposes_offset() -> None:
     assert "has_more" in (tool.description or "")
 
 
-def test_acceptance_discussion_topic_call_tool_forwards_offset() -> None:
+def test_retained_discussion_topic_call_tool_forwards_offset() -> None:
     server, fake_tronclass = _build_server()
 
-    first = asyncio.run(server.call_tool("get_discussion_topic", {"topic_id": 77}))
+    first = asyncio.run(server.invoke("get_discussion_topic", {"topic_id": 77}))
     assert first.is_error is False
     first_payload = _tool_payload(first)
     assert first_payload["offset"] == 0
@@ -91,7 +88,7 @@ def test_acceptance_discussion_topic_call_tool_forwards_offset() -> None:
     assert first_payload["has_more"] is True
 
     second = asyncio.run(
-        server.call_tool(
+        server.invoke(
             "get_discussion_topic",
             {"topic_id": 77, "limit": 2, "offset": 4},
         )
@@ -109,12 +106,12 @@ def test_acceptance_discussion_topic_call_tool_forwards_offset() -> None:
     ]
 
 
-def test_acceptance_discussion_topic_call_tool_rejects_negative_offset() -> None:
+def test_retained_discussion_topic_call_tool_rejects_negative_offset() -> None:
     server, fake_tronclass = _build_server()
 
     with pytest.raises(ToolError, match="greater than or equal to 0"):
         asyncio.run(
-            server.call_tool(
+            server.invoke(
                 "get_discussion_topic",
                 {"topic_id": 77, "offset": -1},
             )

@@ -143,7 +143,7 @@ def test_setup_server_rotates_csrf_and_limits_password_failures(isolated_env: Pa
         body = urllib.parse.urlencode(
             {
                 "csrf_token": token,
-                "username": "B22000000",
+                "username": "B00000151",
                 "password": password,
             }
         ).encode("utf-8")

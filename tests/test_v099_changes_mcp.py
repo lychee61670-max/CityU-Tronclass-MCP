@@ -8,7 +8,9 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
+from cityu_tronclass_mcp.changes import ChangeStore
 from cityu_tronclass_mcp.config import TRONCLASS_HOST, URP_HOST
 from cityu_tronclass_mcp.server import build_server
 from cityu_tronclass_mcp.tronclass import TronClassClient
@@ -65,8 +67,14 @@ def _decrypted(vault):
 def test_explicit_disable_never_calls_underlying_tools(profile, source, params, tool):
     vault, tc, urp = profile
     app = _server(profile, disabled_tools=[tool])
-    response = _call(app, source, **params)
-    assert not response["ok"] and response["error"]["code"] == "tool_disabled"
+    if source == "evaluations":
+        # This source no longer exists in the public argument model, even
+        # when upgrading with the old explicit deny list.
+        with pytest.raises(ToolError, match="literal_error"):
+            _call(app, source, **params)
+    else:
+        response = _call(app, source, **params)
+        assert not response["ok"] and response["error"]["code"] == "tool_disabled"
     assert not tc.method_calls and not urp.method_calls
     assert not vault.changes_file.exists()
 
@@ -78,7 +86,7 @@ def test_minimal_prevents_comparison_against_full_grade_history(profile):
     assert _call(app, "grades")["state"] == "baseline_created"
     before = vault.changes_file.read_bytes()
     limited = _server(profile, profile="minimal")
-    for source in ("grades", "selection_list", "applications", "evaluations", "attendance"):
+    for source in ("grades", "selection_list", "applications", "attendance"):
         params = {"course_ids": [7]} if source == "attendance" else {}
         response = _call(limited, source, **params)
         assert response["error"]["code"] == "tool_disabled"
@@ -94,7 +102,7 @@ def test_minimal_prevents_comparison_against_full_grade_history(profile):
     [
         ("tasks", "check", {}),
         ("applications", "check", {"course_ids": [1]}),
-        ("evaluations", "check", {"start_date": "2027-01-01"}),
+        ("applications", "check", {"start_date": "2027-01-01"}),
         ("grades", "check", {"semester": "2"}),
         ("selection", "clear", {"week_number": 2}),
         ("materials", "clear", {"course_ids": [1]}),
@@ -244,9 +252,14 @@ def test_partial_academic_table_never_replaces_a_complete_observation(profile, s
     assert _call(app, source)["state"] == "compared"
 
 
-def test_evaluations_compare_counts_without_inventing_completion(profile):
+def test_archived_evaluations_compare_counts_without_inventing_completion(profile, monkeypatch):
+    from cityu_tronclass_mcp.changes import _SOURCES
+
+    # Preserve the old local projection regression using only fixture data.
+    assert "evaluations" not in _SOURCES
+    monkeypatch.setitem(_SOURCES, "evaluations", ("fixture_only", URP_HOST))
     vault, _, urp = profile
-    app = _server(profile)
+    store = ChangeStore(vault)
     urp.get_teaching_evaluations.return_value = {
         "ok": True,
         "pending": [{"name": "Not retained"}],
@@ -254,9 +267,9 @@ def test_evaluations_compare_counts_without_inventing_completion(profile):
         "history_available": False,
         "completed_count": 0,
     }
-    assert _call(app, "evaluations")["observed_count"] == 1
+    assert store.observe("evaluations", scope={}, fetch=urp.get_teaching_evaluations)["observed_count"] == 1
     urp.get_teaching_evaluations.return_value.update(pending=[], pending_count=0)
-    diff = _call(app, "evaluations")
+    diff = store.observe("evaluations", scope={}, fetch=urp.get_teaching_evaluations)
     assert diff["observed_count"] == 0
     assert diff["changes"][0]["new"] == {"pending_count": 0}
     assert "不能證明已完成" in diff["note"]
@@ -410,3 +423,25 @@ def test_task_type_filters_and_sources_have_independent_baselines(profile):
     assert tc.list_course_assignments.call_count == 2
     assert "僅比較測驗" in result["scope_note"]
     assert _call(limited, "tasks", course_ids=[7], task_type="assignment")["error"]["code"] == "tool_disabled"
+
+
+def test_secondary_survey_marker_cannot_replace_an_existing_task_baseline(profile):
+    vault, tc, _ = profile
+    app = _server(profile)
+    assignment = {"type": "homework", "course_id": 7, "id": 5, "title": "Visible task"}
+    tc.list_todos.return_value = {"ok": True, "todos": []}
+    tc.list_course_assignments.return_value = {"ok": True, "homework_activities": [assignment]}
+    tc.list_course_exams.return_value = {"ok": True, "exams": []}
+    assert _call(app, "tasks", course_ids=[7])["state"] == "baseline_created"
+    original = vault.changes_file.read_bytes()
+    row = {"type": "resource", "activity_type": "survey", "course_id": 7, "id": 9, "title": "Hidden item"}
+    tc.list_todos.return_value["todos"] = [row]
+    assignment["title"] = "Revised task"
+    partial = _call(app, "tasks", course_ids=[7])
+    assert partial["state"] == "incomplete" and partial["baseline_updated"] is False
+    assert vault.changes_file.read_bytes() == original and "Hidden item" not in str(partial)
+    row["course_id"] = 8
+    compared = _call(app, "tasks", course_ids=[7])
+    assert compared["change_count"] == 1
+    assert compared["changes"][0]["new"]["title"] == "Revised task"
+    assert "Hidden item" not in _decrypted(vault)

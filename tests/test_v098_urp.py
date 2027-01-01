@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 from test_issue16_booking import EMPTY_MY_HTML, MALFORMED_MY_HTML
 from test_urp_rooms import WORKFLOW_LIST_HTML, RoomMockServer, _seed_vault
 from test_urp_services import SAMPLE_STUDY_MAP_HTML, SAMPLE_TUITION_HTML
@@ -12,7 +13,6 @@ from test_v093_p1_19 import THESIS_CATEGORIES_HTML
 
 from cityu_tronclass_mcp.config import IDENTITY_HOST, URP_HOST
 from cityu_tronclass_mcp.errors import AppError
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 
 MAINTENANCE = "<html><body><h1>系統維護中</h1></body></html>"
 

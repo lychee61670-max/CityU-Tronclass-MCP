@@ -7,11 +7,11 @@ from typing import Any
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp import config
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.urp_academic import parse_graduation_status
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 

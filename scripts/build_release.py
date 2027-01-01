@@ -9,14 +9,17 @@ import json
 import os
 import queue
 import re
+import runpy
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import tomllib
 import venv
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -177,6 +180,36 @@ def _read_jsonrpc_id(
             return payload
 
 
+def _verify_discovery_text(text: str) -> None:
+    """Check all public guidance using the policy from the source being built."""
+    policy = ROOT / "src" / "cityu_tronclass_mcp" / "tool_policy.py"
+    withheld = runpy.run_path(str(policy))["WITHHELD_TOOLS"]
+    assert all(
+        not re.search(rf"(?<![a-zA-Z0-9_])_?{re.escape(name)}(?![a-zA-Z0-9_])", text)
+        for name in withheld
+    ), "A withheld tool is present in discovery or usage guidance"
+    assert not re.search(r"rooms\s+book(?![a-zA-Z0-9_])|confirmation_token", text), "Obsolete booking instructions"
+
+
+def _verify_public_registry(tools: list[dict[str, object]]) -> None:
+    """Check the installed registry by name, including omissions and duplicates."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    _verify_discovery_text(readme)
+    section = readme.partition('<a id="tools"></a>')[2].partition('<a id="guides"></a>')[0]
+    documented = re.findall(r"^\|\s*`([a-z][a-z0-9_]*)`\s*\|", section, re.MULTILINE)
+    expected = set(documented)
+    assert len(documented) == len(expected) == 62, "Expected 62 distinct documented tools"
+    assert isinstance(tools, list)
+    _verify_discovery_text(json.dumps(tools, ensure_ascii=False))
+    names = [str(tool["name"]) for tool in tools]
+    actual = set(names)
+    assert len(names) == len(actual), "Duplicate names in tools/list"
+    assert actual == expected, (
+        f"Installed MCP registry mismatch: missing={sorted(expected - actual)}, "
+        f"unexpected={sorted(actual - expected)}"
+    )
+
+
 def _verify_stdio_mcp_handshake(cli_exe: Path, env: dict[str, str]) -> None:
     proc = subprocess.Popen(
         [str(cli_exe), "serve", "--transport", "stdio"],
@@ -208,6 +241,7 @@ def _verify_stdio_mcp_handshake(cli_exe: Path, env: dict[str, str]) -> None:
         proc.stdin.flush()
         init_resp = _read_jsonrpc_id(proc, 1, timeout=15.0, reader=reader)
         assert "result" in init_resp, f"Invalid initialize response: {init_resp!r}"
+        _verify_discovery_text(json.dumps(init_resp["result"], ensure_ascii=False))
 
         proc.stdin.write(
             json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -220,7 +254,7 @@ def _verify_stdio_mcp_handshake(cli_exe: Path, env: dict[str, str]) -> None:
         result_obj = list_resp.get("result")
         assert isinstance(result_obj, dict), f"Missing tools/list result: {list_resp!r}"
         tools = result_obj.get("tools", [])
-        assert isinstance(tools, list) and len(tools) == 67, f"Expected 67 MCP tools, got {len(tools)}"
+        _verify_public_registry(tools)
 
         proc.stdin.close()
         proc.stdin = None
@@ -254,6 +288,11 @@ def _verify_single_artifact_install(artifact_path: Path, *, run_handshake: bool)
         env["CITYU_TRONCLASS_MCP_HOME"] = str(mcp_home)
         env["CITYU_TRONCLASS_MCP_DISABLE_KEYRING"] = "1"
         env["PYTHONUTF8"] = "1"
+        verify_offline = None
+        if env.get("CITYU_CI_OFFLINE") == "1":
+            # Only runtime checks are offline. Build and pip have already run.
+            guard = runpy.run_path(str(ROOT / "scripts" / "ci_offline.py"))
+            verify_offline = guard["prepare"](tmp_path, env)
 
         v1 = subprocess.run(
             [str(cli_exe), "--version"],
@@ -301,10 +340,15 @@ def _verify_single_artifact_install(artifact_path: Path, *, run_handshake: bool)
         assert status_json["ok"] is True
         assert doc_json["ok"] is True
         assert "name: cityu-tronclass" in skill_proc.stdout
+        _verify_discovery_text(skill_proc.stdout)
+        expected_skill = (ROOT / "skills" / "cityu-tronclass" / "SKILL.md").read_text(encoding="utf-8")
+        assert skill_proc.stdout.strip() == expected_skill.strip(), "Installed Skill differs from source"
         assert v1.stdout.strip()
         assert v2.stdout.strip()
         if run_handshake:
             _verify_stdio_mcp_handshake(cli_exe, env)
+        if verify_offline is not None:
+            verify_offline(5 + int(run_handshake))
         print(f"Verified isolated install: {v1.stdout.strip()} ({artifact_path.name})")
 
 
@@ -315,6 +359,21 @@ def verify_isolated_wheel_install(dist_dir: Path) -> None:
         raise FileNotFoundError(f"No .whl found in {dist_dir}")
     if not sdists:
         raise FileNotFoundError(f"No .tar.gz sdist found in {dist_dir}")
+    # Regression fixtures stay in the source archive, never in the package
+    # installed by a client. Include the files required to run the tests there.
+    with zipfile.ZipFile(wheels[0]) as archive:
+        assert not any(
+            {"tests", "retained"}.intersection(name.split("/")) for name in archive.namelist()
+        ), "Test fixtures must not be installed with the MCP package"
+    required = {
+        "scripts/build_release.py", "scripts/ci_offline.py", "uv.lock", "Dockerfile", "docker-compose.yml",
+        ".github/workflows/ci.yml", ".github/workflows/release.yml",
+        "tests/retained/__init__.py", "tests/retained/clients.py", "tests/retained/adapters.py",
+        "tests/retained/fixtures.py", "tests/retained/rooms_cli.py.txt",
+    }
+    with tarfile.open(sdists[0], "r:gz") as archive:
+        paths = {entry.name.partition("/")[2] for entry in archive if entry.isfile()}
+    assert not required - paths, f"Source archive missing regression files: {sorted(required - paths)}"
     _verify_single_artifact_install(wheels[0], run_handshake=True)
     _verify_single_artifact_install(sdists[0], run_handshake=True)
 

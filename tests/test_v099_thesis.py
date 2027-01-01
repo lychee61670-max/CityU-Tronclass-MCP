@@ -9,13 +9,14 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
+from retained.fixtures import AdapterFixture
 from test_v099_thesis_followup import THESIS_FORM, THESIS_INDEX
 
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.server import build_server
 from cityu_tronclass_mcp.thesis_search import citations, refine_theses
 from cityu_tronclass_mcp.urp_academic import parse_thesis_detail_html
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 
 _CATEGORIES = """
 <a href="/thesisManagement/ThesBase/SearchResult?searchId=A&amp;searchKey=數據科學學院&amp;searchType=Sdept">數據科學學院 [6]</a>
@@ -61,7 +62,7 @@ def _detail(publication="論文出版年", language="語言別", pages="論文�
 
 @pytest.fixture
 def source(monkeypatch):
-    client = UrpServicesClient()
+    client = UrpServicesClient(transport=httpx.MockTransport(lambda _: pytest.fail("Unexpected HTTP request")))
     calls = []
 
     def read(_, url):
@@ -98,13 +99,13 @@ def source(monkeypatch):
 @pytest.mark.parametrize(
     ("key", "value", "category"), [("faculty", "数据科学", "A"), ("subject", "數據科學", "B")]
 )
-def test_mcp_search_filters_visible_table_before_paging_and_keeps_original_category(
+def test_retained_search_filters_visible_table_before_paging_and_keeps_original_category(
     source, key, value, category
 ):
     client, calls = source
-    server = build_server(urp_services=client)
+    server = AdapterFixture(urp_services=client)
     args = {key: value, "local_keyword": "测试 ＡＩ", "year": 2026, "citation_format": "bibtex", "limit": 1}
-    result = asyncio.run(server.call_tool("search_thesis_base", args))
+    result = asyncio.run(server.invoke("search_thesis_base", args))
     answer = json.loads(result.content[0].text)
     assert not result.is_error
     assert [row["thesis_id"] for row in answer["results"]] == [3]

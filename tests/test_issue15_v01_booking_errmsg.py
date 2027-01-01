@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp import config
 from cityu_tronclass_mcp.errors import AppError
@@ -22,7 +23,6 @@ from cityu_tronclass_mcp.urp_room_booking import (
     _booking_error_field_present,
     _extract_booking_error_text,
 )
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 

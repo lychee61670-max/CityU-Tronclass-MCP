@@ -11,8 +11,8 @@ from cityu_tronclass_mcp.server import build_server
 
 def _preview(response):
     class Service:
-        def book_seminar_room(self, **fields):
-            assert fields["submit"] is False
+        def preview_seminar_room_booking(self, **fields):
+            assert "submit" not in fields and "expected_session" in fields
             return response
 
     server = build_server(urp_services=Service(), allow_local_download_server=False)
@@ -61,7 +61,8 @@ def test_equivalent_labels_still_issue_a_preview():
             date="19/12/2026",
             room_id="hlg101",
             start_time="10:0",
+            end_time="11:00",
         )
     )
-    assert not failed and payload["confirmation_token"]
+    assert not failed and "confirmation_token" not in payload
     assert payload["submitted"] is False

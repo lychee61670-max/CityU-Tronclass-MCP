@@ -23,6 +23,8 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 from icalendar import Calendar
+from retained.clients import UrpServicesClient
+from retained.fixtures import AdapterFixture
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
@@ -45,7 +47,6 @@ from cityu_tronclass_mcp.download_links import DownloadLinkBroker, attach_asgi_d
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.http_client import TronClassHttpClient
 from cityu_tronclass_mcp.tronclass import TronClassClient
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.urp_timetable import TimetableSession, UrpTimetableClient, merge_adjacent_sessions
 from cityu_tronclass_mcp.vault import (
     KEYRING_ACCOUNT,
@@ -244,17 +245,16 @@ def test_p0_4_confirmation_normalization_session_binding_and_pool_guard(isolated
                 StoredCookie(name="ASP.NET_SessionId", value="u1", domain=config.URP_HOST),
             ],
             auth_method="browser_sso",
-            account_hint="B22****01",
+            account_hint="B00****52",
         )
     )
-    srv = server_mod.build_server(
-        paths=config.resolve_paths(),
+    srv = AdapterFixture(
         vault=vault,
         urp_services=FakeRooms(),  # type: ignore[arg-type]
     )
 
     prev = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "preview_seminar_room_booking",
             {
                 "campus": "金龍",
@@ -270,7 +270,7 @@ def test_p0_4_confirmation_normalization_session_binding_and_pool_guard(isolated
     tok = _tool_payload(prev)["confirmation_token"]
 
     booked = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "book_seminar_room",
             {
                 "campus": "golden_dragon",
@@ -432,8 +432,8 @@ def test_p1_2_setup_fragment_cookie_handshake_and_import_session(
         SessionRecord(
             cookies=[StoredCookie(name="session", value="imported-tc", domain=config.TRONCLASS_HOST)],
             auth_method="browser_sso",
-            account_hint="B22****01",
-            account_key=account_key_from_identifier("B22000001"),
+            account_hint="B00****52",
+            account_key=account_key_from_identifier("B00000152"),
         )
     )
     bundle_file = tmp_path / "session.bundle"
@@ -443,8 +443,8 @@ def test_p1_2_setup_fragment_cookie_handshake_and_import_session(
         SessionRecord(
             cookies=[StoredCookie(name="JSESSIONID", value="keep-primo", domain=config.PRIMO_HOST)],
             auth_method="browser_sso",
-            account_hint="B22****01",
-            account_key=account_key_from_identifier("B22000001"),
+            account_hint="B00****52",
+            account_key=account_key_from_identifier("B00000152"),
         )
     )
     monkeypatch.setenv("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", "strong-passphrase-123")
@@ -556,11 +556,11 @@ def test_p1_4_privacy_plural_containers_user_profile_and_probe_sanitization(isol
             "students": [{"name": "張三", "fullName": "Zhang San"}],
             "sender": {"name": "李四"},
             "uploader": {"displayName": "王五"},
-            "applicant": {"realName": "陳六"},
+            "applicant": {"realName": "周某"},
         }
     )
     dumped = json.dumps(scrubbed, ensure_ascii=False)
-    for name in ("張三", "Zhang San", "李四", "王五", "陳六"):
+    for name in ("張三", "Zhang San", "李四", "王五", "周某"):
         assert name not in dumped
 
     vault = SessionVault(config.resolve_paths())
@@ -576,18 +576,18 @@ def test_p1_4_privacy_plural_containers_user_profile_and_probe_sanitization(isol
         transport=httpx.MockTransport(
             lambda _r: httpx.Response(
                 200,
-                json={"id": 42, "name": "陳大文", "user_no": "B22091234", "email": "a@cityu.edu.mo"},
+                json={"id": 42, "name": "林樣例", "user_no": "B00000154", "email": "fixture02@example.invalid"},
             )
         ),
     )
     prof = TronClassClient(http_cli).get_user_profile()
     prof_dump = json.dumps(prof, ensure_ascii=False)
-    assert "陳大文" not in prof_dump
-    assert "B22091234" not in prof_dump
-    assert "a@cityu.edu.mo" not in prof_dump
+    assert "林樣例" not in prof_dump
+    assert "B00000154" not in prof_dump
+    assert "fixture02@example.invalid" not in prof_dump
 
-    assert "陳大文" not in probe._sanitize_probe_text("學生姓名：陳大文")
-    assert "{uid}" in probe._sanitize_path("/ClassSelectWeb/ClassList/StudentClassList/B22091234")
+    assert "林樣例" not in probe._sanitize_probe_text("學生姓名：林樣例")
+    assert "{uid}" in probe._sanitize_path("/ClassSelectWeb/ClassList/StudentClassList/B00000154")
 
 
 def test_p1_6_and_p1_7_clients_symlink_claude_code_conflict_and_cli_stdio_stderr(
@@ -737,11 +737,10 @@ def test_p2_mcp_contract_optional_cli_docs_semver_redirect_and_stdio_e2e(
     # Tool schema & annotations contract
     srv = server_mod.build_server(paths=config.resolve_paths(), vault=SessionVault(config.resolve_paths()))
     tools = asyncio.run(srv.list_tools())
-    assert len(tools) == 67
+    assert len(tools) == 62
     by_name = {t.name: t for t in tools}
     for stateful in (
         "get_course_file_download_link",
-        "get_graduation_document_download_link",
         "preview_seminar_room_booking",
     ):
         assert by_name[stateful].annotations is not None

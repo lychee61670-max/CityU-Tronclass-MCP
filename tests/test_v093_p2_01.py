@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from retained.fixtures import AdapterFixture
 
 from cityu_tronclass_mcp import config
-from cityu_tronclass_mcp import server as server_mod
 from cityu_tronclass_mcp.confirmation import ConfirmationStore
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
@@ -143,16 +143,14 @@ class _NoHookRooms:
 
 
 def _build_server(vault: SessionVault, rooms: object) -> Any:
-    return server_mod.build_server(
-        paths=config.resolve_paths(),
+    return AdapterFixture(
         vault=vault,
         urp_services=rooms,  # type: ignore[arg-type]
-        allow_local_download_server=False,
     )
 
 
 def _preview(srv: Any) -> str:
-    result = asyncio.run(srv.call_tool("preview_seminar_room_booking", BOOKING_ARGS))
+    result = asyncio.run(srv.invoke("preview_seminar_room_booking", BOOKING_ARGS))
     assert result.is_error is False
     return str(_tool_payload(result)["confirmation_token"])
 
@@ -164,7 +162,7 @@ def test_p2_01_tampered_params_rejected_before_service_call(isolated_env: Path) 
     token = _preview(srv)
 
     changed = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "book_seminar_room",
             {**BOOKING_ARGS, "room_id": "HLG102", "confirmation_token": token},
         )
@@ -175,7 +173,7 @@ def test_p2_01_tampered_params_rejected_before_service_call(isolated_env: Path) 
 
     # A mismatched attempt must not burn the still-valid preview token.
     submitted = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "book_seminar_room",
             {**BOOKING_ARGS, "confirmation_token": token},
         )
@@ -185,7 +183,7 @@ def test_p2_01_tampered_params_rejected_before_service_call(isolated_env: Path) 
     assert rooms.submit_calls == 1
 
     replay = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "book_seminar_room",
             {**BOOKING_ARGS, "confirmation_token": token},
         )
@@ -206,7 +204,7 @@ def test_p2_01_stale_session_rejected_before_service_call(isolated_env: Path) ->
     vault.save(record.model_copy(update={"tronclass_lineage_id": "tc-lineage-b"}))
 
     stale = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "book_seminar_room",
             {**BOOKING_ARGS, "confirmation_token": token},
         )
@@ -226,7 +224,7 @@ def test_p2_01_no_hook_service_never_submits_with_mismatched_params(
     token = _preview(srv)
 
     changed = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "book_seminar_room",
             {**BOOKING_ARGS, "date": "2026-12-20", "confirmation_token": token},
         )
@@ -236,7 +234,7 @@ def test_p2_01_no_hook_service_never_submits_with_mismatched_params(
     assert rooms.submit_calls == 0
 
     submitted = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "book_seminar_room",
             {**BOOKING_ARGS, "confirmation_token": token},
         )
@@ -245,7 +243,7 @@ def test_p2_01_no_hook_service_never_submits_with_mismatched_params(
     assert rooms.submit_calls == 1
 
     replay = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "book_seminar_room",
             {**BOOKING_ARGS, "confirmation_token": token},
         )
@@ -275,7 +273,7 @@ def test_p2_01_no_hook_fallback_consumes_before_calling_service(
     monkeypatch.setattr(ConfirmationStore, "consume", _fail_consume)
 
     failed = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "book_seminar_room",
             {**BOOKING_ARGS, "confirmation_token": token},
         )

@@ -168,7 +168,7 @@ def test_p107_login_via_browser_waits_past_login_page_until_user_page(
 
     def fake_verify(cookies: list[StoredCookie]) -> tuple[str, str | None, str]:
         verify_calls.append(cookies)
-        return mask_account("B22091234"), None, account_key_from_identifier("B22091234")
+        return mask_account("B00000154"), None, account_key_from_identifier("B00000154")
 
     monkeypatch.setattr(browser_login, "_cdp_get_cookies", fake_get_cookies)
     monkeypatch.setattr(browser_login, "_verify_and_find_timetable_url", fake_verify)
@@ -182,8 +182,8 @@ def test_p107_login_via_browser_waits_past_login_page_until_user_page(
     assert [(c.name, c.value, c.domain) for c in record.cookies] == [
         ("session", "tc-session", config.TRONCLASS_HOST)
     ]
-    assert record.account_hint == mask_account("B22091234")
-    assert record.account_key == account_key_from_identifier("B22091234")
+    assert record.account_hint == mask_account("B00000154")
+    assert record.account_key == account_key_from_identifier("B00000154")
 
 
 @pytest.mark.parametrize(

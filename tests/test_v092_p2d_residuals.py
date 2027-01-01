@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from retained.fixtures import AdapterFixture
 from starlette.testclient import TestClient
 
 from cityu_tronclass_mcp import cli, clients, config, http_server
@@ -76,14 +77,12 @@ def test_p2_01_kwargs_only_duck_service_consumes_before_submit(
 ) -> None:
     vault = _seed_room_vault()
     rooms = _KwargsOnlyRooms()
-    srv = server_mod.build_server(
-        paths=config.resolve_paths(),
+    srv = AdapterFixture(
         vault=vault,
         urp_services=rooms,  # type: ignore[arg-type]
-        allow_local_download_server=False,
     )
     preview = asyncio.run(
-        srv.call_tool("preview_seminar_room_booking", BOOKING_ARGS)
+        srv.invoke("preview_seminar_room_booking", BOOKING_ARGS)
     )
     assert preview.is_error is False
     token = str(_tool_payload(preview)["confirmation_token"])
@@ -98,7 +97,7 @@ def test_p2_01_kwargs_only_duck_service_consumes_before_submit(
 
     monkeypatch.setattr(ConfirmationStore, "consume", _fail_consume)
     failed = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "book_seminar_room",
             {**BOOKING_ARGS, "confirmation_token": token},
         )

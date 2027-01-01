@@ -129,7 +129,7 @@ def test_html_to_plain_text_preserves_short_max_chars_and_sanitization() -> None
     scalar_cleaned = privacy.scrub_sensitive_fields(
         {
             "created_by": 85584,
-            "students": ["陳大文", 85584],
+            "students": ["林樣例", 85584],
             "content": "<p>a<b && c>d</p>",
         },
         strip_html_fields=True,

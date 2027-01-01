@@ -15,34 +15,34 @@ from cityu_tronclass_mcp.urp_base import extract_js_json_value
 def test_p1_9_probe_sanitize_structure_recursively_cleans_dict_keys() -> None:
     payload = {
         "normal": {"keep": 1},
-        "B22091234": {"name": "Alice Wong"},
-        "student_name_陳大文": {"value": 1},
+        "B00000154": {"name": "Alice Wong"},
+        "student_name_林樣例": {"value": 1},
         "details": {
             "nested": {
-                "電郵：student@cityu.edu.mo": {"id": 1},
+                "電郵：fixture47@example.invalid": {"id": 1},
                 "ok": True,
             }
         },
         "rows": [
             {"S00000001": {"count": 1}},
-            {"email_alice@cityu.edu.mo": {"count": 2}},
-            {"normal_item": {"B22099999": {"email": "secret@example.test"}}},
+            {"fixture48@example.invalid": {"count": 2}},
+            {"normal_item": {"B00000155": {"email": "secret@example.test"}}},
         ],
-        "deep": [{"B22090001": {"student_id_陳大文": {"value": 1}}}],
+        "deep": [{"B00000252": {"student_id_林樣例": {"value": 1}}}],
     }
     sanitized = sanitize_structure(payload)
     dumped = json.dumps(sanitized, ensure_ascii=False)
 
     for secret in (
-        "B22091234",
+        "B00000154",
         "Alice Wong",
-        "陳大文",
-        "student@cityu.edu.mo",
+        "林樣例",
+        "fixture47@example.invalid",
         "S00000001",
-        "alice@cityu.edu.mo",
-        "B22099999",
+        "fixture49@example.invalid",
+        "B00000155",
         "secret@example.test",
-        "B22090001",
+        "B00000252",
     ):
         assert secret not in dumped
     assert sanitized["normal"] == {"keep": "<int>"}

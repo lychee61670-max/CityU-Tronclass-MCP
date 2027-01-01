@@ -6,10 +6,10 @@ import json
 from pathlib import Path
 
 import httpx
+from retained.clients import TronClassClient
 
 from cityu_tronclass_mcp.config import resolve_paths
 from cityu_tronclass_mcp.http_client import TronClassHttpClient
-from cityu_tronclass_mcp.tronclass import TronClassClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 HOME_HTML = "<html><body><script>globalData = { user: { id: 85584 } };</script></body></html>"
@@ -42,7 +42,7 @@ def test_learning_analytics_sanitizes_and_exposes_metrics(isolated_env: Path) ->
                         "rollcall": {"on_call": 26, "absent": 4},
                         "complete_homework_count": 2,
                         "should_submitted_homework_count": 2,
-                        "student_id": "F24090125182",
+                        "student_id": "F00000000066",
                         "email": "private@example.test",
                     },
                     "study_completeness": 23.5,
@@ -74,7 +74,7 @@ def test_learning_analytics_sanitizes_and_exposes_metrics(isolated_env: Path) ->
     assert res["video_visits"][0]["video_id"] == 9
     dumped = json.dumps(res, ensure_ascii=False)
     assert "85584" not in dumped
-    assert "F24090125182" not in dumped
+    assert "F00000000066" not in dumped
     assert "private@example.test" not in dumped
     assert "student_id" not in res["student_metrics"]
     assert "user_id" not in res["video_visits"][0]

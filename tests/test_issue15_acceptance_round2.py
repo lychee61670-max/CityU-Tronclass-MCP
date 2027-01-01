@@ -25,8 +25,8 @@ from cityu_tronclass_mcp.vault import (
 def test_round2_v02_mixed_tag_vertical_table_redacts_pii() -> None:
     rows = [
         [("備註", True), ("", True)],
-        [("姓名", True), ("陳大文", False)],
-        [("電郵", True), ("chan@cityu.edu.mo", False)],
+        [("姓名", True), ("林樣例", False)],
+        [("電郵", True), ("fixture05@example.invalid", False)],
     ]
     expected = [["備註", ""], ["姓名", "<redacted>"], ["電郵", "<redacted>"]]
     assert sanitize_table_cell_rows(rows) == expected
@@ -35,13 +35,13 @@ def test_round2_v02_mixed_tag_vertical_table_redacts_pii() -> None:
         """
         <div id="content-body"><table>
           <tr><th>備註</th><th></th></tr>
-          <tr><th>姓名</th><td>陳大文</td></tr>
-          <tr><th>電郵</th><td>chan@cityu.edu.mo</td></tr>
+          <tr><th>姓名</th><td>林樣例</td></tr>
+          <tr><th>電郵</th><td>fixture05@example.invalid</td></tr>
         </table></div>
         """
     )
-    assert "陳大文" not in str(plan)
-    assert "chan@cityu.edu.mo" not in str(plan)
+    assert "林樣例" not in str(plan)
+    assert "fixture05@example.invalid" not in str(plan)
 
 
 def test_round2_v14_save_and_cli_import_preserve_domain_cookie_scope(

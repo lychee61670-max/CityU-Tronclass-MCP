@@ -75,11 +75,11 @@ def test_sanitize_structure_does_not_raise_on_placeholder_url() -> None:
 
 def test_extract_sanitized_nav_paths_does_not_raise_on_placeholder_url() -> None:
     paths = _extract_sanitized_nav_paths(
-        '<a href="https://[your-host]:8080/api/users/F2024001234">x</a>'
+        '<a href="https://[your-host]:8080/api/users/F0000000156">x</a>'
     )
 
     assert paths
-    assert all("F2024001234" not in path for path in paths)
+    assert all("F0000000156" not in path for path in paths)
 
 
 def test_probe_json_endpoint_keeps_schema_when_payload_contains_placeholder_url() -> None:

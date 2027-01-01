@@ -17,6 +17,8 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 from cryptography.fernet import Fernet
+from retained.clients import UrpServicesClient
+from retained.fixtures import AdapterFixture
 
 import cityu_tronclass_mcp
 from cityu_tronclass_mcp import (
@@ -36,7 +38,6 @@ from cityu_tronclass_mcp.http_client import (
     persist_cookie_jar_updates,
 )
 from cityu_tronclass_mcp.tronclass import TronClassClient
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import (
     SessionRecord,
     SessionVault,
@@ -208,18 +209,17 @@ def test_p0_3_fingerprints_use_stable_lineage_not_rolling_cookies(isolated_env: 
             StoredCookie(name="ASP.NET_SessionId", value="urp-1", domain=config.URP_HOST),
             StoredCookie(name="session", value="tc-1", domain=config.TRONCLASS_HOST),
         ],
-        account_hint="B22****01",
+        account_hint="B00****52",
         login_lineage_id="lineage-A",
     )
-    srv = server_mod.build_server(
-        paths=config.resolve_paths(),
+    srv = AdapterFixture(
         vault=vault,
         urp_services=FakeRooms(),  # type: ignore[arg-type]
     )
 
     # An unrelated read-only tool rotating TronClass cookies does not burn a booking token.
     room_prev = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "preview_seminar_room_booking",
             {
                 "campus": "taipa",
@@ -243,7 +243,7 @@ def test_p0_3_fingerprints_use_stable_lineage_not_rolling_cookies(isolated_env: 
         )
     )
     booked = asyncio.run(
-        srv.call_tool(
+        srv.invoke(
             "book_seminar_room",
             {
                 "campus": "taipa",
@@ -715,29 +715,29 @@ def test_p0_9_app_path_privacy_nested_names_html_and_video_visits(isolated_env: 
             "url": (
                 "https://tcidentity.cityu.edu.mo/auth/realms/cityu/protocol/cas/login?"
                 "service=https%3A%2F%2Furp.cityu.edu.mo%2FClassSelectWeb%2FClassList%2F"
-                "StudentClassList%2FB22091234"
+                "StudentClassList%2FB00000154"
             ),
         }
     )
-    assert "B22091234" not in app["target_path"]
+    assert "B00000154" not in app["target_path"]
     assert "{uid}" in app["target_path"]
     encoded_app = TronClassClient._sanitize_app_entry(
-        {"url": "https://tronclass.cityu.edu.mo/StudentClassList%2FB22091234"}
+        {"url": "https://tronclass.cityu.edu.mo/StudentClassList%2FB00000154"}
     )
-    assert "B22091234" not in encoded_app["target_path"]
-    assert "B22091234" not in privacy.sanitize_path_identifiers(
-        "/ClassSelectWeb/ClassList/StudentClassList%252FB22091234"
+    assert "B00000154" not in encoded_app["target_path"]
+    assert "B00000154" not in privacy.sanitize_path_identifiers(
+        "/ClassSelectWeb/ClassList/StudentClassList%252FB00000154"
     )
 
     scrubbed = privacy.scrub_sensitive_fields(
         {
             "login_name": "student_login",
-            "chinese_name": "陳大文",
+            "chinese_name": "林樣例",
             "first_name": "Tai",
             "last_name": "Man",
             "avatar_big_url": "https://example.test/avatar.jpg",
             "phone_no": "12345678",
-            "tel": "87654321",
+            "tel": "00000091",
             "email1": "student@example.test",
             "email_1": "student2@example.test",
             "user": {
@@ -751,12 +751,12 @@ def test_p0_9_app_path_privacy_nested_names_html_and_video_visits(isolated_env: 
     dumped = json.dumps(scrubbed, ensure_ascii=False)
     for secret in (
         "student_login",
-        "陳大文",
+        "林樣例",
         "Tai",
         "Man",
         "avatar.jpg",
         "12345678",
-        "87654321",
+        "00000091",
         "student@example.test",
         "student2@example.test",
         "Nested Name",

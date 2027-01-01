@@ -9,11 +9,16 @@ on:
 permissions:
   contents: read
 
+env:
+  CITYU_CI_OFFLINE: "1"
+
 jobs:
   lockfile-and-version:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
@@ -57,6 +62,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
@@ -75,6 +82,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
@@ -105,22 +114,31 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-dist
           path: dist/
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          files: |
-            dist/*.whl
-            dist/*.tar.gz
-            dist/SHA256SUMS.txt
-          generate_release_notes: true
+      - name: Verify release artifacts and tag
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - name: Create a new GitHub Release without replacing existing assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=".github/releases/$GITHUB_REF_NAME.md"
+          args=(--generate-notes)
+          if [[ -f "$notes" ]]; then args=(--notes-file "$notes"); fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            "${args[@]}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt
 
   publish-pypi:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
+    # v0.9.9 is approved for GitHub distribution only.
+    if: startsWith(github.ref, 'refs/tags/v') && github.ref != 'refs/tags/v0.9.9' && vars.ENABLE_PYPI_PUBLISH == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi

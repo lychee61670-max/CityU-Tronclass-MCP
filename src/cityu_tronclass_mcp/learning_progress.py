@@ -11,6 +11,7 @@ from .errors import AppError
 from .learning_tasks import TaskReader, task_status
 from .materials import activity_source, activity_visible
 from .privacy import html_to_plain_text, normalize_key_name, scrub_private_text
+from .tool_policy import WITHHELD_TOOLS
 from .tronclass import TronClassClient
 
 _MATERIALS = "list_course_materials"
@@ -221,7 +222,7 @@ def with_activity_evidence(
             continue
         protected = activity_source(row)
         if protected in disabled:
-            reader.gap(protected, "disabled")
+            reader.gap(_MATERIALS if protected in WITHHELD_TOOLS else protected, "disabled")
         if not activity_visible(row, disabled):
             continue
         kind = _code(row.get("type"))

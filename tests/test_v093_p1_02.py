@@ -40,7 +40,7 @@ def test_vertical_single_sensitive_pair_row_redacted_without_masking_labels(
       <label>金融學學士</label>
       <table>
         <tr><{label_tag}>姓名</{label_tag}><{value_tag}>張三</{value_tag}></tr>
-        <tr><{label_tag}>電郵</{label_tag}><{value_tag}>student@cityu.edu.mo</{value_tag}></tr>
+        <tr><{label_tag}>電郵</{label_tag}><{value_tag}>fixture47@example.invalid</{value_tag}></tr>
         <tr><{label_tag}>專業</{label_tag}><{value_tag}>金融學</{value_tag}></tr>
       </table>
     </div>
@@ -55,7 +55,7 @@ def test_vertical_single_sensitive_pair_row_redacted_without_masking_labels(
     ]
     dumped = json.dumps(study_map, ensure_ascii=False)
     assert "張三" not in dumped
-    assert "student@cityu.edu.mo" not in dumped
+    assert "fixture47@example.invalid" not in dumped
 
 
 def test_vertical_single_row_table_and_email_value_with_email_substring() -> None:
@@ -76,7 +76,7 @@ def test_vertical_single_row_table_and_email_value_with_email_substring() -> Non
         """
     )
     assert single["tables"] == [[["姓名", "<redacted>"]]]
-    assert sanitize_table_rows([["電郵", "student@email.com", "專業", "金融學"]]) == [
+    assert sanitize_table_rows([["電郵", "fixture53@example.invalid", "專業", "金融學"]]) == [
         ["電郵", "<redacted>", "專業", "金融學"]
     ]
 
@@ -136,8 +136,8 @@ def test_horizontal_data_row_sensitive_word_does_not_flip_table() -> None:
     thesis_html = """
     <div id="content-body"><table>
       <tr><th>狀態</th><th>學生姓名</th><th>電郵</th></tr>
-      <tr><td>已完成</td><td>張三</td><td>student@cityu.edu.mo</td></tr>
-      <tr><td>電郵確認</td><td>李四</td><td>student2@cityu.edu.mo</td></tr>
+      <tr><td>已完成</td><td>張三</td><td>fixture47@example.invalid</td></tr>
+      <tr><td>電郵確認</td><td>李四</td><td>fixture50@example.invalid</td></tr>
     </table></div>
     """
     plan = parse_thesis_plan_html(thesis_html)
@@ -149,7 +149,7 @@ def test_horizontal_data_row_sensitive_word_does_not_flip_table() -> None:
         ],
     }
     dumped = json.dumps(plan, ensure_ascii=False)
-    for secret in ("張三", "李四", "student@cityu.edu.mo", "student2@cityu.edu.mo"):
+    for secret in ("張三", "李四", "fixture47@example.invalid", "fixture50@example.invalid"):
         assert secret not in dumped
 
     study_html = thesis_html.replace('id="content-body"', 'id="content"').replace(
@@ -165,15 +165,15 @@ def test_horizontal_data_row_sensitive_word_does_not_flip_table() -> None:
         ]
     ]
     study_dump = json.dumps(study_map, ensure_ascii=False)
-    for secret in ("張三", "李四", "student@cityu.edu.mo", "student2@cityu.edu.mo"):
+    for secret in ("張三", "李四", "fixture47@example.invalid", "fixture50@example.invalid"):
         assert secret not in study_dump
 
 
 def test_horizontal_all_td_data_row_sensitive_word_does_not_flip_table() -> None:
     rows = [
         ["狀態", "學生姓名", "電郵"],
-        ["已完成", "張三", "student@cityu.edu.mo"],
-        ["電郵確認", "李四", "student2@cityu.edu.mo"],
+        ["已完成", "張三", "fixture47@example.invalid"],
+        ["電郵確認", "李四", "fixture50@example.invalid"],
     ]
     assert sanitize_table_rows(rows) == [
         ["狀態", "學生姓名", "電郵"],
@@ -183,8 +183,8 @@ def test_horizontal_all_td_data_row_sensitive_word_does_not_flip_table() -> None
 
     wide_rows = [
         ["狀態", "學生姓名", "電郵", "備註"],
-        ["已完成", "張三", "student@cityu.edu.mo", "無"],
-        ["電郵確認", "李四", "student2@cityu.edu.mo", "已通知"],
+        ["已完成", "張三", "fixture47@example.invalid", "無"],
+        ["電郵確認", "李四", "fixture50@example.invalid", "已通知"],
     ]
     assert sanitize_table_rows(wide_rows) == [
         ["狀態", "學生姓名", "電郵", "備註"],
@@ -226,7 +226,7 @@ def test_horizontal_header_name_subject_credits_not_misclassified_vertical() -> 
 def test_horizontal_four_column_header_not_misclassified_vertical() -> None:
     rows = [
         ["姓名", "科目", "電郵", "狀態"],
-        ["張三", "金融", "a@b.com", "已完成"],
+        ["張三", "金融", "fixture54@example.invalid", "已完成"],
     ]
     assert sanitize_table_rows(rows) == [
         ["姓名", "科目", "電郵", "狀態"],
@@ -240,7 +240,7 @@ def test_horizontal_four_column_header_not_misclassified_vertical() -> None:
         """
         <div id="content-body"><table>
           <tr><td>姓名</td><td>科目</td><td>電郵</td><td>狀態</td></tr>
-          <tr><td>張三</td><td>金融</td><td>a@b.com</td><td>已完成</td></tr>
+          <tr><td>張三</td><td>金融</td><td>fixture54@example.invalid</td><td>已完成</td></tr>
         </table></div>
         """
     )

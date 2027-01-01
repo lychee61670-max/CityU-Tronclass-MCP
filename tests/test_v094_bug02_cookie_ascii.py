@@ -155,7 +155,7 @@ def test_import_cookie_header_rejects_non_ascii_before_network() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         requested.append(request)
-        return httpx.Response(200, json={"username": "B22091234"})
+        return httpx.Response(200, json={"username": "B00000154"})
 
     auth = KeycloakCasAuth(transport=httpx.MockTransport(handler))
     for header in (

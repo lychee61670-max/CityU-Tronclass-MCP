@@ -40,20 +40,20 @@ def test_p2_06_parse_cookie_header_rejects_controls_and_invalid_names() -> None:
 
 def test_p2_06_auth_uid_fallback_parses_nested_and_me_endpoints() -> None:
     assert (
-        _extract_account_identifier({"data": {"user": {"user_no": "B22091234"}}})
-        == "B22091234"
+        _extract_account_identifier({"data": {"user": {"user_no": "B00000154"}}})
+        == "B00000154"
     )
-    assert _extract_account_identifier({"username": "B22091234"}) == "B22091234"
+    assert _extract_account_identifier({"username": "B00000154"}) == "B00000154"
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/user":
             return httpx.Response(404)
         if request.url.path == "/api/users/me":
-            return httpx.Response(200, json={"data": {"user": {"code": "B22091234"}}})
+            return httpx.Response(200, json={"data": {"user": {"code": "B00000154"}}})
         return httpx.Response(404)
 
     auth = KeycloakCasAuth(transport=httpx.MockTransport(handler))
     record = auth.import_cookie_header("session=tc-cookie")
-    assert record.account_key == account_key_from_identifier("B22091234")
-    assert record.account_hint == "B22****34"
+    assert record.account_key == account_key_from_identifier("B00000154")
+    assert record.account_hint == "B00****54"
     assert json.loads(record.model_dump_json())["auth_method"] == "cookie_import"

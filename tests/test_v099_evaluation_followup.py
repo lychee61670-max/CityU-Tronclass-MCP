@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from typing import Any
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 from test_issue16_urp_parsing import _KeywordTc, _seed_vault
 
 from cityu_tronclass_mcp import config
+from cityu_tronclass_mcp.changes import ChangeStore
 from cityu_tronclass_mcp.errors import AppError
-from cityu_tronclass_mcp.server import build_server
 from cityu_tronclass_mcp.urp_academic import parse_survey_plans
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 
 _SETTING = "/survey-management-api/api/system-setting"
 _SEMESTER = "/survey-management-api/api/seme/type/me"
@@ -175,13 +174,7 @@ def test_optional_failure_preserves_current_pending(expired, issue):
 
 def test_zero_visible_rows_are_not_a_submission_receipt():
     calls: list[str] = []
-    app = build_server(urp_services=_client(calls, me={"id": 93}))
-
-    async def run():
-        raw = await app.call_tool("get_teaching_evaluations", {})
-        return json.loads(raw.content[0].text)
-
-    result = asyncio.run(run())
+    result = _client(calls, me={"id": 93}).get_teaching_evaluations()
     assert calls[-3:] == [_WRITEABLE, _SETTING, _EXPIRED]
     assert result["pending_count"] == result["expired_count"] == 0
     assert result["expired_without_completion_evidence"] == []
@@ -278,13 +271,13 @@ def test_student_view_does_not_return_labels_with_personal_identifiers():
         pending=[
             {
                 "id": "P",
-                "name": "測試問卷 學號：F24000000000",
-                "targets": {"name": "學生姓名：測試用戶", "targetId": "F24000000000"},
+                "name": "測試問卷 學號：F00000000157",
+                "targets": {"name": "學生姓名：測試用戶", "targetId": "F00000000157"},
             }
         ],
     ).get_teaching_evaluations()
     text = json.dumps(value, ensure_ascii=False)
-    assert "F24000000000" not in text and "測試用戶" not in text
+    assert "F00000000157" not in text and "測試用戶" not in text
     assert "校方頁面未提供啟用標記" in value["message"]
 
 
@@ -333,16 +326,22 @@ def test_a_complete_empty_student_list_stays_empty(payload):
     assert parse_survey_plans(payload, student_list=True) == []
 
 
-def test_get_changes_retains_last_visible_count_when_pagination_or_rows_are_incomplete():
+def test_archived_change_projection_retains_last_count_if_pages_or_rows_are_incomplete(monkeypatch):
+    from cityu_tronclass_mcp.changes import _SOURCES
+
+    assert "evaluations" not in _SOURCES
+    monkeypatch.setitem(_SOURCES, "evaluations", ("fixture_only", config.URP_HOST))
     payload = {"items": [{"id": "P"}]}
     svc = _client([], settings={}, pending=payload)
-    app = build_server(vault=svc.vault, urp_services=svc)
+    store = ChangeStore(svc.vault)
 
-    async def call():
-        response = await app.call_tool("get_changes", {"source": "evaluations", "action": "check"})
-        return json.loads(response.content[0].text)
+    def call():
+        try:
+            return store.observe("evaluations", scope={}, fetch=svc.get_teaching_evaluations)
+        except AppError as exc:
+            return exc.to_result()
 
-    first = asyncio.run(call())
+    first = call()
     assert first.get("state") == "baseline_created", first
     assert first["observed_count"] == 1
     before = svc.vault.changes_file.read_bytes()
@@ -354,12 +353,12 @@ def test_get_changes_retains_last_visible_count_when_pagination_or_rows_are_inco
     ):
         payload.clear()
         payload.update(invalid)
-        failed = asyncio.run(call())
+        failed = call()
         assert failed.get("error", {}).get("code") == "urp_parse_error"
         assert svc.vault.changes_file.read_bytes() == before
     payload.clear()
     payload.update({"items": [], "page": 1, "pages": 1, "total": 0})
-    final = asyncio.run(call())
+    final = call()
     assert final["observed_count"] == 0
     assert final["changes"][0]["old"]["pending_count"] == 1
 

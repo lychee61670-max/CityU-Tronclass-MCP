@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 from bs4 import BeautifulSoup
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp import calendar_public, config
 from cityu_tronclass_mcp.attendance import build_course_attendance
@@ -30,7 +31,6 @@ from cityu_tronclass_mcp.urp_rooms import (
     extract_booking_html_error_message,
     parse_single_day_room_timetable,
 )
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.urp_timetable import (
     TimetableSession,
     UrpTimetableClient,
@@ -133,7 +133,7 @@ def test_p1_19_redaction_thesis_study_map_and_workflow_links() -> None:
     payload = json.dumps(
         {
             "Message": (
-                "申請人 f24test 與 S00000001 衝突；另一位同學 B22091234 "
+                "申請人 f24test 與 S00000001 衝突；另一位同學 B00000154 "
                 "已被預約（測試同學-Li Si）"
             )
         },
@@ -144,7 +144,7 @@ def test_p1_19_redaction_thesis_study_map_and_workflow_links() -> None:
         redact_values=("F24TEST", "Test Student - 測試同學"),
     )
     assert message
-    for secret in ("f24test", "F24TEST", "S00000001", "B22091234", "測試同學", "Test Student"):
+    for secret in ("f24test", "F24TEST", "S00000001", "B00000154", "測試同學", "Test Student"):
         assert secret not in message
     assert "<redacted>" in message
 
@@ -169,13 +169,13 @@ def test_p1_19_redaction_thesis_study_map_and_workflow_links() -> None:
         """
         <div id="content-body"><table>
           <tr><td>姓名</td><td>測試同學</td></tr>
-          <tr><td>學號</td><td>F24000000001</td></tr>
+          <tr><td>學號</td><td>F00000000158</td></tr>
         </table></div>
         """
     )
     vertical_dump = json.dumps(vertical, ensure_ascii=False)
     assert "測試同學" not in vertical_dump
-    assert "F24000000001" not in vertical_dump
+    assert "F00000000158" not in vertical_dump
 
     study_map = parse_study_map_html(
         """
@@ -183,13 +183,13 @@ def test_p1_19_redaction_thesis_study_map_and_workflow_links() -> None:
           <label>金融學學士</label>
           <table>
             <tr><th>學號</th><th>學生姓名</th><th>科目</th><th>學分</th></tr>
-            <tr><td>B22091234</td><td>測試同學</td><td>計量金融</td><td>3</td></tr>
+            <tr><td>B00000154</td><td>測試同學</td><td>計量金融</td><td>3</td></tr>
           </table>
         </div>
         """
     )
     study_dump = json.dumps(study_map, ensure_ascii=False)
-    assert "B22091234" not in study_dump
+    assert "B00000154" not in study_dump
     assert "測試同學" not in study_dump
     assert "計量金融" in study_dump
 
@@ -198,13 +198,13 @@ def test_p1_19_redaction_thesis_study_map_and_workflow_links() -> None:
       {"id":"link1","name":"入口","type":"link",
        "link":"https://urp.cityu.edu.mo/Edurp.web/AttendeeStudent?other=SECRET_SSO_TOK#frag"},
       {"id":"link2","name":"選科","type":"link",
-       "link":"https://urp.cityu.edu.mo/ClassSelectWeb/ClassList/StudentClassList/B22091234?x=1"}
+       "link":"https://urp.cityu.edu.mo/ClassSelectWeb/ClassList/StudentClassList/B00000154?x=1"}
     ]}' />
     """
     fields = parse_workflow_template_fields(form_html)
     links = {field["field_id"]: field.get("link", "") for field in fields}
     assert links["link1"] == "https://urp.cityu.edu.mo/Edurp.web/AttendeeStudent"
-    assert "B22091234" not in links["link2"]
+    assert "B00000154" not in links["link2"]
     assert "{uid}" in links["link2"]
     assert "SECRET" not in json.dumps(fields, ensure_ascii=False)
 
@@ -278,7 +278,7 @@ def test_p1_20_js_redirect_login_detection_room_timetable_and_alert_script() -> 
                 httpx.Response(
                     200,
                     text=(
-                        "<html><body><form>"
+                        '<html><body><form method="post" action="./RoomListForForm.aspx?id=DiscussionRoom">'
                         '<input type="hidden" name="__VIEWSTATE" value="v" />'
                         "</form></body></html>"
                     ),

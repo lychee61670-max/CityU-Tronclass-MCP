@@ -6,11 +6,11 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp.config import URP_HOST
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.urp_academic import parse_graduation_documents, parse_graduation_status
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import SessionRecord, StoredCookie
 
 DOCUMENT = {"Para_PhsiName": "A", "Para_DispName": "畢業文件", "Para_DispNameInEnglish": "Example"}

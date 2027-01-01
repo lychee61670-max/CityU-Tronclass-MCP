@@ -96,8 +96,13 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         "export_todos_to_ics",
         "export_timetable_to_ics",
     }
-    assert expected == set(by_name.keys())
-    assert len(by_name) == 67
+    withdrawn = {
+        "get_discussion_topic", "get_graduation_document_download_link",
+        "book_seminar_room", "get_teaching_evaluations", "search_thesis_base",
+    }
+    assert len(expected) == 67
+    assert expected - withdrawn == set(by_name.keys())
+    assert len(by_name) == 62
 
     for export_tool in ("export_my_timetable_to_ics", "export_todos_to_ics", "export_timetable_to_ics"):
         ann = by_name[export_tool].annotations
@@ -105,7 +110,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         assert ann.destructive_hint is True
         assert ann.read_only_hint is False
 
-    for destructive_tool in ("book_seminar_room", "get_changes"):
+    for destructive_tool in ("get_changes",):
         ann = by_name[destructive_tool].annotations
         assert ann is not None
         assert ann.read_only_hint is False
@@ -140,7 +145,7 @@ def test_build_server_lists_expected_tools_and_annotations(isolated_env: Path) -
         | set(cap_data.get("public_tools", []))
         | set(cap_data.get("authenticated_tools", []))
     )
-    assert enumerated == expected
+    assert enumerated == expected - withdrawn
 
 
 def test_connect_client_preserves_existing_servers_and_codex_toml(tmp_path: Path) -> None:

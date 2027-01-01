@@ -69,21 +69,21 @@ def test_keycloak_cas_login_flow() -> None:
         if url.startswith("https://tronclass.cityu.edu.mo/user/index"):
             return httpx.Response(200, text="<html>ok</html>")
         if url.startswith("https://tronclass.cityu.edu.mo/api/user"):
-            return httpx.Response(200, json={"id": 42, "user_no": "B22091234", "name": "Test Student"})
+            return httpx.Response(200, json={"id": 42, "user_no": "B00000154", "name": "Test Student"})
         return httpx.Response(404)
 
     transport = httpx.MockTransport(handler)
     auth = KeycloakCasAuth(transport=transport)
 
     with pytest.raises(AppError) as bad_exc:
-        auth.login_with_password("B22091234", "wrongpass")
+        auth.login_with_password("B00000154", "wrongpass")
     seen_passwords_in_errors.append(bad_exc.value.message)
     assert bad_exc.value.code == "auth_failed"
     assert "wrongpass" not in bad_exc.value.message
 
-    record = auth.login_with_password("B22091234", "correct-secret")
+    record = auth.login_with_password("B00000154", "correct-secret")
     assert record.auth_method == "keycloak_cas"
-    assert record.account_hint == "B22****34"
+    assert record.account_hint == "B00****54"
     assert any(c.name == "session" and c.value == "tc-sess-999" for c in record.cookies)
 
 
@@ -101,10 +101,10 @@ def test_keycloak_cas_login_with_password_enforces_builtin_lockout() -> None:
     auth._login_with_password_once = fail  # type: ignore[method-assign]
     for _ in range(2):
         with pytest.raises(AppError) as failure:
-            auth.login_with_password("B22091234", "wrong")
+            auth.login_with_password("B00000154", "wrong")
         assert failure.value.code == "auth_failed"
     with pytest.raises(AppError) as blocked:
-        auth.login_with_password("B22091234", "correct")
+        auth.login_with_password("B00000154", "correct")
     assert blocked.value.code == "too_many_attempts"
     assert attempts == 2
     assert auth.login_retry_after_seconds() == 60
@@ -115,7 +115,7 @@ def test_keycloak_cas_login_with_password_enforces_builtin_lockout() -> None:
         auth_method="keycloak_cas",
     )
     auth._login_with_password_once = lambda username, password: expected  # type: ignore[method-assign]
-    assert auth.login_with_password("B22091234", "correct") is expected
+    assert auth.login_with_password("B00000154", "correct") is expected
     assert auth.login_retry_after_seconds() == 0
 
 

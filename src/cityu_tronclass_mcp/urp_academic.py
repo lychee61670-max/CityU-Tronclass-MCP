@@ -660,7 +660,7 @@ def _is_vertical_table(rows: list[list[TableCell]]) -> bool:
     if first_texts and all(_looks_like_table_header_label(text) for text in first_texts):
         # Exception: every row is a key/value pair and later rows are clearly
         # sensitive pairs keyed by field labels, e.g. ['修別', '必修'] followed
-        # by ['姓名', '陳大文'] and ['電郵', '...'].
+        # by ['姓名', '林樣例'] and ['電郵', '...'].
         return _looks_like_vertical_pair_table(effective_rows)
     # A single header-only row with a majority of recognized column labels (and
     # one unknown label) is still a horizontal header. Genuine single-row

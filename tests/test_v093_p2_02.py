@@ -8,10 +8,11 @@ from typing import Any
 import httpx
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
+from retained.clients import TronClassClient
+from retained.fixtures import AdapterFixture
 
 from cityu_tronclass_mcp import config, library_public, registry_public
 from cityu_tronclass_mcp import server as server_mod
-from cityu_tronclass_mcp.tronclass import TronClassClient
 from cityu_tronclass_mcp.vault import SessionVault
 
 
@@ -144,8 +145,13 @@ def test_p2_02_mcp_tool_schema_limits_match_backend_caps(
         assert prop["minimum"] == 1
         assert prop["description"]
 
+    offline = AdapterFixture(tronclass=fake_tronclass)
     for (tool_name, property_name), maximum in aligned_limits.items():
-        prop = tools[tool_name].input_schema["properties"][property_name]
+        if tool_name in {"get_discussion_topic", "search_thesis_base"}:
+            assert tool_name not in tools
+            prop = offline.adapters[tool_name].parameters["properties"][property_name]
+        else:
+            prop = tools[tool_name].input_schema["properties"][property_name]
         assert prop["maximum"] == maximum
 
     max_calls = [

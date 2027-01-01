@@ -17,15 +17,15 @@ from cityu_tronclass_mcp.urp_records import parse_study_map_html
 @pytest.mark.parametrize(
     ("headers", "data", "expected_data"),
     [
-        (["姓名", ""], ["陳大文", "已提交"], ["<redacted>", "已提交"]),
+        (["姓名", ""], ["林樣例", "已提交"], ["<redacted>", "已提交"]),
         (
             ["姓名", "", "電郵", ""],
-            ["陳大文", "查看", "chan@cityu.edu.mo", "編輯"],
+            ["林樣例", "查看", "fixture05@example.invalid", "編輯"],
             ["<redacted>", "查看", "<redacted>", "編輯"],
         ),
         (
             ["姓名", "電郵", "", "狀態"],
-            ["陳大文", "chan@cityu.edu.mo", "查看", "已完成"],
+            ["林樣例", "fixture05@example.invalid", "查看", "已完成"],
             ["<redacted>", "<redacted>", "查看", "已完成"],
         ),
     ],
@@ -51,12 +51,12 @@ def test_horizontal_empty_th_operation_columns_redact_in_th_aware_apis(
     [
         (
             "<th>姓名</th><th></th>",
-            "<td>陳大文</td><td>已提交</td>",
+            "<td>林樣例</td><td>已提交</td>",
             [["姓名", ""], ["<redacted>", "已提交"]],
         ),
         (
             "<th>姓名</th><th></th><th>電郵</th><th></th>",
-            "<td>陳大文</td><td>查看</td><td>chan@cityu.edu.mo</td><td>編輯</td>",
+            "<td>林樣例</td><td>查看</td><td>fixture05@example.invalid</td><td>編輯</td>",
             [
                 ["姓名", "", "電郵", ""],
                 ["<redacted>", "查看", "<redacted>", "編輯"],
@@ -80,8 +80,8 @@ def test_issue15_v02_parsers_column_redact_horizontal_table(
     assert study_map["tables"] == [expected]
 
     dumped = json.dumps(plan, ensure_ascii=False) + json.dumps(study_map, ensure_ascii=False)
-    assert "陳大文" not in dumped
-    assert "chan@cityu.edu.mo" not in dumped
+    assert "林樣例" not in dumped
+    assert "fixture05@example.invalid" not in dumped
 
 
 def test_banner_horizontal_table_with_empty_th_operation_columns_redacts() -> None:
@@ -89,9 +89,9 @@ def test_banner_horizontal_table_with_empty_th_operation_columns_redacts() -> No
         [("個人論文計劃", True)],
         [("姓名", True), ("", True), ("電郵", True), ("", True)],
         [
-            ("陳大文", False),
+            ("林樣例", False),
             ("查看", False),
-            ("chan@cityu.edu.mo", False),
+            ("fixture05@example.invalid", False),
             ("編輯", False),
         ],
     ]
@@ -119,8 +119,8 @@ def test_vertical_empty_value_pair_rows_still_redact(
     value_is_th = value_tag == "th"
     rows = [
         [("備註", label_is_th), ("", value_is_th)],
-        [("姓名", label_is_th), ("陳大文", value_is_th)],
-        [("電郵", label_is_th), ("chan@cityu.edu.mo", value_is_th)],
+        [("姓名", label_is_th), ("林樣例", value_is_th)],
+        [("電郵", label_is_th), ("fixture05@example.invalid", value_is_th)],
     ]
     expected = [["備註", ""], ["姓名", "<redacted>"], ["電郵", "<redacted>"]]
 
@@ -133,8 +133,8 @@ def test_vertical_empty_value_pair_rows_still_redact(
 def test_vertical_keyword_first_row_all_th_table_still_redacts() -> None:
     rows = [
         [("修別", True), ("必修", True)],
-        [("姓名", True), ("陳大文", True)],
-        [("電郵", True), ("chan@cityu.edu.mo", True)],
+        [("姓名", True), ("林樣例", True)],
+        [("電郵", True), ("fixture05@example.invalid", True)],
     ]
     expected = [["修別", "必修"], ["姓名", "<redacted>"], ["電郵", "<redacted>"]]
 
@@ -147,8 +147,8 @@ def test_vertical_keyword_first_row_all_th_table_still_redacts() -> None:
 def test_vertical_all_th_table_still_redacts_in_parsers() -> None:
     table_html = """
     <table>
-      <tr><th>姓名</th><th>陳大文</th></tr>
-      <tr><th>電郵</th><th>chan@cityu.edu.mo</th></tr>
+      <tr><th>姓名</th><th>林樣例</th></tr>
+      <tr><th>電郵</th><th>fixture05@example.invalid</th></tr>
     </table>
     """
     expected = [["姓名", "<redacted>"], ["電郵", "<redacted>"]]
@@ -162,8 +162,8 @@ def test_vertical_all_th_table_still_redacts_in_parsers() -> None:
     assert study_map["tables"] == [expected]
 
     dumped = json.dumps(plan, ensure_ascii=False) + json.dumps(study_map, ensure_ascii=False)
-    assert "陳大文" not in dumped
-    assert "chan@cityu.edu.mo" not in dumped
+    assert "林樣例" not in dumped
+    assert "fixture05@example.invalid" not in dumped
 
 
 @pytest.mark.parametrize("header_tag", ["th", "td"])
@@ -175,8 +175,8 @@ def test_horizontal_later_sensitive_word_does_not_flip_orientation(header_tag: s
         <{header_tag}>學生姓名</{header_tag}>
         <{header_tag}>電郵</{header_tag}>
       </tr>
-      <tr><td>已完成</td><td>張三</td><td>student@cityu.edu.mo</td></tr>
-      <tr><td>電郵確認</td><td>李四</td><td>student2@cityu.edu.mo</td></tr>
+      <tr><td>已完成</td><td>張三</td><td>fixture47@example.invalid</td></tr>
+      <tr><td>電郵確認</td><td>李四</td><td>fixture50@example.invalid</td></tr>
     </table>
     """
     plan = parse_thesis_plan_html(f'<div id="content-body">{table_html}</div>')

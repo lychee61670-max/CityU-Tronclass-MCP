@@ -10,12 +10,12 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp.config import TRONCLASS_HOST, URP_HOST, resolve_paths
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.thesis_search import require_keyword_panel
 from cityu_tronclass_mcp.urp_academic import parse_thesis_search_result_html
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 _BASE = "/thesisManagement/ThesBase"

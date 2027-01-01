@@ -230,13 +230,13 @@ def test_net03_status_text_indicates_error(value: str, expected: bool) -> None:
 @pytest.mark.parametrize(
     ("payload", "expected"),
     [
-        ({"code": "-1", "username": "B22000011"}, True),
-        ({"code": "+200", "username": "B22000011"}, False),
-        ({"code": "200 OK", "username": "B22000011"}, False),
-        ({"code": "no errors", "username": "B22000011"}, False),
-        ({"code": "0", "username": "B22000011"}, False),
-        ({"code": "200", "username": "B22000011"}, False),
-        ({"code": "600", "username": "B22000011"}, True),
+        ({"code": "-1", "username": "B00000153"}, True),
+        ({"code": "+200", "username": "B00000153"}, False),
+        ({"code": "200 OK", "username": "B00000153"}, False),
+        ({"code": "no errors", "username": "B00000153"}, False),
+        ({"code": "0", "username": "B00000153"}, False),
+        ({"code": "200", "username": "B00000153"}, False),
+        ({"code": "600", "username": "B00000153"}, True),
         ({"status": "-1"}, True),
         ({"status": "+200"}, False),
         ({"status": "200 OK"}, False),
@@ -253,7 +253,7 @@ def test_net03_status_text_indicates_error(value: str, expected: bool) -> None:
         ({"error": "NO ERRORS"}, False),
         ({"error": "no error, unauthorized"}, True),
         ({"errors": "no errors occurred"}, False),
-        ({"user": {"code": "20220001", "username": "B22000011"}}, False),
+        ({"user": {"code": "20220001", "username": "B00000153"}}, False),
     ],
 )
 def test_net03_payload_error_detection(payload: dict[str, Any], expected: bool) -> None:
@@ -288,7 +288,7 @@ def test_xm01_auth_non_ascii_digits_never_raise_value_error() -> None:
         assert isinstance(auth._status_text_indicates_error(value), bool)
         assert isinstance(auth._payload_indicates_error({"code": value}), bool)
         assert isinstance(auth._payload_indicates_error({"status": value}), bool)
-    assert auth._payload_indicates_error({"code": "²", "username": "B22000011"}) is False
+    assert auth._payload_indicates_error({"code": "²", "username": "B00000153"}) is False
 
 
 # ---------------------------------------------------------------------------

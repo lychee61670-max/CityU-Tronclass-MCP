@@ -204,7 +204,10 @@ def test_restricted_sources_are_not_called_or_exported_by_alias():
     tc.get_assignment_detail.assert_not_called()
     assert result["count"] == 0 and not result["coverage"]["complete"]
     assert "hidden_" not in json.dumps(result)
-    assert {g["source"] for g in result["coverage"]["gaps"]} == restricted
+    assert {g["source"] for g in result["coverage"]["gaps"]} == {
+        "list_course_exams", "list_course_assignments", "list_todos"
+    }
+    assert "get_teaching_evaluations" not in json.dumps(result)
     tc.reset_mock()
     with pytest.raises(AppError) as err:
         query(tc, mode="todos", disabled=frozenset({"list_todos"}))

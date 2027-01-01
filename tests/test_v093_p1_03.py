@@ -47,7 +47,7 @@ def _seed_vault() -> SessionVault:
 def test_scrub_sensitive_fields_redacts_personal_container_scalars_and_scalar_lists() -> None:
     payload = {
         "created_by": 85584,
-        "students": ["陳大文", "B22091234", 85584, 2.5, True, False, None, "", "   "],
+        "students": ["林樣例", "B00000154", 85584, 2.5, True, False, None, "", "   "],
         "recipients": ("Bob", 123456),
         "uploaders": {"uploader": {"name": "Private Uploader", "id": 42}},
     }
@@ -69,14 +69,14 @@ def test_scrub_sensitive_fields_redacts_personal_container_scalars_and_scalar_li
     assert scrubbed["uploaders"]["uploader"]["id"] == "<redacted>"
 
     dumped = json.dumps(scrubbed, ensure_ascii=False)
-    for secret in ("85584", "陳大文", "B22091234", "Bob", "123456", "42"):
+    for secret in ("85584", "林樣例", "B00000154", "Bob", "123456", "42"):
         assert secret not in dumped, secret
 
     # Sensitive keys keep redacting scalar values and scalar lists.
     sensitive = privacy.scrub_sensitive_fields(
         {
             "user_id": 85584,
-            "student_no": ["B22091234", 85584],
+            "student_no": ["B00000154", 85584],
             "email": ["private@example.test"],
         }
     )
@@ -113,8 +113,8 @@ def test_scrub_sensitive_fields_redacts_personal_container_scalars_and_scalar_li
             "students": [
                 {
                     "id": 85584,
-                    "code": "B22091234",
-                    "name": "陳大文",
+                    "code": "B00000154",
+                    "name": "林樣例",
                     "department": {"name": "CS"},
                 },
                 ["Nested Student", 85584],
@@ -145,7 +145,7 @@ def test_scrub_sensitive_fields_exempt_author_coexists_with_scalar_redaction() -
     scrubbed = privacy.scrub_sensitive_fields(
         {
             "author": "Thomas H. Cormen",
-            "students": ["陳大文", 85584],
+            "students": ["林樣例", 85584],
             "loan": {
                 "author": "Nested Book Author",
                 "students": ["李四", 42],
@@ -181,8 +181,8 @@ def test_scrub_sensitive_fields_is_idempotent_and_does_not_mutate_input() -> Non
     payload: dict[str, Any] = {
         "created_by": 85584,
         "students": [
-            "陳大文",
-            "B22091234",
+            "林樣例",
+            "B00000154",
             85584,
             {"name": "李四", "id": 42, "department": {"name": "CS"}},
             True,
@@ -202,7 +202,7 @@ def test_scrub_sensitive_fields_is_idempotent_and_does_not_mutate_input() -> Non
     assert payload == snapshot
     assert first == second == third
     dumped = json.dumps(first, ensure_ascii=False)
-    for secret in ("85584", "陳大文", "B22091234", "李四", "42", "Bob", "77"):
+    for secret in ("85584", "林樣例", "B00000154", "李四", "42", "Bob", "77"):
         assert secret not in dumped, secret
     assert first["author"] == "Book Author"
     assert first["course"]["name"] == "演算法"
@@ -211,26 +211,26 @@ def test_scrub_sensitive_fields_is_idempotent_and_does_not_mutate_input() -> Non
 
 def test_student_uid_token_boundaries_handle_underscores_without_overmatching() -> None:
     assert (
-        privacy.sanitize_path_identifiers("/PaymentUpload/B24090107630_info") == "/PaymentUpload/{uid}_info"
+        privacy.sanitize_path_identifiers("/PaymentUpload/B00000000071_info") == "/PaymentUpload/{uid}_info"
     )
     assert (
-        privacy.sanitize_path_identifiers("/PaymentUpload/B24090107630_receipt.pdf")
+        privacy.sanitize_path_identifiers("/PaymentUpload/B00000000071_receipt.pdf")
         == "/PaymentUpload/{uid}_receipt.pdf"
     )
-    assert privacy.sanitize_path_identifiers("/PaymentUpload/_B24090107630_") == "/PaymentUpload/_{uid}_"
+    assert privacy.sanitize_path_identifiers("/PaymentUpload/_B00000000071_") == "/PaymentUpload/_{uid}_"
     assert privacy.sanitize_path_identifiers("/api/courses/51860") == "/api/courses/51860"
 
-    assert sanitize_student_text("B24090107630_receipt.pdf") == "<redacted>_receipt.pdf"
-    assert sanitize_student_text("_B24090107630_receipt.pdf") == "_<redacted>_receipt.pdf"
-    assert sanitize_student_text("B24090107630-info.pdf") == "<redacted>-info.pdf"
+    assert sanitize_student_text("B00000000071_receipt.pdf") == "<redacted>_receipt.pdf"
+    assert sanitize_student_text("_B00000000071_receipt.pdf") == "_<redacted>_receipt.pdf"
+    assert sanitize_student_text("B00000000071-info.pdf") == "<redacted>-info.pdf"
     assert sanitize_student_text("855840_receipt.pdf") == "<redacted>_receipt.pdf"
 
     for clean in ("ABCD123456", "x1234567y", "CS2026", "COMP2026", "receipt.pdf", "演算法"):
         assert sanitize_student_text(clean) == clean
 
-    sanitized_text = sanitize_student_text("B24090107630_receipt.pdf")
+    sanitized_text = sanitize_student_text("B00000000071_receipt.pdf")
     assert sanitize_student_text(sanitized_text) == sanitized_text
-    sanitized_path = privacy.sanitize_path_identifiers("/PaymentUpload/B24090107630_info")
+    sanitized_path = privacy.sanitize_path_identifiers("/PaymentUpload/B00000000071_info")
     assert privacy.sanitize_path_identifiers(sanitized_path) == sanitized_path
 
 
@@ -250,9 +250,9 @@ def test_parse_tuition_bills_sanitizes_receipt_filenames_and_is_repeatable() -> 
       </table>
       <table id="ContentPlaceHolder1_gvwFileList">
         <tr><th>上傳日期</th><th>檔案</th></tr>
-        <tr><td>2026-08-10</td><td>B24090107630_receipt.pdf</td></tr>
+        <tr><td>2026-08-10</td><td>B00000000071_receipt.pdf</td></tr>
         <tr><td>2026-08-11</td><td>receipt.pdf</td></tr>
-        <tr><td>2026-08-12</td><td>/PaymentUpload/B24090107630_info</td></tr>
+        <tr><td>2026-08-12</td><td>/PaymentUpload/B00000000071_info</td></tr>
       </table>
     </body></html>
     """
@@ -267,7 +267,7 @@ def test_parse_tuition_bills_sanitizes_receipt_filenames_and_is_repeatable() -> 
         {"uploaded_date": "2026-08-11", "filename": "receipt.pdf"},
         {"uploaded_date": "2026-08-12", "filename": "/PaymentUpload/<redacted>_info"},
     ]
-    assert "B24090107630" not in json.dumps(first, ensure_ascii=False)
+    assert "B00000000071" not in json.dumps(first, ensure_ascii=False)
 
 
 def test_urp_records_source_urls_sanitize_student_identifiers(isolated_env: Path) -> None:
@@ -306,7 +306,7 @@ def test_urp_records_source_urls_sanitize_student_identifiers(isolated_env: Path
       </table>
       <table id="ContentPlaceHolder1_gvwFileList">
         <tr><th>上傳日期</th><th>檔案</th></tr>
-        <tr><td>2026-08-10</td><td>B24090107630_receipt.pdf</td></tr>
+        <tr><td>2026-08-10</td><td>B00000000071_receipt.pdf</td></tr>
       </table>
     </body></html>
     """
@@ -329,22 +329,22 @@ def test_urp_records_source_urls_sanitize_student_identifiers(isolated_env: Path
         transport=httpx.MockTransport(handler),
         tronclass=_AppTc(
             {
-                "歷年成績": ("https://urp.cityu.edu.mo/AcadeService/scorehistory/B24090107630_info"),
-                "個人培養方案": ("https://urp.cityu.edu.mo/CollegeIntroduce/StudyMap/B24090107630_info"),
-                "繳費專區": ("https://urp.cityu.edu.mo/PaymentUpload/B24090107630_info"),
+                "歷年成績": ("https://urp.cityu.edu.mo/AcadeService/scorehistory/B00000000071_info"),
+                "個人培養方案": ("https://urp.cityu.edu.mo/CollegeIntroduce/StudyMap/B00000000071_info"),
+                "繳費專區": ("https://urp.cityu.edu.mo/PaymentUpload/B00000000071_info"),
             }
         ),  # type: ignore[arg-type]
     )
 
     records = client.get_academic_records()
     assert records["source_url"] == ("https://urp.cityu.edu.mo/AcadeService/scorehistory/{uid}_info")
-    assert "B24090107630" not in json.dumps(records, ensure_ascii=False)
+    assert "B00000000071" not in json.dumps(records, ensure_ascii=False)
 
     study_map = client.get_study_map()
     assert study_map["source_url"] == ("https://urp.cityu.edu.mo/CollegeIntroduce/StudyMap/{uid}_info")
-    assert "B24090107630" not in json.dumps(study_map, ensure_ascii=False)
+    assert "B00000000071" not in json.dumps(study_map, ensure_ascii=False)
 
     bills = client.get_tuition_bills()
     assert bills["source_url"] == "https://urp.cityu.edu.mo/PaymentUpload/{uid}_info"
     assert bills["uploaded_receipts"][0]["filename"] == "<redacted>_receipt.pdf"
-    assert "B24090107630" not in json.dumps(bills, ensure_ascii=False)
+    assert "B00000000071" not in json.dumps(bills, ensure_ascii=False)

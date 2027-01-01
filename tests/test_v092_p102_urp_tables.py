@@ -91,7 +91,7 @@ def test_vertical_four_column_pairs_redact_later_sensitive_pair(
 
 
 def test_vertical_sensitive_key_in_later_row_scans_all_pairs() -> None:
-    rows = [["學院", "金融學院"], ["姓名", "張三"], ["電郵", "student@cityu.edu.mo"]]
+    rows = [["學院", "金融學院"], ["姓名", "張三"], ["電郵", "fixture47@example.invalid"]]
     assert sanitize_table_rows(rows) == [
         ["學院", "金融學院"],
         ["姓名", "<redacted>"],
@@ -110,7 +110,7 @@ def test_vertical_pair_scan_keeps_status_and_non_sensitive_labels() -> None:
         ["姓名", "<redacted>", "狀態", "電郵確認", "指導教授", "李四"]
     ]
 
-    assert sanitize_table_rows([["電郵", "student@email.com", "專業", "金融學"]]) == [
+    assert sanitize_table_rows([["電郵", "fixture53@example.invalid", "專業", "金融學"]]) == [
         ["電郵", "<redacted>", "專業", "金融學"]
     ]
 
@@ -137,8 +137,8 @@ def test_horizontal_sensitive_status_word_in_data_row_never_flips_table(
         <{header_tag}>學生姓名</{header_tag}>
         <{header_tag}>電郵</{header_tag}>
       </tr>
-      <tr><td>已完成</td><td>張三</td><td>student@cityu.edu.mo</td></tr>
-      <tr><td>電郵確認</td><td>李四</td><td>student2@cityu.edu.mo</td></tr>
+      <tr><td>已完成</td><td>張三</td><td>fixture47@example.invalid</td></tr>
+      <tr><td>電郵確認</td><td>李四</td><td>fixture50@example.invalid</td></tr>
     </table>
     """
     plan = parse_thesis_plan_html(f'<div id="content-body">{table_html}</div>')
@@ -150,7 +150,7 @@ def test_horizontal_sensitive_status_word_in_data_row_never_flips_table(
         ],
     }
     dumped = json.dumps(plan, ensure_ascii=False)
-    for secret in ("張三", "李四", "student@cityu.edu.mo", "student2@cityu.edu.mo"):
+    for secret in ("張三", "李四", "fixture47@example.invalid", "fixture50@example.invalid"):
         assert secret not in dumped
 
     study_map = parse_study_map_html(_study_map_wrap(table_html))
@@ -167,7 +167,7 @@ def test_horizontal_sensitive_status_word_in_data_row_never_flips_table(
 def test_horizontal_four_column_unknown_headers_do_not_flip_to_vertical() -> None:
     rows = [
         ["階段", "學生姓名", "電郵", "備註"],
-        ["電郵確認", "張三", "student@cityu.edu.mo", "已完成"],
+        ["電郵確認", "張三", "fixture47@example.invalid", "已完成"],
     ]
     assert sanitize_table_rows(rows) == [
         ["階段", "學生姓名", "電郵", "備註"],
@@ -180,7 +180,7 @@ def test_horizontal_four_column_unknown_headers_do_not_flip_to_vertical() -> Non
     # Even an unfamiliar label must not disable column redaction or mask headers.
     unknown = [
         ["階段X", "學生姓名", "電郵", "備註"],
-        ["電郵確認", "張三", "student@cityu.edu.mo", "已完成"],
+        ["電郵確認", "張三", "fixture47@example.invalid", "已完成"],
     ]
     assert sanitize_table_rows(unknown) == [
         ["階段X", "學生姓名", "電郵", "備註"],
@@ -211,7 +211,7 @@ def test_horizontal_header_name_subject_credits_and_mixed_tags() -> None:
 
     mixed_tags = [
         [("狀態", True), ("學生姓名", False), ("電郵", False)],
-        [("電郵確認", False), ("張三", False), ("student@cityu.edu.mo", False)],
+        [("電郵確認", False), ("張三", False), ("fixture47@example.invalid", False)],
     ]
     assert sanitize_table_cell_rows(mixed_tags) == [
         ["狀態", "學生姓名", "電郵"],
@@ -222,7 +222,7 @@ def test_horizontal_header_name_subject_credits_and_mixed_tags() -> None:
 def test_horizontal_four_column_header_all_td_redacts_only_sensitive_columns() -> None:
     rows = [
         ["姓名", "科目", "電郵", "狀態"],
-        ["張三", "金融", "student@cityu.edu.mo", "已完成"],
+        ["張三", "金融", "fixture47@example.invalid", "已完成"],
     ]
     headers, body = sanitize_table_with_headers(rows[0], [rows[1]])
     assert headers == ["姓名", "科目", "電郵", "狀態"]
@@ -232,7 +232,7 @@ def test_horizontal_four_column_header_all_td_redacts_only_sensitive_columns() -
         """
         <div id="content-body"><table>
           <tr><td>姓名</td><td>科目</td><td>電郵</td><td>狀態</td></tr>
-          <tr><td>張三</td><td>金融</td><td>student@cityu.edu.mo</td><td>已完成</td></tr>
+          <tr><td>張三</td><td>金融</td><td>fixture47@example.invalid</td><td>已完成</td></tr>
         </table></div>
         """
     )
@@ -252,7 +252,7 @@ def test_sanitize_table_with_header_cells_vertical_contract() -> None:
 
     headers_h, body_h = sanitize_table_with_header_cells(
         [("狀態", True), ("學生姓名", True), ("電郵", True)],
-        [[("電郵確認", False), ("張三", False), ("student@cityu.edu.mo", False)]],
+        [[("電郵確認", False), ("張三", False), ("fixture47@example.invalid", False)]],
     )
     assert headers_h == ["狀態", "學生姓名", "電郵"]
     assert body_h == [["電郵確認", "<redacted>", "<redacted>"]]

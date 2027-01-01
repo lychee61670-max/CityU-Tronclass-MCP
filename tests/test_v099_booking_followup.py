@@ -8,12 +8,12 @@ from typing import Any
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
+from retained.fixtures import AdapterFixture
 from test_issue13_central import _freeze_macau_clock
 from test_urp_rooms import RoomMockServer, _seed_vault
 
-from cityu_tronclass_mcp import server
 from cityu_tronclass_mcp.errors import AppError
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 
 ARGS = dict(campus="taipa", date="2026-12-19", start_time="10:00", end_time="11:00", room_id="HLG101")
 NEW = "/urp/ican/workflow/new"
@@ -197,17 +197,17 @@ def test_unknown_receipt_consumes_confirmation_without_retry_or_detail_lookup() 
 
     vault = _seed_vault()
     client = UrpServicesClient(vault, rpm=6000, transport=httpx.MockTransport(handle))
-    mcp = server.build_server(vault=vault, urp_services=client, allow_local_download_server=False)
+    mcp = AdapterFixture(vault=vault, urp_services=client)
 
     async def exercise() -> None:
-        preview = await mcp.call_tool("preview_seminar_room_booking", dict(ARGS))
+        preview = await mcp.invoke("preview_seminar_room_booking", dict(ARGS))
         assert not preview.is_error
         token = json.loads(preview.content[0].text)["confirmation_token"]
         args = {**ARGS, "confirmation_token": token}
         assert ("POST", NEW) not in calls
         for expected in ("booking_result_unknown", "confirmation_invalid"):
             before = len(calls)
-            attempt = await mcp.call_tool("book_seminar_room", dict(args))
+            attempt = await mcp.invoke("book_seminar_room", dict(args))
             assert attempt.is_error
             assert json.loads(attempt.content[0].text)["error"]["code"] == expected
             if expected == "confirmation_invalid":

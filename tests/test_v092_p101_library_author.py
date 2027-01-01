@@ -12,7 +12,7 @@ def test_generic_privacy_still_redacts_author_and_personal_names_by_default() ->
         "author": "Private Person",
         "user": {"author": "Nested Private Person", "name": "Student Alice", "id": 85584},
         "created_by": "Private Creator",
-        "students": ["Student Bob", "B22091234", 85584],
+        "students": ["Student Bob", "B00000154", 85584],
         "email": "private@example.test",
         "author_id": "AUTHOR-PRIVATE-ID",
     }
@@ -50,7 +50,7 @@ def test_exempt_keys_preserves_book_author_but_stays_scoped_to_safe_contexts() -
                 "author": "Nested Private Person",
                 "authors": ["Private List Person"],
             },
-            "students": ["Student Bob", "B22091234", 85584],
+            "students": ["Student Bob", "B00000154", 85584],
             "structured_author": {
                 "author": {
                     "name": "Structured Private Author",
@@ -91,7 +91,7 @@ def test_exempt_keys_preserves_book_author_but_stays_scoped_to_safe_contexts() -
         "Student Alice",
         "Nested Private Person",
         "Student Bob",
-        "B22091234",
+        "B00000154",
         "Structured Private Author",
     ):
         assert secret not in dumped

@@ -62,6 +62,14 @@ def _parse_iso_date(value: str) -> date:
         raise AppError("invalid_date", f"無效的日期格式：{value}，請使用 YYYY-MM-DD。") from exc
 
 
+def _offset_date(day: date, days: int) -> date:
+    """Report unrepresentable week and midnight boundaries as invalid input."""
+    try:
+        return day + timedelta(days=days)
+    except OverflowError as exc:
+        raise AppError("invalid_date", "展開週次或計算午夜後的日期超出支援範圍。") from exc
+
+
 def _parse_iso_datetime(value: str, tz: ZoneInfo) -> datetime | None:
     text = value.strip()
     if not text:
@@ -82,7 +90,10 @@ def _parse_iso_datetime(value: str, tz: ZoneInfo) -> datetime | None:
         return None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=tz)
-    return dt.astimezone(tz)
+    try:
+        return dt.astimezone(tz)
+    except OverflowError:
+        return None
 
 
 def _single_line(value: str, *, max_chars: int = 500) -> str:
@@ -226,7 +237,7 @@ def build_timetable_ics(
 
         for week in meeting.weeks:
             weekday_offset = meeting.weekday % 7 if sunday_week_system else meeting.weekday - 1
-            class_date = week1_anchor + timedelta(days=(week - 1) * 7 + weekday_offset)
+            class_date = _offset_date(week1_anchor, (week - 1) * 7 + weekday_offset)
             if class_date < start_d:
                 skipped_before_start += 1
                 continue
@@ -235,7 +246,7 @@ def build_timetable_ics(
                 continue
 
             dt_start = datetime.combine(class_date, start_t, tzinfo=tz)
-            dt_end = datetime.combine(class_date + timedelta(days=end_day_offset), end_t, tzinfo=tz)
+            dt_end = datetime.combine(_offset_date(class_date, end_day_offset), end_t, tzinfo=tz)
 
             uid_seed = (
                 f"{meeting.course_code or meeting.course_name}|{class_date.isoformat()}|"
@@ -331,7 +342,11 @@ def build_todos_ics(
             f"[DDL] {course_name} - {title}" if course_name else f"[DDL] {title}",
             max_chars=500,
         )
-        start_dt = due_dt - timedelta(minutes=30)
+        try:
+            start_dt = due_dt - timedelta(minutes=30)
+        except OverflowError:
+            skipped_without_due += 1
+            continue
 
         uid_seed = (
             f"todo|{todo_type}|{course_id}|id|{item_id}"
@@ -406,6 +421,7 @@ def build_sessions_ics(
             class_date = _parse_iso_date(item.date)
             start_t = _parse_hhmm(item.start_time)
             end_t, end_day_offset = _parse_hhmm_or_end(item.end_time)
+            end_date = _offset_date(class_date, end_day_offset)
         except AppError:
             skipped_invalid_time += 1
             continue
@@ -414,7 +430,7 @@ def build_sessions_ics(
             continue
 
         dt_start = datetime.combine(class_date, start_t, tzinfo=tz)
-        dt_end = datetime.combine(class_date + timedelta(days=end_day_offset), end_t, tzinfo=tz)
+        dt_end = datetime.combine(end_date, end_t, tzinfo=tz)
         uid_seed = (
             f"urp|{item.date}|{item.start_time}|{item.course_name}|"
             f"{item.session_tag}|{int(item.is_cancelled)}"

@@ -148,11 +148,11 @@ def test_p1_07_login_via_browser_waits_for_real_tronclass_page_then_completes(
         ]
 
     monkeypatch.setattr(browser_login, "_cdp_get_cookies", fake_get_cookies)
-    account_key = account_key_from_identifier("B22091234")
+    account_key = account_key_from_identifier("B00000154")
     monkeypatch.setattr(
         browser_login,
         "_verify_and_find_timetable_url",
-        lambda _cookies: (mask_account("B22091234"), None, account_key),
+        lambda _cookies: (mask_account("B00000154"), None, account_key),
     )
 
     record = browser_login.login_via_browser(
@@ -165,7 +165,7 @@ def test_p1_07_login_via_browser_waits_for_real_tronclass_page_then_completes(
     assert [(c.name, c.value, c.domain) for c in record.cookies] == [
         ("session", "tc-cookie", config.TRONCLASS_HOST)
     ]
-    assert record.account_hint == mask_account("B22091234")
+    assert record.account_hint == mask_account("B00000154")
     assert record.account_key == account_key
 
 
@@ -232,8 +232,8 @@ def test_p1_07_verify_accepts_valid_semester_response(
                 json={"statusCode": 200, "errors": False, "semesters": []},
             )
         if request.url.path == "/user/index":
-            return httpx.Response(200, text="loadApps(1, 2, 'B22091234')")
-        if request.url.path == "/api/users/B22091234/permissions":
+            return httpx.Response(200, text="loadApps(1, 2, 'B00000154')")
+        if request.url.path == "/api/users/B00000154/permissions":
             return httpx.Response(200, json=[])
         return httpx.Response(404)
 
@@ -242,11 +242,11 @@ def test_p1_07_verify_accepts_valid_semester_response(
 
     hint, timetable_url, account_key = browser_login._verify_and_find_timetable_url(cookies)
 
-    assert hint == mask_account("B22091234")
+    assert hint == mask_account("B00000154")
     assert timetable_url is None
-    assert account_key == account_key_from_identifier("B22091234")
+    assert account_key == account_key_from_identifier("B00000154")
     assert paths == [
         "/api/my-semesters",
         "/user/index",
-        "/api/users/B22091234/permissions",
+        "/api/users/B00000154/permissions",
     ]

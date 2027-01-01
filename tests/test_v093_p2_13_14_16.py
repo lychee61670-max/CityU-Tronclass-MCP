@@ -8,12 +8,13 @@ from typing import Any
 
 import httpx
 import pytest
+from retained.clients import TronClassClient
 
 from cityu_tronclass_mcp.attendance import build_course_attendance
 from cityu_tronclass_mcp.config import resolve_paths
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.http_client import TronClassHttpClient
-from cityu_tronclass_mcp.tronclass import TronClassClient, _extract_global_user_id
+from cityu_tronclass_mcp.tronclass import _extract_global_user_id
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 _OMIT = object()

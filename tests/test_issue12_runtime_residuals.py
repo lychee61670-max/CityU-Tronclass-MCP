@@ -301,7 +301,7 @@ def test_p2_5_setup_page_shows_campus_session_states_and_clears_forms_in_finally
             "logged_in": False,
             "tronclass_session": False,
             "urp_session": False,
-            "account_hint": "B22****01",
+            "account_hint": "B00****52",
         },
         csp_nonce="nonce-test-token",
     )

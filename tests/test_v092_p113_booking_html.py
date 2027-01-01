@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp import config
 from cityu_tronclass_mcp.errors import AppError
@@ -22,10 +23,9 @@ from cityu_tronclass_mcp.urp_rooms import (
     extract_booking_error_message,
     extract_booking_html_error_message,
 )
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
-UID = "B24090107630"
+UID = "B00000000071"
 
 
 def _room_mock_cls() -> Any:

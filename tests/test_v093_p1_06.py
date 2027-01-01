@@ -62,7 +62,7 @@ def test_parse_cookie_header_still_rejects_controls_and_blank_input(
 def test_import_cookie_header_accepts_pasted_trailing_newline() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/user":
-            return httpx.Response(200, json={"username": "B22091234"})
+            return httpx.Response(200, json={"username": "B00000154"})
         return httpx.Response(404)
 
     auth = KeycloakCasAuth(transport=httpx.MockTransport(handler))
@@ -71,7 +71,7 @@ def test_import_cookie_header_accepts_pasted_trailing_newline() -> None:
         verify=True,
     )
 
-    assert record.account_key == account_key_from_identifier("B22091234")
+    assert record.account_key == account_key_from_identifier("B00000154")
     assert [(cookie.name, cookie.value) for cookie in record.cookies] == [
         ("session", "pasted123"),
         ("_cap_global", "xyz"),
@@ -86,7 +86,7 @@ def test_cli_login_cookie_stdin_accepts_trailing_newline(
     monkeypatch.setattr(
         KeycloakCasAuth,
         "_verify_session",
-        lambda self, client: {"username": "B22091234"},
+        lambda self, client: {"username": "B00000154"},
     )
     monkeypatch.setattr(cli.sys, "stdin", io.StringIO("Cookie: session=abc123; _cap_global=xyz\r\n"))
 
@@ -99,7 +99,7 @@ def test_cli_login_cookie_stdin_accepts_trailing_newline(
 
     reloaded = SessionVault(config.resolve_paths()).load()
     assert reloaded is not None
-    assert reloaded.account_key == account_key_from_identifier("B22091234")
+    assert reloaded.account_key == account_key_from_identifier("B00000154")
     assert [(cookie.name, cookie.value) for cookie in reloaded.cookies] == [
         ("session", "abc123"),
         ("_cap_global", "xyz"),
@@ -113,7 +113,7 @@ def test_setup_web_paste_cookie_accepts_trailing_newline(
     monkeypatch.setattr(
         KeycloakCasAuth,
         "_verify_session",
-        lambda self, client: {"username": "B22091234"},
+        lambda self, client: {"username": "B00000154"},
     )
     vault = SessionVault(config.resolve_paths())
     auth = KeycloakCasAuth()
@@ -156,7 +156,7 @@ def test_setup_web_paste_cookie_accepts_trailing_newline(
 
     reloaded = vault.load()
     assert reloaded is not None
-    assert reloaded.account_key == account_key_from_identifier("B22091234")
+    assert reloaded.account_key == account_key_from_identifier("B00000154")
     assert [(cookie.name, cookie.value) for cookie in reloaded.cookies] == [
         ("session", "pasted123"),
         ("_cap_global", "xyz"),

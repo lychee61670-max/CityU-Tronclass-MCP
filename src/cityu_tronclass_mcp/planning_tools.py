@@ -169,6 +169,12 @@ def register_planning_tools(
                 max_pages=max_pages,
                 max_details=max_details,
             )
+        if not preview and output_path.strip():
+            from .ics_export import resolve_safe_ics_output_path
+
+            # Avoid a source read for an unusable target. The writer checks again
+            # after the refresh, since directory and file state may have changed.
+            resolve_safe_ics_output_path(output_path, allow_overwrite=overwrite, include_cwd=False)
         result = query_tasks(**params)
         if owner != session_identity_digest(vault.load(), TRONCLASS_HOST, URP_HOST):
             raise AppError("session_changed", "查詢期間登入已變更，未匯出檔案。")
@@ -316,12 +322,11 @@ def register_planning_tools(
                 "selection_list",
                 "attendance",
                 "grades",
-                "evaluations",
             ],
             Field(
                 description=(
                     "單一來源。selection 為選科階段，selection_list 為小表。申請、單課點名、"
-                    "成績欄位及可填評教數目僅限本人明確選擇。"
+                    "成績欄位僅限本人明確選擇。"
                 )
             ),
         ],
@@ -359,7 +364,6 @@ def register_planning_tools(
             "selection": lambda: urp_svc.get_course_selection_announcement(),
             "selection_list": lambda: urp_svc.get_course_selection_list(),
             "grades": lambda: urp_svc.get_academic_records(),
-            "evaluations": lambda: urp_svc.get_teaching_evaluations(),
         }
         if source in readers:
             return changes.observe(source, scope={}, fetch=readers[source])

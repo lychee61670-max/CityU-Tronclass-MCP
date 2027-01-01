@@ -35,7 +35,6 @@ _SOURCES = {
     "selection_list": ("get_course_selection_list", URP_HOST),
     "grades": ("get_academic_records", URP_HOST),
     "attendance": ("get_course_attendance", TRONCLASS_HOST),
-    "evaluations": ("get_teaching_evaluations", URP_HOST),
 }
 _NOTES = {
     "applications": "只比對可見清單中曾觀測到的同一申請編號。完成不等於獲批。",

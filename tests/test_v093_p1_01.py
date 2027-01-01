@@ -57,7 +57,7 @@ def test_scrub_sensitive_fields_exempt_author_keeps_lists_but_scrubs_structured_
         {
             "author": {
                 "name": "Student Alice",
-                "code": "B22090001",
+                "code": "B00000252",
                 "department": {"name": "Computer Science"},
             }
         },

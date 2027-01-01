@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp import config
 from cityu_tronclass_mcp.errors import AppError
@@ -18,7 +19,6 @@ from cityu_tronclass_mcp.urp_rooms import (
     extract_booking_error_message,
     extract_booking_html_error_message,
 )
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 
@@ -308,7 +308,7 @@ def test_p1_13_ajax_rejection_fragment_without_html_root_is_rejected(
 
 
 def test_p1_13_redacts_before_slicing_and_centers_plain_marker_window() -> None:
-    uid = "B24090107630"
+    uid = "B00000000071"
     prefix = "x" * 394 + " "
 
     json_message = extract_booking_error_message(

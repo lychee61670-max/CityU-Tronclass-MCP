@@ -339,10 +339,10 @@ def test_direct_file_readers_reject_account_switch_before_issuing_a_link(tool, m
 
 def test_graduation_link_rejects_a_login_switch_before_ticket_issuance(monkeypatch):
     import httpx
+    from retained.clients import UrpServicesClient
 
     from cityu_tronclass_mcp.config import URP_HOST
-    from cityu_tronclass_mcp.download_links import DownloadLinkBroker
-    from cityu_tronclass_mcp.urp_services import UrpServicesClient
+    from cityu_tronclass_mcp.download_links import DownloadLinkBroker, get_download_broker
 
     vault = SessionVault()
     _login(vault, "one", URP_HOST)
@@ -364,8 +364,13 @@ def test_graduation_link_rejects_a_login_switch_before_ticket_issuance(monkeypat
 
     svc = UrpServicesClient(vault, transport=httpx.MockTransport(response))
     monkeypatch.setattr(svc, "_bootstrap_edurp", lambda client: None)
-    app = build_server(vault=vault, urp_services=svc)
-    result = _call(app, "get_graduation_document_download_link", document="GradCert")
+    from cityu_tronclass_mcp.errors import AppError
+
+    broker = get_download_broker(build_server(vault=vault, urp_services=svc, allow_local_download_server=False))
+    assert broker is not None
+    with pytest.raises(AppError) as rejected:
+        svc.get_graduation_document_download_link("GradCert", download_broker=broker)
+    result = rejected.value.to_result()
     issue.assert_not_called()
     assert not result["ok"] and result["error"]["code"] == "session_changed"
     assert "synthetic.pdf" not in str(result)

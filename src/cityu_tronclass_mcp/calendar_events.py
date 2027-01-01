@@ -269,6 +269,18 @@ def _query_date(raw: str) -> str:
         raise AppError("invalid_date", "日期必須為有效的 YYYY-MM-DD。") from exc
 
 
+def validate_calendar_filters(
+    *, start_date: str = "", end_date: str = "", event_type: str = "",
+) -> tuple[str, str]:
+    """Validate a query independently of the index, cache and PDF contents."""
+    start, end = _query_date(start_date), _query_date(end_date)
+    if start and end and start > end:
+        raise AppError("invalid_date_range", "開始日期不可晚於結束日期。")
+    if event_type and event_type not in _TYPES:
+        raise AppError("invalid_event_type", "未支援的校曆事項類別。", details={"available": list(_TYPES)})
+    return start, end
+
+
 def calendar_timeline(
     result: Row,
     *,
@@ -278,11 +290,7 @@ def calendar_timeline(
     include_ics: bool = False,
 ) -> Row:
     """Filter verified captions by inclusive overlap without clipping the official dates."""
-    start, end = _query_date(start_date), _query_date(end_date)
-    if start and end and start > end:
-        raise AppError("invalid_date_range", "開始日期不可晚於結束日期。")
-    if event_type and event_type not in _TYPES:
-        raise AppError("invalid_event_type", "未支援的校曆事項類別。", details={"available": list(_TYPES)})
+    start, end = validate_calendar_filters(start_date=start_date, end_date=end_date, event_type=event_type)
     cal = result["calendar"]
     year = cal["academic_year"]
     pages = result["pages"]

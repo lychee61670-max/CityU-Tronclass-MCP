@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 import cityu_tronclass_mcp.urp_edurp as urp_edurp_module
 from cityu_tronclass_mcp import config
@@ -22,7 +23,6 @@ from cityu_tronclass_mcp.urp_academic import (
 )
 from cityu_tronclass_mcp.urp_base import looks_like_login_html
 from cityu_tronclass_mcp.urp_records import parse_study_map_html
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 
@@ -206,7 +206,7 @@ def _vertical_kv_table_html(position: str) -> str:
     banner = '<tr><td colspan="2">基本資料</td></tr>'
     pairs = [
         "<tr><td>姓名</td><td>張三</td></tr>",
-        "<tr><td>電郵</td><td>student@cityu.edu.mo</td></tr>",
+        "<tr><td>電郵</td><td>fixture47@example.invalid</td></tr>",
         "<tr><td>專業</td><td>金融學</td></tr>",
     ]
     if position == "leading":
@@ -268,7 +268,7 @@ def test_urpc02_colspan_single_cell_rows_keep_vertical_kv_redaction(
     ]
     dumped = json.dumps([study_map, plan], ensure_ascii=False)
     assert "張三" not in dumped
-    assert "student@cityu.edu.mo" not in dumped
+    assert "fixture47@example.invalid" not in dumped
     assert "姓名" in dumped
     assert "電郵" in dumped
 
@@ -280,7 +280,7 @@ def test_urpc02_horizontal_table_with_single_cell_rows_stays_horizontal() -> Non
           <tr><td colspan="4">課程清單</td></tr>
           <tr><th>姓名</th><th>電郵</th><th>科目</th><th>備註</th></tr>
           <tr><td colspan="4">第一組</td></tr>
-          <tr><td>張三</td><td>student@cityu.edu.mo</td><td>金融</td><td>無</td></tr>
+          <tr><td>張三</td><td>fixture47@example.invalid</td><td>金融</td><td>無</td></tr>
           <tr><td colspan="4">備註</td></tr>
         </table></div>
         """
@@ -296,15 +296,15 @@ def test_urpc02_horizontal_table_with_single_cell_rows_stays_horizontal() -> Non
     ]
     dumped = json.dumps(study_map, ensure_ascii=False)
     assert "張三" not in dumped
-    assert "student@cityu.edu.mo" not in dumped
+    assert "fixture47@example.invalid" not in dumped
 
 
 def test_urpc02_single_cell_labeled_email_keeps_label_and_redacts_value() -> None:
     rows = [
         [("基本資料", False)],
         [("姓名", False), ("張三", False)],
-        [("電郵：student@cityu.edu.mo", False)],
-        [("電郵", False), ("student@cityu.edu.mo", False)],
+        [("電郵：fixture47@example.invalid", False)],
+        [("電郵", False), ("fixture47@example.invalid", False)],
     ]
     assert sanitize_table_cell_rows(rows) == [
         ["基本資料"],
@@ -625,7 +625,7 @@ def test_urpc02_rowspan_single_cell_data_row_is_still_redacted() -> None:
         """
         <div id="content"><label>金融學學士</label><table>
           <tr><th>姓名</th><th>學號</th><th>課程</th></tr>
-          <tr><td>張三</td><td rowspan="2">B22091234</td><td rowspan="2">Math</td></tr>
+          <tr><td>張三</td><td rowspan="2">B00000154</td><td rowspan="2">Math</td></tr>
           <tr><td>李四</td></tr>
         </table></div>
         """
@@ -633,7 +633,7 @@ def test_urpc02_rowspan_single_cell_data_row_is_still_redacted() -> None:
     dumped = json.dumps(result, ensure_ascii=False)
     assert "張三" not in dumped
     assert "李四" not in dumped
-    assert "B22091234" not in dumped
+    assert "B00000154" not in dumped
     assert result["tables"] == [
         [
             ["姓名", "學號", "課程"],

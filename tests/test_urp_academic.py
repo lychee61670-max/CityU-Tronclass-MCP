@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp.config import resolve_paths
 from cityu_tronclass_mcp.errors import AppError
@@ -22,7 +23,6 @@ from cityu_tronclass_mcp.urp_academic import (
     parse_thesis_plan_html,
     parse_thesis_search_result_html,
 )
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.urp_workflows import (
     parse_my_workflow_applications,
     parse_workflow_template_fields,
@@ -168,13 +168,13 @@ def test_graduation_survey_and_course_selection_parsers() -> None:
                 "endDatetime": "2026-12-31T00:00:00Z",
                 "planStatus": "InProgress",
                 "targets": {"targetId": "T1", "name": "Finance"},
-                "respondentId": "F24000000000",
+                "respondentId": "F00000000157",
             }
         ]
     )
     assert plans[0]["plan_id"] == "p1"
     assert plans[0]["target"] == {"target_id": "T1", "name": "Finance"}
-    assert "respondentId" not in plans[0] or plans[0]["respondentId"] != "F24000000000"
+    assert "respondentId" not in plans[0] or plans[0]["respondentId"] != "F00000000157"
 
     step = parse_course_selection_step(
         {

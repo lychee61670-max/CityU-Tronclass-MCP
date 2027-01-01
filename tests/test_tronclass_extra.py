@@ -36,7 +36,7 @@ def test_tronclass_extra_endpoints_and_pii_redaction(isolated_env: Path) -> None
         if p == "/api/courses/51860/instructors":
             return httpx.Response(
                 200,
-                json={"instructors": [{"id": 10, "name": "Prof. Chan", "mobile_phone": "13800001111"}]},
+                json={"instructors": [{"id": 10, "name": "Prof. Chan", "mobile_phone": "00000000092"}]},
             )
         if p == "/api/courses/51860/topic-categories":
             return httpx.Response(200, json={"topic_categories": [{"id": 1, "title": "課程問答"}]})

@@ -111,7 +111,7 @@ def test_srv07_getpass_cancellation_returns_one_and_preserves_prompt_cancel(
     monkeypatch.delenv("CITYU_TRONCLASS_MCP_SESSION_PASSPHRASE", raising=False)
 
     invocations = [
-        ["login", "--legacy-password", "--username", "B22000000"],
+        ["login", "--legacy-password", "--username", "B00000151"],
         ["export-session", "--out", "-"],
         ["import-session", "--in", str(bundle_file)],
     ]

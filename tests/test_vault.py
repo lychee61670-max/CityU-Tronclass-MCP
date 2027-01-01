@@ -14,7 +14,7 @@ from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie,
 def test_mask_account() -> None:
     assert mask_account("") == ""
     assert mask_account("ab") == "**"
-    assert mask_account("B22091234") == "B22****34"
+    assert mask_account("B00000154") == "B00****54"
 
 
 def test_vault_roundtrip_and_clear(isolated_env: Path) -> None:
@@ -25,7 +25,7 @@ def test_vault_roundtrip_and_clear(isolated_env: Path) -> None:
     rec = SessionRecord(
         cookies=[StoredCookie(name="session", value="secret-cookie-value", domain="tronclass.cityu.edu.mo")],
         auth_method="keycloak_cas",
-        account_hint="B22****34",
+        account_hint="B00****54",
     )
     vault.save(rec)
 

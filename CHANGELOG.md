@@ -4,25 +4,43 @@ All notable changes to `CityU-Tronclass-MCP` are documented in this file.
 
 > Release-date note: versions 0.1.0 through 0.6.2 were all published on 2026-12-17 during the initial launch; later versions follow the normal release cadence.
 
-## [0.9.9] - Unreleased
+## [0.9.9] - 2027-01-02
+
+### Tool availability
+
+- Expose 62 tools in the full profile and 49 in the minimal profile. Five earlier tools remain in the source tree while verification is pending. They are unavailable through the server, including direct calls and dependent workflows. Refresh tool discovery and any exported agent guide after upgrading.
+- Keep seminar room availability and previews. A preview checks a room and slot without opening a borrowing application, issuing a submission credential or reserving the room. Neither MCP nor CLI submits applications.
+- Keep discussion boards and topic lists, thesis categories and individual records with known IDs, and graduation eligibility and document types.
+- Compare nine opt-in sources. A change in effective permissions can start a fresh comparison baseline after upgrading. Keep existing local records.
+- Check both activity type fields before exposing survey items or their file references. Incomplete task observations leave the previous comparison baseline intact.
+- Validate calendar date filters and event types before retrieving the index or PDF. Report out-of-range timetable expansion as an invalid date and skip unrepresentable source events without losing valid neighbors.
+- Validate task calendar output paths before refreshing tasks and check the destination again before writing. Preview-only calls continue to ignore the path.
+- Check installed discovery text and the exported Skill for withdrawn instructions as part of package verification.
+
+### Test data and release checks
+
+- Use deterministic example identities, non-deliverable test mailboxes and generated room occupancy identifiers. Keep matching, masking and redaction tests consistent.
+- Isolate application data and disable the keyring in CI. Restrict Python test and installed CLI network operations to local sockets.
+- Verify distribution checksums and create the GitHub Release only for an existing tag. Do not replace published assets.
 
 ### Planning and evidence
 
 - Add ten MCP tools for task queries, course matching, opt-in changes, course content search, study windows, public offerings and conflicts, registry guides, library resources and campus notices.
 - Share deadline selection between the task list and calendar exports. Reuse an exact five-minute preview, report differences on refresh and support additional alarms.
-- Compare course codes within the indicated term. Keep timetable candidates, group homework, incomplete pagination, missing survey history and unknown exam coverage explicit.
-- Add source-linked calendar events and date filtering, local GPA scenarios, separate credit categories, term checklists, activity evidence and thesis citations.
+- Compare course codes within the indicated term. Keep timetable candidates, group homework, incomplete pagination and unknown exam coverage explicit.
+- Add source-linked calendar events and date filtering, local GPA scenarios, separate credit categories, activity evidence and citations for individual thesis records.
 - Recognize the URP selection header and multi-cell cumulative GPA. Redact reference answers, survey URLs and assigned student IDs.
-- Limit local history to explicit checks, encrypted by account, with a clear operation. No additional campus write operations.
+- Encrypt opt-in local history by account. Users can clear the saved comparison scopes for a selected source.
 
 ### Follow-up fixes
 
 - Reject partial JSON responses and explicit upstream errors in course data. Check supplied course identifiers before using a result.
-- Validate discussion identifiers, reply coverage and deletion flags. Keep unverified access and missing rows visible.
-- Follow the student survey page for pending and optionally expired entries. Remove the unrelated general-plan request. Preserve an unknown completion state without a personal receipt.
-- Check the thesis search form and use its default controls. Submit a keyword query at most once, with no automatic fallback to an unrelated search scope.
-- Refuse conflicting graduation eligibility, ambiguous document choices or account changes. Request the file only once.
-- Check the booking preview before issuing a confirmation. A higher application number alone cannot confirm a submission. Conflicting receipts still require manual verification.
+- Validate discussion identifiers, topic list coverage and deletion flags. Keep unverified access and missing rows visible.
+- Check graduation eligibility for conflicting status fields and reject results that span account changes.
+- Reject room previews that conflict with the requested room or time. A completed application workflow can still lack an approval decision.
+- Reject unexpected preview parameters before looking up a room. Keep timetable queries on the expected form and stop on unrelated redirects.
+- Mark filtered activity lists as incomplete. Keep retired operations in isolated source tests and out of installed clients.
+- Verify the installed tool list against the documented names. Include the files needed to run tests from an unpacked source archive.
 - Check course pagination, the selected timetable week, selection counts and attendance pagination before inferring missing links. Include per-source timings and a bounded GET retry window in course comparisons.
 - Describe authentication and query POSTs, as well as possible access and session effects, in the tool documentation.
 

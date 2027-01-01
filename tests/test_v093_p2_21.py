@@ -121,7 +121,7 @@ def test_p2_21_study_map_nested_table_rows_not_duplicated_and_still_redacted() -
             <tr><td colspan="4">
               <table class="courses">
                 <tr><th>學生姓名</th><th>電郵</th><th>科目</th><th>學分</th></tr>
-                <tr><td>張三</td><td>student@cityu.edu.mo</td><td>財務管理</td><td>3</td></tr>
+                <tr><td>張三</td><td>fixture47@example.invalid</td><td>財務管理</td><td>3</td></tr>
               </table>
             </td></tr>
           </table>
@@ -138,7 +138,7 @@ def test_p2_21_study_map_nested_table_rows_not_duplicated_and_still_redacted() -
     dumped = json.dumps(result, ensure_ascii=False)
     assert dumped.count("財務管理") == 1
     assert "張三" not in dumped
-    assert "student@cityu.edu.mo" not in dumped
+    assert "fixture47@example.invalid" not in dumped
 
 
 def test_p2_21_study_map_nested_table_inside_content_cell_keeps_only_own_text() -> None:

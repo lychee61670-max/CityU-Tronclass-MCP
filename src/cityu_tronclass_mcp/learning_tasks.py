@@ -28,6 +28,7 @@ from .ics_export import (
 )
 from .materials import activity_source, activity_visible
 from .privacy import html_to_plain_text, scrub_private_text
+from .tool_policy import WITHHELD_TOOLS
 
 if TYPE_CHECKING:
     from .tronclass import TronClassClient
@@ -439,7 +440,8 @@ class TaskReader:
                     continue
             if not activity_visible(row, self.disabled):
                 if activity_source(row) in self.disabled:
-                    self.gap(activity_source(row), "disabled")
+                    protected = activity_source(row)
+                    self.gap(source if protected in WITHHELD_TOOLS else protected, "disabled")
                 continue
             if self.task_type in {"all", kind}:
                 self.records.append(_Record(source, row, cid, kind, activity_id))

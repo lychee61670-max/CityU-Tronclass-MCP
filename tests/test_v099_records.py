@@ -8,6 +8,7 @@ import math
 from types import SimpleNamespace
 
 import pytest
+from retained.fixtures import AdapterFixture
 from test_issue16_urp_parsing import _evaluation_client
 from test_v094_bug31_32_records import _course_row, _grades_html, _tuition_html
 
@@ -313,8 +314,11 @@ def test_server_scenario_and_filtered_pending_checklist() -> None:
     svc = SimpleNamespace(get_teaching_evaluations=_eval, get_academic_records=lambda: records)
     app = build_server(urp_services=svc, disabled_tools={"get_student_status", "read_academic_calendar"})
 
+    retained = AdapterFixture(urp_services=svc, disabled_tools={"get_student_status", "read_academic_calendar"})
+
     def call(name, args):
-        return json.loads(asyncio.run(app.call_tool(name, args)).content[0].text)
+        invoke = retained.invoke if name == "get_teaching_evaluations" else app.call_tool
+        return json.loads(asyncio.run(invoke(name, args)).content[0].text)
 
     assert call("get_teaching_evaluations", {}) == _eval()
     result = call("get_teaching_evaluations", {"include_term_checklist": True, "academic_year": "2026"})

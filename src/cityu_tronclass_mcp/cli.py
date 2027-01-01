@@ -273,26 +273,13 @@ def _build_parser() -> argparse.ArgumentParser:
     tui_p.add_argument("--year", default="", help="Academic year, e.g. 2026")
     tui_p.add_argument("--semester", default="", help="Semester: 1 or 2")
 
-    rooms_p = sub.add_parser("rooms", help="Query or book URP seminar rooms")
+    rooms_p = sub.add_parser("rooms", help="Query URP seminar room availability")
     rooms_sub = rooms_p.add_subparsers(dest="rooms_cmd", required=True)
     rooms_avail = rooms_sub.add_parser("availability", help="List available rooms and free time slots")
     rooms_avail.add_argument("campus", help="taipa (氹仔) or golden_dragon (金龍)")
     rooms_avail.add_argument("--date", required=True, help="Date in YYYY-MM-DD")
     rooms_avail.add_argument("--start", default="", help="Optional start time HH:MM")
     rooms_avail.add_argument("--end", default="", help="Optional end time HH:MM")
-    rooms_book = rooms_sub.add_parser("book", help="Submit a seminar room booking request to URP")
-    rooms_book.add_argument("campus", help="taipa (氹仔) or golden_dragon (金龍)")
-    rooms_book.add_argument("--date", required=True, help="Date in YYYY-MM-DD")
-    rooms_book.add_argument("--start", required=True, help="Start time HH:MM")
-    rooms_book.add_argument("--end", required=True, help="End time HH:MM")
-    rooms_book.add_argument("--room", required=True, help="Room ID, e.g. HLG101 or GDCF2026")
-    rooms_book.add_argument("--purpose", default="自習", help="自習 / 會議 / 其他")
-    rooms_book.add_argument(
-        "--yes",
-        "-y",
-        action="store_true",
-        help="Confirm booking submission without interactive preview (required in non-interactive shells)",
-    )
 
     conn_p = sub.add_parser(
         "connect",
@@ -794,52 +781,6 @@ def main(argv: list[str] | None = None) -> int:
                         date=args.date,
                         start_time=args.start,
                         end_time=args.end,
-                    )
-                )
-                return 0
-            if args.rooms_cmd == "book":
-                session = session_identity_digest(vault.load(), URP_HOST, TRONCLASS_HOST)
-                if not args.yes:
-                    if not sys.stdin.isatty():
-                        raise AppError(
-                            "confirmation_required",
-                            "非互動式終端執行 `rooms book` 必須加上 `--yes` 以確認提交預約。",
-                            hint="請先核對預約資訊，再附加 `--yes` 執行。",
-                        )
-                    preview = urp_svc.book_seminar_room(
-                        campus=args.campus,
-                        date=args.date,
-                        start_time=args.start,
-                        end_time=args.end,
-                        room_id=args.room,
-                        purpose=args.purpose,
-                        expected_session=session,
-                        submit=False,
-                    )
-                    print(
-                        json.dumps({"preview": preview}, indent=2, ensure_ascii=False),
-                        file=sys.stderr,
-                    )
-                    try:
-                        answer = _prompt_stderr(
-                            "確認向 URP 提交上述研討室借用申請嗎？[y/N]："
-                        ).strip().lower()
-                    except (EOFError, KeyboardInterrupt):
-                        print("已取消研討室預約提交。", file=sys.stderr)
-                        return 1
-                    if answer not in {"y", "yes"}:
-                        print("已取消研討室預約提交。", file=sys.stderr)
-                        return 1
-                _print_json(
-                    urp_svc.book_seminar_room(
-                        campus=args.campus,
-                        date=args.date,
-                        start_time=args.start,
-                        end_time=args.end,
-                        room_id=args.room,
-                        purpose=args.purpose,
-                        expected_session=session,
-                        submit=True,
                     )
                 )
                 return 0

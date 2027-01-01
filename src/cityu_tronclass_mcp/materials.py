@@ -784,9 +784,18 @@ def extract_document_text(file_path: Path, filename: str = "") -> tuple[str, dic
     }
 
 
+def _activity_kind(row: dict[str, Any]) -> str:
+    """Preserve a survey restriction even when the feed also labels the row as a generic resource."""
+    primary = str(row.get("type") or "").strip()
+    secondary = str(row.get("activity_type") or "").strip()
+    if "survey" in secondary.casefold():
+        return secondary
+    return primary or secondary
+
+
 def activity_source(row: dict[str, Any]) -> str:
     """Map an activity repeated in feeds, modules or files to its owning reader."""
-    kind = str(row.get("type") or row.get("activity_type") or "").strip().casefold().replace("-", "_")
+    kind = _activity_kind(row).casefold().replace("-", "_")
     if "survey" in kind:
         return "get_teaching_evaluations"
     if kind in {"exam", "quiz", "exam_activity", "quiz_activity"}:
@@ -926,7 +935,7 @@ def _fetch_course_file_listing(
             raise AppError("course_mismatch", "TronClass 回傳的活動與指定課程不一致。")
         act_id = act.get("id")
         act_title = act.get("title") or ""
-        act_type = act.get("type") or act.get("activity_type") or ""
+        act_type = _activity_kind(act)
         module_id = _activity_module_id(act)
         module_title = module_index.get(module_id, "")
         uploads = act.get("uploads")

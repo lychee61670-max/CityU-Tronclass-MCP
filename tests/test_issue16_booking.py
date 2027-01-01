@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp import config
 from cityu_tronclass_mcp.errors import AppError
@@ -36,7 +37,6 @@ from cityu_tronclass_mcp.urp_rooms import (
     parse_time_to_minutes,
     parse_workflow_room_templates,
 )
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.urp_workflows import (
     has_visible_workflow_history_link,
     parse_my_workflow_applications,

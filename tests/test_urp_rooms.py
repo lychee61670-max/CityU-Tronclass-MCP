@@ -11,6 +11,7 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp.config import resolve_paths
 from cityu_tronclass_mcp.errors import AppError
@@ -23,7 +24,6 @@ from cityu_tronclass_mcp.urp_rooms import (
     parse_workflow_room_templates,
     resolve_room_campus,
 )
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 
@@ -89,10 +89,10 @@ TIMETABLE_GET_HTML = """
 
 def _timetable_table_html(date_posted: str) -> str:
     busy_rows = {
-        "G2026 研討室": ["1200-1430 b23090107630"],
-        "G2031研討室": ["0930-1230 H24092100341"],
-        "HLG102 研討室": ["1030-1230 012371"],
-        "HLG109 研討室": ["1030-1230 B25092100495", "1400-1630 b23090116583"],
+        "G2026 研討室": ["1200-1430 b00000000067"],
+        "G2031研討室": ["0930-1230 H00000000089"],
+        "HLG102 研討室": ["1030-1230 000086"],
+        "HLG109 研討室": ["1030-1230 B00000000068", "1400-1630 b00000000069"],
     }
     if date_posted != "18/12/2026":
         busy_rows = {}

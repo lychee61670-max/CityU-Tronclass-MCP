@@ -14,10 +14,10 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp import config
 from cityu_tronclass_mcp.errors import AppError
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 
@@ -105,16 +105,16 @@ def _track_error_scans(
     monkeypatch: pytest.MonkeyPatch,
     events: list[str],
 ) -> None:
-    from cityu_tronclass_mcp import urp_room_booking
+    from retained import clients
 
-    original = urp_room_booking.extract_booking_html_error_message
+    original = clients.extract_booking_html_error_message
 
     def tracked(*args: Any, **kwargs: Any) -> str:
         events.append("scan")
         return original(*args, **kwargs)
 
     monkeypatch.setattr(
-        urp_room_booking,
+        clients,
         "extract_booking_html_error_message",
         tracked,
     )

@@ -150,7 +150,7 @@ def test_bug35_non_person_english_name_labels_are_not_redacted(text: str) -> Non
         ("Name: Chan Tai Man", "Chan Tai Man"),
         ("Student Name: Alice Wong", "Alice Wong"),
         ("Student ID: S00000001", "S00000001"),
-        ("姓名：陳大文", "陳大文"),
+        ("姓名：林樣例", "林樣例"),
     ],
 )
 def test_bug35_person_name_labels_are_still_redacted(text: str, secret: str) -> None:

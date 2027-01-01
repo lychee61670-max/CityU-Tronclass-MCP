@@ -11,12 +11,12 @@ from unittest.mock import Mock
 import httpx
 import pytest
 from icalendar import Calendar
+from retained.clients import TronClassClient
 
 from cityu_tronclass_mcp import cli, config, materials, server
 from cityu_tronclass_mcp.download_links import get_download_broker
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.http_client import TronClassHttpClient
-from cityu_tronclass_mcp.tronclass import TronClassClient
 from cityu_tronclass_mcp.urp_academic import extract_js_json_assignment
 from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie

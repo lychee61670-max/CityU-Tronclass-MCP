@@ -22,7 +22,7 @@ def _seed_vault(
     *,
     cookie_value: str = "tc",
     saved_at: str = "2026-09-01T00:00:00+00:00",
-    account_hint: str = "B22****34",
+    account_hint: str = "B00****54",
     account_key: str = "account-key-1",
     login_lineage_id: str = "lineage-1",
 ) -> SessionVault:
@@ -192,8 +192,8 @@ def test_p1_15_privacy_sensitive_keys_plural_container_and_profile_whitelist(
         "created_by_id": 999,
         "author_id": 888,
         "patron_id": "P12345",
-        "student_name": "陳大文",
-        "username": "B22091234",
+        "student_name": "林樣例",
+        "username": "B00000154",
         "applicant_name": "李四",
         "e-mail": "private@example.test",
         "emails": ["private2@example.test"],
@@ -204,13 +204,13 @@ def test_p1_15_privacy_sensitive_keys_plural_container_and_profile_whitelist(
         "set_items": frozenset(),
         "user": {
             "id": 85584,
-            "code": "B22091234",
-            "name": "陳大文",
+            "code": "B00000154",
+            "name": "林樣例",
             "department": {"id": 5, "name": "商學院"},
             "roles": [{"id": 3, "name": "學生"}],
             "profile": {"name": "Nested Private Name"},
         },
-        "students": [{"id": 1, "code": "B22090001", "name": "Student Private Name"}],
+        "students": [{"id": 1, "code": "B00000252", "name": "Student Private Name"}],
         "author": {"id": 2, "code": "A001", "name": "Author Name"},
         "course": {"id": 51860, "code": "CS202", "name": "演算法"},
         "instructors": [{"id": 10, "name": "Prof. Chan"}],
@@ -222,8 +222,8 @@ def test_p1_15_privacy_sensitive_keys_plural_container_and_profile_whitelist(
         "999",
         "888",
         "P12345",
-        "陳大文",
-        "B22091234",
+        "林樣例",
+        "B00000154",
         "李四",
         "private@example.test",
         "private2@example.test",
@@ -249,9 +249,9 @@ def test_p1_15_privacy_sensitive_keys_plural_container_and_profile_whitelist(
                 json={
                     "id": 85584,
                     "user_id": 85584,
-                    "code": "B22091234",
-                    "name": "陳大文",
-                    "student_name": "陳大文",
+                    "code": "B00000154",
+                    "name": "林樣例",
+                    "student_name": "林樣例",
                     "email": "private@example.test",
                     "department": {"id": 5, "name": "商學院"},
                     "roles": [{"id": 3, "name": "學生"}],
@@ -268,7 +268,7 @@ def test_p1_15_privacy_sensitive_keys_plural_container_and_profile_whitelist(
     profile = tc.get_user_profile()
     user = profile["user"]
     dumped_profile = json.dumps(profile, ensure_ascii=False)
-    for secret in ("85584", "B22091234", "陳大文", "private@example.test"):
+    for secret in ("85584", "B00000154", "林樣例", "private@example.test"):
         assert secret not in dumped_profile
     for key in ("id", "user_id", "code", "name", "email"):
         assert key not in user
@@ -366,10 +366,10 @@ def test_p1_17_html_to_plain_text_quoted_attributes_comments_and_rich_tags() -> 
 
 def test_p1_18_probe_text_masks_short_chinese_names_and_compound_colon_cells() -> None:
     assert probe._sanitize_probe_text("姓名 張三") == "姓名: <redacted>"
-    assert probe._sanitize_probe_text("姓名 陳大文") == "姓名: <redacted>"
-    compound = probe._sanitize_probe_text("學生姓名 陳大文 | 列印時間：10:00")
+    assert probe._sanitize_probe_text("姓名 林樣例") == "姓名: <redacted>"
+    compound = probe._sanitize_probe_text("學生姓名 林樣例 | 列印時間：10:00")
     assert compound == "學生姓名: <redacted>"
-    assert "陳大文" not in compound
+    assert "林樣例" not in compound
     assert "10:00" not in compound
     assert probe._sanitize_probe_text("列印時間：10:00") == "列印時間：<redacted>"
     assert probe._sanitize_probe_text("姓名") == "姓名"

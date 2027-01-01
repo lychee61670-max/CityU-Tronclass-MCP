@@ -240,7 +240,7 @@ def test_browser_login_uses_deterministic_cdp_cookie_merge(
         browser_login,
         "_verify_and_find_timetable_url",
         lambda cookies: (
-            verified.append(cookies) or "B22****34",
+            verified.append(cookies) or "B00****54",
             None,
             "account-key",
         ),

@@ -746,74 +746,20 @@ def test_p2_21_cli_error_stream_atomic_export_and_rooms_yes(
     assert json.loads(capsys.readouterr().out)["ok"] is True
     assert not list(tmp_path.glob(".tmp-*.part"))
 
-    class FakeRooms:
-        def __init__(self) -> None:
-            self.calls: list[dict[str, Any]] = []
+    def unexpected_client(*_args, **_kwargs):
+        pytest.fail("The withdrawn booking command must fail before opening a session")
 
-        def book_seminar_room(self, **kwargs: Any) -> dict[str, Any]:
-            self.calls.append(kwargs)
-            return {
-                "ok": True,
-                "status": "submitted" if kwargs.get("submit", True) else "preview",
-            }
-
-    rooms = FakeRooms()
-    monkeypatch.setattr(cli, "UrpServicesClient", lambda _vault: rooms)
-    rc = cli.main(
-        [
-            "rooms",
-            "book",
-            "taipa",
-            "--date",
-            "2026-12-19",
-            "--start",
-            "10:00",
-            "--end",
-            "11:00",
-            "--room",
-            "HLG101",
-            "--yes",
-        ]
-    )
-    assert rc == 0
-    assert len(rooms.calls) == 1
-    assert rooms.calls[0].get("submit", True) is True
-    assert json.loads(capsys.readouterr().out)["status"] == "submitted"
-
-    rooms.calls.clear()
-
-    class TtyStdin:
-        def isatty(self) -> bool:
-            return True
-
-    monkeypatch.setattr(cli.sys, "stdin", TtyStdin())
-    monkeypatch.setattr(
-        builtins,
-        "input",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(EOFError()),
-    )
-    rc = cli.main(
-        [
-            "rooms",
-            "book",
-            "taipa",
-            "--date",
-            "2026-12-19",
-            "--start",
-            "10:00",
-            "--end",
-            "11:00",
-            "--room",
-            "HLG101",
-        ]
-    )
-    assert rc == 1
-    captured_eof = capsys.readouterr()
-    assert captured_eof.out == ""
-    assert "已取消" in captured_eof.err
-    assert "確認向 URP 提交" in captured_eof.err
-    assert len(rooms.calls) == 1
-    assert rooms.calls[0].get("submit") is False
+    monkeypatch.setattr(cli, "SessionVault", unexpected_client)
+    monkeypatch.setattr(cli, "UrpServicesClient", unexpected_client)
+    monkeypatch.setattr(builtins, "input", unexpected_client)
+    for extra in ([], ["--yes"], ["-y"]):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["rooms", "book", "taipa", "--date", "2026-12-19", "--start", "10:00",
+                      "--end", "11:00", "--room", "HLG101", *extra])
+        assert exc.value.code == 2
+        output = capsys.readouterr()
+        assert not output.out and "invalid choice" in output.err
+        assert "availability" in output.err and "確認向 URP 提交" not in output.err
 
     with pytest.raises(SystemExit) as help_exit:
         cli.main(["connect", "--help"])

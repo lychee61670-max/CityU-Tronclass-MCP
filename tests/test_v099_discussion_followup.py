@@ -8,10 +8,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from retained.clients import TronClassClient
+from retained.fixtures import AdapterFixture
 
 from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.server import build_server
-from cityu_tronclass_mcp.tronclass import TronClassClient
 
 
 def client_for(payload):
@@ -155,16 +156,18 @@ def test_ignored_page_and_malformed_entries_are_reported():
     assert result["gaps"] == ["invalid_topic", "page_mismatch"]
 
 
-def test_mcp_returns_safe_error_on_mismatched_detail():
+def test_retained_handler_returns_safe_error_on_mismatched_detail():
+    tc = client_for({"id": 8, "title": "DO_NOT_EMIT", "replies": []})
     server = build_server(
-        tronclass=client_for({"id": 8, "title": "DO_NOT_EMIT", "replies": []}),
+        tronclass=tc,
         allow_local_download_server=False,
     )
 
     async def check():
         caps = await server.call_tool("get_capabilities", {})
         assert not caps.is_error
-        result = await server.call_tool("get_discussion_topic", {"topic_id": 7, "limit": 1})
+        assert "get_discussion_topic" not in caps.content[0].text
+        result = await AdapterFixture(tronclass=tc).invoke("get_discussion_topic", {"topic_id": 7, "limit": 1})
         assert result.is_error
         assert json.loads(result.content[0].text)["error"]["code"] == "topic_mismatch"
         assert "DO_NOT_EMIT" not in result.content[0].text

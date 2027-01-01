@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp import config
 from cityu_tronclass_mcp.errors import AppError
@@ -20,7 +21,6 @@ from cityu_tronclass_mcp.urp_rooms import (
     extract_booking_error_message,
     resolve_room_campus,
 )
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 
@@ -296,7 +296,7 @@ def test_p2_19_extract_booking_errors_handles_pascal_case_and_lists() -> None:
     assert "用途 Purpose：選項無效" in dict_list
     assert "系統忙碌" in dict_list
 
-    uid = "B24090107630"
+    uid = "B00000000071"
     redacted = extract_booking_error_message(json.dumps({"Errors": [f"{uid} 已被預約"]}, ensure_ascii=False))
     assert uid not in redacted
     assert "<redacted>" in redacted

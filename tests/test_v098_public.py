@@ -26,7 +26,7 @@ def test_announcement_links_validate_authority_before_deduplication() -> None:
 
 def test_registry_forms_and_notice_attachments_validate_authority() -> None:
     html = """
-        <a href="https://user:pw@registry.cityu.edu.mo/bad.pdf">Bad userinfo</a>
+        <a href="https://fixture-user:fixture-only@registry.cityu.edu.mo/bad.pdf">Bad userinfo</a>
         <a href="//@registry.cityu.edu.mo/bad.pdf">Empty userinfo</a>
         <a href="https://registry.cityu.edu.mo:8443/bad.docx">Bad port</a>
         <a href="/application.pdf">Application</a>

@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from retained.clients import UrpServicesClient
 
 from cityu_tronclass_mcp import config
 from cityu_tronclass_mcp.errors import AppError
@@ -19,7 +20,6 @@ from cityu_tronclass_mcp.urp_base import (
     _is_ican_bootstrap_redirect_url,
     _is_urp_portal_url,
 )
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 MACAU_TZ = ZoneInfo("Asia/Macau")

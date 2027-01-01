@@ -75,7 +75,7 @@ def test_shared_redaction_policy_covers_probe_and_data_pipeline() -> None:
             "PassportNo": "P1234567",
             "CardNo": "C1234567",
             "OfficeTelephone": "1234",
-            "teachers": [{"name": "Teacher Name", "email": "teacher@cityu.edu.mo"}],
+            "teachers": [{"name": "Teacher Name", "email": "fixture06@example.invalid"}],
         }
     )
     assert schema["StudentID"] == "<redacted>"
@@ -85,7 +85,7 @@ def test_shared_redaction_policy_covers_probe_and_data_pipeline() -> None:
     assert schema["teachers"]["sample_item_schema"]["name"] == "<redacted>"
     assert schema["teachers"]["sample_item_schema"]["email"] == "<redacted>"
     dumped = json.dumps(schema, ensure_ascii=False)
-    for secret in ("S1234567", "P1234567", "C1234567", "Teacher Name", "teacher@cityu.edu.mo"):
+    for secret in ("S1234567", "P1234567", "C1234567", "Teacher Name", "fixture06@example.invalid"):
         assert secret not in dumped
 
 
@@ -134,7 +134,7 @@ def test_search_teacher_tutoring_scrubs_sensitive_upstream_fields(isolated_env: 
                             "SirName": "張老師",
                             "DeptName": "金融學院",
                             "OfficeHours": "週一 10:00-12:00",
-                            "Email": "secret-teacher@cityu.edu.mo",
+                            "Email": "fixture51@example.invalid",
                             "OfficeTelephone": "1234",
                             "OfficeExt": "5678",
                             "PassportNo": "P1234567",
@@ -149,7 +149,7 @@ def test_search_teacher_tutoring_scrubs_sensitive_upstream_fields(isolated_env: 
                             "Name": "第一節",
                             "StartTime": "10:00",
                             "EndTime": "11:00",
-                            "Email": "period-secret@cityu.edu.mo",
+                            "Email": "fixture52@example.invalid",
                         }
                     ],
                 },
@@ -175,7 +175,7 @@ def test_search_teacher_tutoring_scrubs_sensitive_upstream_fields(isolated_env: 
     dumped = json.dumps(result, ensure_ascii=False)
     for secret in (
         "T999",
-        "secret-teacher@cityu.edu.mo",
+        "fixture51@example.invalid",
         "1234",
         "5678",
         "P1234567",
@@ -183,7 +183,7 @@ def test_search_teacher_tutoring_scrubs_sensitive_upstream_fields(isolated_env: 
         "私人姓名",
         "S12345",
         "私人地址",
-        "period-secret@cityu.edu.mo",
+        "fixture52@example.invalid",
     ):
         assert secret not in dumped
 

@@ -75,8 +75,8 @@ def test_bug40_valid_semester_response_still_succeeds(
         if request.url.path == "/api/my-semesters":
             return httpx.Response(200, json={"semesters": []})
         if request.url.path == "/user/index":
-            return httpx.Response(200, text="loadApps(1, 2, 'B22091234')")
-        if request.url.path == "/api/users/B22091234/permissions":
+            return httpx.Response(200, text="loadApps(1, 2, 'B00000154')")
+        if request.url.path == "/api/users/B00000154/permissions":
             return httpx.Response(200, json=[])
         return httpx.Response(404)
 
@@ -87,7 +87,7 @@ def test_bug40_valid_semester_response_still_succeeds(
 
     hint, timetable_url, account_key = _verify_and_find_timetable_url(cookies)
 
-    assert hint == "B22****34"
+    assert hint == "B00****54"
     assert timetable_url is None
     assert account_key != ""
     assert requested_paths[0] == "/api/my-semesters"

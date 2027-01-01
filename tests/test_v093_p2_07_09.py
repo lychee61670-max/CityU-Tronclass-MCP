@@ -19,7 +19,7 @@ from cityu_tronclass_mcp.setup_web import CsrfTokenStore
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 
-def _record(value: str, *, hint: str = "B22****01") -> SessionRecord:
+def _record(value: str, *, hint: str = "B00****52") -> SessionRecord:
     return SessionRecord(
         cookies=[
             StoredCookie(

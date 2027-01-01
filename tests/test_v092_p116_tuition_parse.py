@@ -142,7 +142,7 @@ def test_p116_parse_ignores_hidden_stale_rows_and_nested_table_cells() -> None:
       </table>
       <table id="ContentPlaceHolder1_gvwFileList">
         <tr><th>上傳日期</th><th>檔案</th></tr>
-        <tr><td>2026-08-10</td><td>B24090107630_receipt.pdf</td></tr>
+        <tr><td>2026-08-10</td><td>B00000000071_receipt.pdf</td></tr>
         <tr style="visibility: hidden"><td>2025-01-01</td><td>stale.pdf</td></tr>
       </table>
     </body></html>

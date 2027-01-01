@@ -303,7 +303,9 @@ def test_hidden_sources_and_activity_aliases(kind, denied):
     )
     result = evidence(tc, disabled=frozenset({denied}))
     assert "private" not in json.dumps(result)
-    assert any(gap["source"] == denied for gap in result["coverage"]["gaps"])
+    gap_source = "list_course_materials" if denied == "get_teaching_evaluations" else denied
+    assert any(gap["source"] == gap_source for gap in result["coverage"]["gaps"])
+    assert "get_teaching_evaluations" not in json.dumps(result)
 
 
 @pytest.mark.parametrize(

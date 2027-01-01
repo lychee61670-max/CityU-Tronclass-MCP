@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from retained.clients import TronClassClient
 
 from cityu_tronclass_mcp.config import resolve_paths
 from cityu_tronclass_mcp.http_client import TronClassHttpClient
-from cityu_tronclass_mcp.tronclass import TronClassClient
 from cityu_tronclass_mcp.vault import SessionRecord, SessionVault, StoredCookie
 
 

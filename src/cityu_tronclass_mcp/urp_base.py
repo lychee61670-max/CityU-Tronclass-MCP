@@ -6,7 +6,7 @@ import json
 import posixpath
 import re
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
@@ -666,7 +666,14 @@ class UrpBaseClient:
                 hint="請執行 `cityu-tronclass-mcp login-browser` 更新 URP 會話。",
             )
 
-    def _follow_urp_url(self, client: httpx.Client, url: str, *, max_hops: int = 12) -> httpx.Response:
+    def _follow_urp_url(
+        self,
+        client: httpx.Client,
+        url: str,
+        *,
+        max_hops: int = 12,
+        allowed_target: Callable[[str], bool] | None = None,
+    ) -> httpx.Response:
         current = url
         for _ in range(max_hops):
             if is_logout_redirect_url(current):
@@ -678,6 +685,10 @@ class UrpBaseClient:
                     hint="請執行 `cityu-tronclass-mcp login-browser` 透過本機 Edge/Chrome 重新整理會話。",
                 )
             self._ensure_allowed_host(current)
+            if allowed_target is not None and not allowed_target(current):
+                if _is_login_target_url(current):
+                    raise AppError("needs_browser_sso", "登入已失效，請重新登入。")
+                raise AppError("disallowed_host", "重新導向的目的頁不在此操作的允許範圍內。")
             try:
                 resp = self._request_get(client, current)
             except httpx.HTTPError as exc:

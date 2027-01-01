@@ -1,12 +1,12 @@
-"""URP seminar room availability queries and single-shot booking workflow client."""
+"""URP seminar room availability and non-submitting slot previews."""
 
 from __future__ import annotations
 
 import json
 import re
 import threading
-from collections.abc import Callable
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, date, datetime
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -16,8 +16,7 @@ from bs4 import BeautifulSoup
 
 from .config import TRONCLASS_HOST, URP_HOST
 from .errors import AppError
-from .http_client import is_login_redirect_url, is_logout_redirect_url
-from .privacy import strip_hidden_html
+from .http_client import is_login_redirect_url
 from .urp_base import UrpBaseClient
 from .urp_rooms import (
     BOOKING_ERROR_TEXT_KEYS,
@@ -28,11 +27,9 @@ from .urp_rooms import (
     RoomCampus,
     align_intervals_to_booking_grid,
     build_room_availability,
-    build_room_booking_payload,
     build_venue_string,
     current_bookable_cutoff,
     extract_booking_error_message,
-    extract_booking_html_error_message,
     format_minutes,
     is_booking_neutral_text,
     normalize_booking_key,
@@ -40,19 +37,15 @@ from .urp_rooms import (
     normalize_room_identifier,
     parse_booking_date,
     parse_room_booking_config,
-    parse_room_workflow_form,
     parse_single_day_room_timetable,
     parse_time_to_minutes,
-    parse_workflow_room_templates,
     resolve_room_campus,
     rooms_for_campus,
     subtract_intervals,
 )
 from .urp_timetable import extract_aspnet_form_state
 from .urp_workflows import (
-    WORKFLOW_LIST_URL,
     WORKFLOW_MY_URL,
-    WORKFLOW_NEW_URL,
     has_visible_workflow_history_link,
     looks_like_workflow_list_page,
     parse_my_workflow_applications,
@@ -507,14 +500,17 @@ def _current_macau_now() -> datetime:
 
 
 class UrpRoomBookingMixin(UrpBaseClient):
-    """Seminar room availability and preview/booking submission methods."""
+    """Seminar room availability and preview methods."""
 
     def _fetch_room_config(self, client: httpx.Client, campus: RoomCampus) -> RoomBookingConfig:
-        resp = self._follow_urp_url(client, f"{ROOM_CONFIG_URL}?category={campus.category}")
+        url = f"{ROOM_CONFIG_URL}?category={campus.category}"
+        resp = self._follow_urp_url(client, url, allowed_target=lambda target: target == url)
         return parse_room_booking_config(resp.text, campus)
 
     def _fetch_room_timetable(self, client: httpx.Client, day: date) -> list[dict[str, Any]]:
-        page = self._follow_urp_url(client, ROOM_TIMETABLE_URL)
+        page = self._follow_urp_url(
+            client, ROOM_TIMETABLE_URL, allowed_target=lambda url: url == ROOM_TIMETABLE_URL
+        )
         if self._looks_like_login_response(page):
             raise AppError(
                 "needs_browser_sso",
@@ -522,11 +518,27 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
             )
         soup = BeautifulSoup(page.text, "html.parser")
+        # A same-origin redirect or another form must never become the
+        # destination of the timetable lookup. Pin the POST to the known page.
+        form = soup.find("form")
+        try:
+            target = urljoin(ROOM_TIMETABLE_URL, str(form.get("action") or "").strip()) if form else ""
+        except ValueError:
+            target = ""
+        if (
+            str(page.url) != ROOM_TIMETABLE_URL
+            or target != ROOM_TIMETABLE_URL
+            or form is None
+            or str(form.get("method") or "").strip().lower() != "post"
+        ):
+            raise AppError("unexpected_upstream_schema", "無法確認研討室時刻表查詢表單。")
         form_data = extract_aspnet_form_state(soup)
+        if form_data.get("__EVENTTARGET") or form_data.get("__EVENTARGUMENT"):
+            raise AppError("unexpected_upstream_schema", "研討室時刻表包含非預期的表單事件。")
         form_data["ctl00$ContentPlaceHolder1$Date$txtDate"] = day.strftime("%d/%m/%Y")
         form_data["ctl00$ContentPlaceHolder1$ucBuildSelector$DDLBuliding"] = "SR"
         form_data["ctl00$ContentPlaceHolder1$btnSubmit"] = "查詢"
-        page_url = str(page.url)
+        page_url = ROOM_TIMETABLE_URL
         try:
             resp = self._request_post(
                 client,
@@ -556,7 +568,9 @@ class UrpRoomBookingMixin(UrpBaseClient):
                     "URP 會話已進入登入流程，無法讀取研討室時刻表。",
                     hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
                 )
-            resp = self._follow_urp_url(client, next_url)
+            resp = self._follow_urp_url(
+                client, next_url, allowed_target=lambda url: url == ROOM_TIMETABLE_URL
+            )
         if resp.status_code in (401, 403):
             raise AppError(
                 "needs_browser_sso",
@@ -766,7 +780,7 @@ class UrpRoomBookingMixin(UrpBaseClient):
             base_result["message"] = "已列出當日各研討室可預約的空閒時段。"
         return base_result
 
-    def book_seminar_room(
+    def preview_seminar_room_booking(
         self,
         campus: str,
         date: str,
@@ -775,53 +789,34 @@ class UrpRoomBookingMixin(UrpBaseClient):
         room_id: str,
         purpose: str = "自習",
         *,
-        submit: bool = True,
-        on_before_submit: Callable[[], None] | None = None,
         expected_session: str | None = None,
     ) -> dict[str, Any]:
-        """Submit a seminar room booking through URP `服務申請` (explicit user request only)."""
-        if not isinstance(submit, bool):
-            raise AppError("invalid_submit", "submit 必須為布林值，預覽請使用 False。")
+        """Check a time slot without opening ICAN, building an application or issuing a token."""
         if expected_session is None:
             expected_session = session_identity_digest(self._load_record(), URP_HOST, TRONCLASS_HOST)
-        if not submit:
-            return self._book_seminar_room_impl(
-                campus,
-                date,
-                start_time,
-                end_time,
-                room_id,
-                purpose,
-                submit=False,
-                expected_session=expected_session,
-                on_before_submit=None,
-            )
-        with _BOOKING_LOCK:
-            return self._book_seminar_room_impl(
-                campus,
-                date,
-                start_time,
-                end_time,
-                room_id,
-                purpose,
-                submit=True,
-                expected_session=expected_session,
-                on_before_submit=on_before_submit,
-            )
+        with self._checked_room_slot(
+            campus, date, start_time, end_time, room_id, purpose, expected_session=expected_session
+        ) as (_, _, slot):
+            return {
+                **slot,
+                "ok": True,
+                "status": "preview",
+                "message": "僅供核對房間及時段，未鎖位、未提交申請。",
+                "submitted": False,
+            }
 
-    def _book_seminar_room_impl(
+    @contextmanager
+    def _checked_room_slot(
         self,
         campus: str,
         date: str,
         start_time: str,
         end_time: str,
         room_id: str,
-        purpose: str = "自習",
+        purpose: str,
         *,
-        submit: bool = True,
-        on_before_submit: Callable[[], None] | None = None,
-        expected_session: str | None = None,
-    ) -> dict[str, Any]:
+        expected_session: str | None,
+    ) -> Iterator[tuple[httpx.Client, RoomCampus, dict[str, Any]]]:
         campus_info = resolve_room_campus(campus)
         day = parse_booking_date(date)
         start_minutes = parse_time_to_minutes(start_time)
@@ -966,7 +961,10 @@ class UrpRoomBookingMixin(UrpBaseClient):
                         "URP 會話已進入登入流程，無法確認研討室狀態。",
                         hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
                     )
-                avail_resp = self._follow_urp_url(client, next_url)
+                expected_url = str(httpx.URL(ROOM_AVAILABLE_URL, params=params))
+                avail_resp = self._follow_urp_url(
+                    client, next_url, allowed_target=lambda url: url == expected_url
+                )
             if avail_resp.status_code in (401, 403):
                 raise AppError(
                     "needs_browser_sso",
@@ -1019,340 +1017,24 @@ class UrpRoomBookingMixin(UrpBaseClient):
                 api_room_name,
             )
 
-            list_resp = self._follow_ican_url(client, WORKFLOW_LIST_URL)
-            templates = parse_workflow_room_templates(list_resp.text)
-            template_id = templates.get(campus_info.key) or campus_info.template_id
-            form_url = f"{WORKFLOW_NEW_URL}?templateId={template_id}"
-            form_resp = self._follow_ican_url(client, form_url)
-            form_info = parse_room_workflow_form(form_resp.text)
-            if str(form_info.get("metadata_id") or "") != str(template_id):
-                raise AppError(
-                    "urp_template_mismatch",
-                    "URP 研討室借用表單版本與預期不一致，已中止提交。",
-                )
-            payload = build_room_booking_payload(
-                form_info,
-                campus=campus_info,
-                venue=venue,
-                purpose=purpose_value,
-            )
             capacity = api_room.get("MaxCapacity")
             try:
                 capacity_value = int(capacity) if capacity is not None else matched_room.get("capacity")
             except (TypeError, ValueError):
                 capacity_value = matched_room.get("capacity")
-            if not submit:
-                return {
-                    "ok": True,
-                    "status": "preview",
-                    "message": (
-                        "已核對研討室即時可用狀態與表單內容，尚未提交；"
-                        "請向使用者確認後再提供確認令牌提交。"
-                    ),
-                    "campus": campus_info.key,
-                    "campus_label": campus_info.label,
-                    "floor_name": config.floor_name,
-                    "date": day.isoformat(),
-                    "weekday_label": WEEKDAY_LABELS.get(day.isoweekday(), ""),
-                    "start_time": format_minutes(start_minutes),
-                    "end_time": format_minutes(end_minutes),
-                    "duration_minutes": end_minutes - start_minutes,
-                    "room_id": api_room_id,
-                    "room_name": api_room_name,
-                    "capacity": capacity_value,
-                    "purpose": purpose_value,
-                    "venue_description": venue,
-                    "approval_required": True,
-                    "submitted": False,
-                }
-
-            headers = {
-                "Accept": "application/json, text/plain, */*",
-                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "X-Requested-With": "XMLHttpRequest",
-                "Referer": form_url,
-                "Origin": f"https://{URP_HOST}",
+            yield client, campus_info, {
+                "campus": campus_info.key,
+                "campus_label": campus_info.label,
+                "floor_name": config.floor_name,
+                "date": day.isoformat(),
+                "weekday_label": WEEKDAY_LABELS.get(day.isoweekday(), ""),
+                "start_time": format_minutes(start_minutes),
+                "end_time": format_minutes(end_minutes),
+                "duration_minutes": end_minutes - start_minutes,
+                "room_id": api_room_id,
+                "room_name": api_room_name,
+                "capacity": capacity_value,
+                "purpose": purpose_value,
+                "venue_description": venue,
+                "approval_required": True,
             }
-            before_apps = self._fetch_application_snapshot(
-                client,
-                campus_key=campus_info.key,
-            )
-            if session_identity_digest(self._load_record(), URP_HOST, TRONCLASS_HOST) != expected_session:
-                raise AppError("confirmation_mismatch", "會話已變更，請重新預覽研討室預約。")
-            if on_before_submit is not None:
-                on_before_submit()
-            try:
-                post_resp = self._request_post_once(
-                    client,
-                    WORKFLOW_NEW_URL,
-                    data=payload,
-                    headers=headers,
-                )
-            except httpx.ConnectError as exc:
-                raise AppError(
-                    "network_error",
-                    "連線至 URP 失敗，未能提交研討室預約申請。",
-                ) from exc
-            except httpx.HTTPError as exc:
-                raise AppError(
-                    "booking_result_unknown",
-                    "提交研討室預約申請時連線中斷，無法確認學校是否已收到申請。",
-                    hint="請先到 URP「我發起的申請」檢查，確認未提交後再重試。",
-                ) from exc
-
-        status = post_resp.status_code
-        redact_vals = (
-            form_info.get("create_for_no"),
-            form_info.get("create_for_id"),
-            form_info.get("title"),
-        )
-        if 300 <= status < 400:
-            # A redirect is not a receipt. Do not follow it or replay the POST.
-            location = post_resp.headers.get("location", "").strip()
-            try:
-                next_url = urljoin(WORKFLOW_NEW_URL, location)
-                parsed_next = urlparse(next_url)
-                _ = parsed_next.port
-                next_host = (parsed_next.hostname or "").lower()
-            except ValueError as exc:
-                raise AppError(
-                    "booking_result_unknown",
-                    f"URP 回傳的重新導向網址格式異常（HTTP {status}），無法確認預約申請是否已建立。",
-                    hint=(
-                        "切勿自動重試；請先呼叫 list_my_service_applications "
-                        "或到 URP「我發起的申請」檢查是否已產生新單號。"
-                    ),
-                ) from exc
-            next_path = (parsed_next.path or "").lower()
-            if (
-                next_host != URP_HOST
-                or is_login_redirect_url(next_url)
-                or is_logout_redirect_url(next_url)
-                or "/login" in next_path
-                or "/signin" in next_path
-            ):
-                raise AppError(
-                    "needs_browser_sso",
-                    "URP 會話已進入登入流程，無法提交預約申請。",
-                    hint="請執行 `cityu-tronclass-mcp login-browser` 重新整理 URP 會話。",
-                )
-            after_apps = self._fetch_application_snapshot(
-                campus_key=campus_info.key, expected_session=expected_session
-            )
-            raise _unknown_booking_receipt(
-                f"URP 回傳未預期的重導向（HTTP {status}），無法確認預約申請是否已建立。",
-                list_changed=_has_higher_application_number(before_apps, after_apps),
-            )
-        elif 500 <= status < 600:
-            # A server error can follow a committed write. Even an unchanged
-            # list cannot rule out a delayed update, so never retry the POST.
-            after_apps = self._fetch_application_snapshot(
-                campus_key=campus_info.key, expected_session=expected_session
-            )
-            raise _unknown_booking_receipt(
-                f"URP 提交時發生伺服器錯誤（HTTP {status}），無法確認預約申請是否已建立。",
-                list_changed=_has_higher_application_number(before_apps, after_apps),
-            )
-        elif not (200 <= status < 300):
-            if status in (401, 403):
-                raise AppError(
-                    "needs_browser_sso",
-                    "URP 拒絕提交預約申請，會話可能已過期或權限不足。",
-                    hint="請先執行 `cityu-tronclass-mcp login-browser` 重新登入，再檢查 URP 權限。",
-                )
-            message = _extract_booking_error_text(
-                post_resp.text,
-                form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
-                redact_values=redact_vals,
-            )
-            raise AppError(
-                "urp_booking_failed",
-                "URP 拒絕研討室預約申請"
-                + (f"：{message}" if message else f"（HTTP {status}）。"),
-                hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
-            )
-        else:
-            body_text = post_resp.text.strip()
-            if self._looks_like_login_response(post_resp):
-                raise AppError(
-                    "needs_browser_sso",
-                    "URP 回傳登入頁面，未能確認預約申請已提交。",
-                    hint="請先執行 `cityu-tronclass-mcp login-browser` 重新登入，並檢查 URP「我發起的申請」。",
-                )
-            parsed_body: Any = None
-            json_valid = False
-            explicit_success = False
-            ambiguous_response = False
-            scalar_numeric_ambiguous = False
-            if body_text:
-                try:
-                    parsed_body = json.loads(body_text, object_pairs_hook=_unique_receipt_keys)
-                    json_valid = True
-                except ValueError:
-                    parsed_body = None
-
-            if json_valid and isinstance(parsed_body, dict):
-                flag_values: list[bool] = []
-                has_ambiguous_flag = False
-                code_failure = False
-                code_success = False
-                code_ambiguous = False
-                error_present = False
-                for raw_key, raw_value in parsed_body.items():
-                    normalized_key = normalize_booking_key(raw_key)
-                    if normalized_key in _BOOKING_FLAG_KEYS:
-                        flag, ambiguous = _booking_response_flag(
-                            normalized_key,
-                            raw_value,
-                        )
-                        if ambiguous:
-                            has_ambiguous_flag = True
-                        elif flag is not None:
-                            flag_values.append(flag)
-                    elif normalized_key in _BOOKING_CODE_KINDS:
-                        result, ambiguous = _booking_code_result(
-                            _BOOKING_CODE_KINDS[normalized_key],
-                            raw_value,
-                        )
-                        if result is False:
-                            code_failure = True
-                        elif result is True:
-                            code_success = True
-                        elif ambiguous:
-                            code_ambiguous = True
-                    elif (
-                        normalized_key in BOOKING_EXPLICIT_ERROR_KEYS
-                        and _booking_error_field_has_real_error(raw_value)
-                    ):
-                        error_present = True
-                if (
-                    any(flag is False for flag in flag_values)
-                    or error_present
-                    or code_failure
-                ):
-                    message = _extract_booking_error_text(
-                        body_text,
-                        form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
-                        redact_values=redact_vals,
-                    )
-                    raise AppError(
-                        "urp_booking_failed",
-                        "URP 拒絕研討室預約申請"
-                        + (f"：{message}" if message else "（伺服器回傳失敗狀態）。"),
-                        hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
-                    )
-                explicit_success = (
-                    (any(flag is True for flag in flag_values) or code_success)
-                    and not has_ambiguous_flag
-                    and not code_ambiguous
-                )
-                if explicit_success and _booking_receipt_has_conflict(parsed_body):
-                    raise _unknown_booking_receipt("URP 回執狀態互相矛盾，無法確認預約申請是否已建立。")
-                ambiguous_response = has_ambiguous_flag or code_ambiguous
-            elif json_valid and not isinstance(parsed_body, dict):
-                if _booking_is_numeric_scalar(parsed_body):
-                    # Bare numeric scalars have contradictory conventions
-                    # (0 can mean success in some APIs and failure in others);
-                    # the list cannot resolve that ambiguity.
-                    ambiguous_response = True
-                    scalar_numeric_ambiguous = True
-                else:
-                    scalar_flag = _booking_flag(parsed_body)
-                    if scalar_flag is False:
-                        raise AppError(
-                            "urp_booking_failed",
-                            "URP 拒絕研討室預約申請（伺服器回傳失敗狀態）。",
-                            hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
-                        )
-                    explicit_success = scalar_flag is True
-
-            if not explicit_success:
-                after_apps = self._fetch_application_snapshot(
-                    expected_session=expected_session,
-                    campus_key=campus_info.key,
-                )
-                list_changed = _has_higher_application_number(before_apps, after_apps)
-                if not list_changed:
-                    if "<" in body_text:
-                        visible_html = strip_hidden_html(body_text)
-                        visible_lower = visible_html.lower()
-                        if "<form" in visible_lower and (
-                            'name="password"' in visible_lower
-                            or 'type="password"' in visible_lower
-                        ):
-                            raise AppError(
-                                "needs_browser_sso",
-                                "URP 回傳登入頁面，未能確認預約申請已提交。",
-                                hint="請先執行 `cityu-tronclass-mcp login-browser` 重新登入，並檢查 URP「我發起的申請」。",
-                            )
-                    # If a higher number appeared, broad policy text or a dormant
-                    # JS alert must not imply a definite failure and invite retries.
-                    snapshots_available = (
-                        before_apps is not None and after_apps is not None
-                    )
-                    if "<" in body_text:
-                        html_err = extract_booking_html_error_message(
-                            body_text,
-                            redact_values=redact_vals,
-                            include_plain=snapshots_available,
-                        )
-                        if html_err:
-                            raise AppError(
-                                "urp_booking_failed",
-                                "URP 回傳拒絕或錯誤頁面，預約申請未成功"
-                                + (f"：{html_err}" if html_err else "。"),
-                                hint="請先到 URP「我發起的申請」檢查，確認未提交後再重試。",
-                            )
-                    # Broad page/JSON wording can also appear in success pages
-                    # (for example historical or policy text). Only treat it
-                    # as a confirmed failure when both the pre- and post-submit
-                    # application snapshots were actually available; otherwise
-                    # the honest result is "unknown" so callers do not retry
-                    # blindly.
-                    if (
-                        snapshots_available
-                        and "<" not in body_text
-                        and json_valid
-                        and ambiguous_response
-                        and not scalar_numeric_ambiguous
-                    ):
-                        json_err = _extract_booking_error_text(
-                            body_text,
-                            form_info.get("fields") if isinstance(form_info.get("fields"), list) else None,
-                            redact_values=redact_vals,
-                        )
-                        if json_err:
-                            raise AppError(
-                                "urp_booking_failed",
-                                "URP 拒絕研討室預約申請" + f"：{json_err}",
-                                hint="請確認日期、時段、房間與用途，或先到 URP 服務申請頁面檢查表單要求。",
-                            )
-                raise _unknown_booking_receipt(
-                    f"URP 回傳未識別的 HTTP {status} 內容，無法正向確認預約申請是否已建立。",
-                    list_changed=list_changed,
-                )
-
-        return {
-            "ok": True,
-            "status": "submitted",
-            "message": (
-                "已向 URP 提交研討室借用申請；仍需圖書館審批，"
-                "請到 URP「我發起的申請」查看結果。"
-            ),
-            "campus": campus_info.key,
-            "campus_label": campus_info.label,
-            "floor_name": config.floor_name,
-            "date": day.isoformat(),
-            "weekday_label": WEEKDAY_LABELS.get(day.isoweekday(), ""),
-            "start_time": format_minutes(start_minutes),
-            "end_time": format_minutes(end_minutes),
-            "duration_minutes": end_minutes - start_minutes,
-            "room_id": api_room_id,
-            "room_name": api_room_name,
-            "capacity": capacity_value,
-            "purpose": purpose_value,
-            "venue_description": venue,
-            "approval_required": True,
-            "submitted": True,
-            "submitted_at": datetime.now(UTC).isoformat(),
-        }

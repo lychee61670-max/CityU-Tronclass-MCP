@@ -70,7 +70,7 @@ def _seed_vault(vault: SessionVault, *, expires: int | None = None) -> None:
                 StoredCookie(name="JSESSIONID", value="old", domain=PRIMO_HOST),
             ],
             auth_method="browser_sso",
-            account_hint="B22****34",
+            account_hint="B00****54",
         )
     )
 
@@ -396,10 +396,10 @@ def test_parser_and_profile_fail_closed_edges(isolated_env: Path) -> None:
 
 def test_probe_paths_and_text_redact_student_ids() -> None:
     paths = probe._extract_sanitized_nav_paths(
-        '<a href="/api/users/F2024001234/permissions">x</a>'
+        '<a href="/api/users/F0000000156/permissions">x</a>'
     )
     assert paths == ["/api/users/{uid}/permissions"]
-    assert "F2024001234" not in probe._sanitize_probe_text("F2024001234")
+    assert "F0000000156" not in probe._sanitize_probe_text("F0000000156")
 
 
 def test_office_zip_declared_oversized_entry_is_rejected(tmp_path: Path) -> None:

@@ -267,7 +267,7 @@ def test_import_cookie_header_rotation_keeps_new_domain_cookie() -> None:
             return httpx.Response(
                 200,
                 headers={"Set-Cookie": f"session=ROTATED; Path=/; Domain={HOST}; Secure; HttpOnly"},
-                json={"id": 42, "user_no": "B22091234", "name": "Test Student"},
+                json={"id": 42, "user_no": "B00000154", "name": "Test Student"},
             )
         return httpx.Response(404)
 

@@ -50,7 +50,7 @@ def test_round2_non_person_name_labels_are_not_redacted(text: str) -> None:
 def test_round2_person_name_labels_are_still_redacted() -> None:
     assert sanitize_student_text("Name: Alice Chan") == "Name：<redacted>"
     assert sanitize_student_text("Student Name: Alice Chan") == "Student Name：<redacted>"
-    assert sanitize_student_text("姓名：陳大文") == "姓名：<redacted>"
+    assert sanitize_student_text("姓名：林樣例") == "姓名：<redacted>"
 
 
 @pytest.mark.parametrize(

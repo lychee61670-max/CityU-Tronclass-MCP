@@ -115,7 +115,7 @@ def test_import_cookie_header_does_not_resurrect_deleted_session(
             return httpx.Response(
                 200,
                 headers={"Set-Cookie": set_cookie},
-                json={"id": 42, "user_no": "B22091234", "name": "Test Student"},
+                json={"id": 42, "user_no": "B00000154", "name": "Test Student"},
             )
         return httpx.Response(404)
 
@@ -134,7 +134,7 @@ def test_import_cookie_header_applies_rotation_and_deletion_together() -> None:
                     ("Set-Cookie", f"session=ROTATED; Path=/; Domain={HOST}; Secure"),
                     ("Set-Cookie", "keep=; Path=/; Max-Age=0"),
                 ],
-                json={"id": 42, "user_no": "B22091234", "name": "Test Student"},
+                json={"id": 42, "user_no": "B00000154", "name": "Test Student"},
             )
         return httpx.Response(404)
 

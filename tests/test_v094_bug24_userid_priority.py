@@ -24,7 +24,7 @@ from cityu_tronclass_mcp.vault import (
 )
 
 _REAL_HTTPX_CLIENT = httpx.Client
-_STUDENT_ID = "B22091234"
+_STUDENT_ID = "B00000154"
 _INTERNAL_USER_ID = 85584
 _USER_ID_TEXT = str(_INTERNAL_USER_ID)
 

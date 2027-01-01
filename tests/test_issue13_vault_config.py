@@ -506,7 +506,7 @@ def test_p1_04_slow_login_cannot_resurrect_after_logout(isolated_env: Path) -> N
                 data=urllib.parse.urlencode(
                     {
                         "csrf_token": csrf,
-                        "username": "B22000000",
+                        "username": "B00000151",
                         "password": "secret",
                     }
                 ).encode("utf-8"),
@@ -613,7 +613,7 @@ def test_p1_05_urp_warmup_checks_whitelist_and_rethrows_app_error(
     monkeypatch.setattr(
         browser_login,
         "_verify_and_find_timetable_url",
-        lambda _cookies: ("B22****01", "https://tronclass.cityu.edu.mo:8082/timetable", "key"),
+        lambda _cookies: ("B00****52", "https://tronclass.cityu.edu.mo:8082/timetable", "key"),
     )
     monkeypatch.setattr(browser_login, "_cdp_navigate", lambda _ws, _url: None)
     monkeypatch.setattr(browser_login, "_cdp_close_browser", lambda *_a, **_k: None)
@@ -655,16 +655,16 @@ def test_p1_05_api_user_fallback_supplies_account_key(
             if url.endswith("/user/index"):
                 return FakeResp(200, text="<html>no loadApps marker</html>")
             if url.endswith("/api/user"):
-                return FakeResp(200, payload={"user": {"user_no": "B22000001"}})
+                return FakeResp(200, payload={"user": {"user_no": "B00000152"}})
             return FakeResp(404)
 
     monkeypatch.setattr(browser_login.httpx, "Client", FakeHttpClient)
     hint, timetable_url, account_key = browser_login._verify_and_find_timetable_url(
         [StoredCookie(name="session", value="abc", domain=config.TRONCLASS_HOST)]
     )
-    assert hint == "B22****01"
+    assert hint == "B00****52"
     assert timetable_url is None
-    assert account_key == account_key_from_identifier("B22000001")
+    assert account_key == account_key_from_identifier("B00000152")
 
 
 def test_p2_03_cross_site_get_cannot_drain_csrf_pool(isolated_env: Path) -> None:

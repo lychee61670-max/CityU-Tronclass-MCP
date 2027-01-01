@@ -20,6 +20,8 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 from cryptography.fernet import Fernet
+from retained.clients import UrpServicesClient
+from retained.fixtures import AdapterFixture
 
 from cityu_tronclass_mcp import clients as clients_mod
 from cityu_tronclass_mcp import config, privacy, setup_web
@@ -32,7 +34,6 @@ from cityu_tronclass_mcp.errors import AppError
 from cityu_tronclass_mcp.http_client import TronClassHttpClient
 from cityu_tronclass_mcp.ics_export import write_ics_file
 from cityu_tronclass_mcp.tronclass import TronClassClient
-from cityu_tronclass_mcp.urp_services import UrpServicesClient
 from cityu_tronclass_mcp.vault import (
     SessionRecord,
     SessionVault,
@@ -134,11 +135,9 @@ def test_domain_lineages_isolate_confirmations_and_minimal_profile(
         login_lineage_id="legacy",
         tronclass_lineage_id="tc-A",
     )
-    srv = server_mod.build_server(
-        paths=config.resolve_paths(),
+    srv = AdapterFixture(
         vault=vault,
         urp_services=FakeRooms(),  # type: ignore[arg-type]
-        allow_local_download_server=False,
     )
 
     room_args = {
@@ -149,7 +148,7 @@ def test_domain_lineages_isolate_confirmations_and_minimal_profile(
         "room_id": "HLG101",
         "purpose": "自習",
     }
-    room_prev = asyncio.run(srv.call_tool("preview_seminar_room_booking", room_args))
+    room_prev = asyncio.run(srv.invoke("preview_seminar_room_booking", room_args))
     room_token = _tool_payload(room_prev)["confirmation_token"]
 
     record = vault.load()
@@ -164,7 +163,7 @@ def test_domain_lineages_isolate_confirmations_and_minimal_profile(
 
     # Campus lineage takes precedence over the legacy value.
     room_done = asyncio.run(
-        srv.call_tool("book_seminar_room", {**room_args, "confirmation_token": room_token})
+        srv.invoke("book_seminar_room", {**room_args, "confirmation_token": room_token})
     )
     assert room_done.is_error is False
 
@@ -194,11 +193,9 @@ def test_room_booking_consume_timing_snapshot_filtering_and_lock(
         rpm=6000,
         transport=httpx.MockTransport(mock.handler),
     )
-    srv = server_mod.build_server(
-        paths=config.resolve_paths(),
+    srv = AdapterFixture(
         vault=vault,
         urp_services=client,
-        allow_local_download_server=False,
     )
     args = {
         "campus": "taipa",
@@ -208,24 +205,24 @@ def test_room_booking_consume_timing_snapshot_filtering_and_lock(
         "room_id": "HLG101",
         "purpose": "自習",
     }
-    preview = asyncio.run(srv.call_tool("preview_seminar_room_booking", args))
+    preview = asyncio.run(srv.invoke("preview_seminar_room_booking", args))
     assert preview.is_error is False
     token = _tool_payload(preview)["confirmation_token"]
 
     # A read-only precheck failure must not consume the valid confirmation token.
     mock.available_room_ids = ["HLG102"]
     failed = asyncio.run(
-        srv.call_tool("book_seminar_room", {**args, "confirmation_token": token})
+        srv.invoke("book_seminar_room", {**args, "confirmation_token": token})
     )
     assert failed.is_error is True
     assert _tool_payload(failed)["error"]["code"] == "room_unavailable"
     mock.available_room_ids = None
     done = asyncio.run(
-        srv.call_tool("book_seminar_room", {**args, "confirmation_token": token})
+        srv.invoke("book_seminar_room", {**args, "confirmation_token": token})
     )
     assert done.is_error is False
     replay = asyncio.run(
-        srv.call_tool("book_seminar_room", {**args, "confirmation_token": token})
+        srv.invoke("book_seminar_room", {**args, "confirmation_token": token})
     )
     assert replay.is_error is True
     assert _tool_payload(replay)["error"]["code"] == "confirmation_invalid"
@@ -681,15 +678,15 @@ def test_privacy_deep_path_decoding_and_additional_personal_keys() -> None:
     scrubbed = privacy.scrub_sensitive_fields(
         {
             "user": {
-                "studentCode": "B22091234",
+                "studentCode": "B00000154",
                 "mobileNumber": "+853 61234567",
                 "nameEn": "CHAN Tai Man",
             },
-            "student": "陳大文",
+            "student": "林樣例",
         }
     )
     dumped = json.dumps(scrubbed, ensure_ascii=False)
-    for secret in ("B22091234", "61234567", "CHAN Tai Man", "陳大文"):
+    for secret in ("B00000154", "61234567", "CHAN Tai Man", "林樣例"):
         assert secret not in dumped
 
 
@@ -894,7 +891,7 @@ def test_setup_web_cannot_resurrect_after_external_cli_logout(
                 data=urllib.parse.urlencode(
                     {
                         "csrf_token": csrf,
-                        "username": "B22000000",
+                        "username": "B00000151",
                         "password": "secret",
                     }
                 ).encode(),
